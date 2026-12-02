@@ -1,7 +1,6 @@
 #include "mc_motor.h"
 #include "bsp_math.h"
 #include "bsp_critical.h"
-#include "common/trajectory.h"
 
 #include <assert.h>
 #include <float.h>
@@ -51,7 +50,7 @@ uint32_t bsp_critical_enter(void) {
         h->interrupt_at_lock = 0;
         motor_stop(h->motor);
         if (h->interrupt_restart) {
-            tCmdCfg cfg = {.mode = MC_MODE_CURRENT};
+            tCmdCfg cfg = {.mode = MOTOR_CURRENT_MODE};
             motor_cmd_cfg(h->motor, &cfg);
         }
     }
@@ -83,10 +82,8 @@ static tParameter parameters(void) {
     p.mit_kdmax = 10.0f;
     p.mit_tmax = 1.0f;
     p.cfalpha = 1.0f;
-    p.traj_limit_d1 = 2.0f;
-    p.traj_limit_d2 = 4.0f;
-    p.traj_limit_d3 = 20.0f;
-    p.traj_tolerance = 1e-4f;
+    p.acceleration_limit = 2.0f;
+    p.deceleration_limit = 4.0f;
     return p;
 }
 
@@ -106,12 +103,12 @@ static void fixture(tMotorCtrl *m, tMock *h, tParameter p) {
 }
 
 static void run_config(tMotorCtrl *m, tCmdCfg cfg, tCmdValue cmd) {
-    motor_cmd_cfg(m, &cfg);
-    assert(m->mode == MC_MODE_STARTING);
-    motor_cmd_set(m, &cmd);
+    assert(motor_cmd_cfg(m, &cfg));
+    assert(m->mode == MOTOR_STARTING);
+    assert(motor_cmd_set(m, &cmd));
     for (unsigned slot = 0; slot < 3; ++slot) {
         motor_tick(m);
-        assert(m->mode == (slot < 2 ? MC_MODE_STARTING : cfg.mode));
+        assert(m->mode == (slot < 2 ? MOTOR_STARTING : cfg.mode));
         assert(!m->pwm.enabled);
     }
     motor_tick(m);
@@ -182,25 +179,25 @@ static void test_sensor_coordinates(void) {
     tParameter p = parameters();
     tMcSensor s;
     sensor_init(&s, &p, 0.001f);
-    sensor_update(&s, 6.2f);
+    sensor_angle(&s, 6.2f);
     NEAR(s.rotor.pos, 6.2f, 1e-6); /* 首帧不伪造跨圈。 */
     sensor_zero(&s);
-    sensor_update(&s, 0.1f);
+    sensor_angle(&s, 0.1f);
     NEAR(s.rotor.pos, MATH_2PI - 6.2f + 0.1f, 1e-6);
     assert(s.rotor.vel > 0);
     double pos = s.rotor.pos;
-    p.positive_dir = false;
+    /* 编码器驱动负责方向转换，sensor_angle 接收转换后的单圈角。 */
     tMcSensor reverse;
     sensor_init(&reverse, &p, 0.001f);
-    sensor_update(&reverse, 6.2f);
+    sensor_angle(&reverse, MATH_2PI - 6.2f);
     sensor_zero(&reverse);
-    sensor_update(&reverse, 0.1f);
+    sensor_angle(&reverse, MATH_2PI - 0.1f);
     NEAR(reverse.rotor.pos, -pos, 1e-6);
     NEAR(reverse.rotor.vel, -s.rotor.vel, 1e-6);
     NEAR(sin(reverse.rotor.theta_e), -sin(s.rotor.theta_e), 2e-6);
     p.sensorless = SENSORLESS_HFISMO;
     sensor_init(&s, &p, 0.001f);
-    sensor_update(&s, 0.1f);
+    sensor_angle(&s, 0.1f);
     assert(!s.seeded);
 }
 
@@ -231,7 +228,7 @@ static void test_pid_and_mit(void) {
 
     tParameter p = parameters();
     tCtrl c;
-    tCmdCfg cfg = cmd_default(MC_MODE_MIT, &p);
+    tCmdCfg cfg = cmd_default(MOTOR_MIT_MODE, &p);
     cfg.config.mit.kp = 1.0f;
     ctrl_configure(&c, &p, &timing, &cfg);
     tRef ref = {.pos = 0.1f};
@@ -252,7 +249,7 @@ static void test_current_limits_and_weakening(void) {
     p.fwlkp = 0;
     p.fwlki = 1;
     tCtrl c;
-    tCmdCfg cfg = {.mode = MC_MODE_VELOCITY, .config.fw_enable = true};
+    tCmdCfg cfg = {.mode = MOTOR_SPEED_MODE, .config.fw_enable = true};
     ctrl_configure(&c, &p, &timing, &cfg);
     c.qref = p.motor_rated_current;
     ctrl_step(&c, NULL, (tDq){0});
@@ -268,77 +265,23 @@ static void test_current_limits_and_weakening(void) {
     assert(hypotf(c.iref.d, c.iref.q) <= p.motor_rated_current + 1e-5);
     assert(hypotf(duty.d, duty.q) <= 1.0f + 1e-5);
 
+    p.fw_duty_threshold = 0.8f;
+    p.fw_current_ratio = 0.25f;
+    p.fwlkp = 100.0f;
+    ctrl_configure(&c, &p, &timing, &cfg);
+    c.duty_output = 0.75f;
+    ctrl_velocity_step(&c, &(tRef){0}, &(tRotor){0});
+    NEAR(c.iref.d, 0.0f, 1e-7);
+    c.duty_output = 0.9f;
+    ctrl_velocity_step(&c, &(tRef){0}, &(tRotor){0});
+    NEAR(c.iref.d, -p.motor_rated_current * p.fw_current_ratio, 1e-7);
+
     p.qclkp = p.dclkp = 1;
-    cfg = (tCmdCfg){.mode = MC_MODE_CURRENT};
+    cfg = (tCmdCfg){.mode = MOTOR_CURRENT_MODE};
     ctrl_configure(&c, &p, &timing, &cfg);
     duty = ctrl_step(&c, &(tRef){.iq = 3}, (tDq){-3, 0});
     NEAR(hypotf(duty.d, duty.q), 1.0f, 1e-5);
     assert(c.id.integral < 0 && c.iq.integral < 0);
-}
-
-static void trajectory_init(tTraj *t, const tParameter *p, double initial) {
-    tTrajCfg cfg = {
-        .mode = (tTrajMode)p->traj_mode,
-        .vmax = p->traj_limit_d1, .amax = p->traj_limit_d2,
-        .jmax = p->traj_limit_d3,
-        .tol = p->traj_tolerance > 0 ? p->traj_tolerance : 0.001f
-    };
-    traj_init(t, &cfg, initial);
-}
-
-static void test_trajectory(void) {
-    tParameter p = parameters();
-    for (unsigned mode = TRAJ_TRAPEZOID; mode <= TRAJ_S_CURVE; ++mode) {
-        p.traj_mode = (uint8_t)mode;
-        tTraj t;
-        trajectory_init(&t, &p, 0);
-        traj_set_target(&t, 1.0);
-        double previous_v = 0, previous_a = 0;
-        for (unsigned i = 0; i < 20000; ++i) {
-            if (i == 300)
-                traj_set_target(&t, -0.75);
-            (void)traj_plan(&t, 0.001f);
-            traj_update(&t, 0.001f);
-            assert(isfinite(t.value));
-            assert(fabs(t.vel) <= p.traj_limit_d1 + 1e-5);
-            assert(fabs(t.acceleration) <= p.traj_limit_d2 + 1e-5);
-            assert(fabs(t.vel - previous_v) <= p.traj_limit_d2 * 0.001 + 1e-5);
-            if (mode == TRAJ_S_CURVE)
-                assert(fabs(t.acceleration - previous_a) <= p.traj_limit_d3 * 0.001 + 1e-5);
-            previous_v = t.vel;
-            previous_a = t.acceleration;
-        }
-        assert(!t.busy);
-        NEAR(t.value, -0.75, p.traj_tolerance);
-        NEAR(t.vel, 0, 1e-6);
-        NEAR(t.acceleration, 0, 1e-6);
-    }
-    /* 连续在线改目标、不同距离和非零位置，不以终点清零掩盖导数跳变。 */
-    p.traj_mode = TRAJ_S_CURVE;
-    tTraj t;
-    trajectory_init(&t, &p, 3.0);
-    uint32_t random = 17u;
-    double last_v = 0, last_a = 0;
-    for (unsigned i = 0; i < 100000; ++i) {
-        if (i < 50000 && i % 137u == 0) {
-            random = random * 1664525u + 1013904223u;
-            double ref = ((double)(random & 0xFFFFu) / 65535.0 - 0.5) * 10.0;
-            traj_set_target(&t, ref);
-        }
-        (void)traj_plan(&t, 0.001f);
-        traj_update(&t, 0.001f);
-        assert(fabs(t.vel) <= p.traj_limit_d1 + 1e-5);
-        assert(fabs(t.acceleration) <= p.traj_limit_d2 + 1e-5);
-        assert(fabs(t.vel - last_v) <= p.traj_limit_d2 * 0.001 + 1e-5);
-        assert(fabs(t.acceleration - last_a) <= p.traj_limit_d3 * 0.001 + 1e-5);
-        last_v = t.vel;
-        last_a = t.acceleration;
-    }
-    if (t.busy)
-        fprintf(stderr, "traj busy: value=%g ref=%g v=%g a=%g duration=%g elapsed=%g replan=%d\n",
-            t.value, t.requested, t.vel, t.acceleration, t.duration, t.elapsed, t.replan);
-    assert(!t.busy);
-    NEAR(t.value, t.requested, 1e-5);
 }
 
 static void test_start_and_multirate(void) {
@@ -346,11 +289,11 @@ static void test_start_and_multirate(void) {
     tMock h;
     tParameter p = parameters();
     fixture(&m, &h, p);
-    tCmdValue c = {.mode = MC_MODE_OPENLOOP};
+    tCmdValue c = {.mode = MOTOR_OPENLOOP};
     c.value.openloop.value = 1.0f;
     c.value.openloop.duty = 0.25f;
-    motor_cmd_set(&m, &c);
-    assert(m.mode == MC_MODE_IDLE && !m.value_pending);
+    assert(!motor_cmd_set(&m, &c));
+    assert(m.mode == MOTOR_IDLE && !m.value_pending);
     run(&m, c);
     assert(h.enabled);
     tAb applied = pwm_voltage(&h.written, m.vbus);
@@ -360,16 +303,16 @@ static void test_start_and_multirate(void) {
         motor_tick(&m);
     tParameter modified = p;
     modified.qclkp = 0.0f;
-    motor_config(&m, &modified);
+    assert(!motor_config(&m, &modified));
     assert(m.param.qclkp == p.qclkp);
-    tCmdValue other = {.mode = MC_MODE_CURRENT};
-    motor_cmd_set(&m, &other);
+    tCmdValue other = {.mode = MOTOR_CURRENT_MODE};
+    assert(!motor_cmd_set(&m, &other));
     assert(!m.value_pending);
     motor_stop(&m);
     assert(!h.enabled);
-    assert(m.mode == MC_MODE_IDLE);
+    assert(m.mode == MOTOR_IDLE);
     motor_tick(&m);
-    assert(m.mode == MC_MODE_IDLE);
+    assert(m.mode == MOTOR_IDLE);
     motor_config(&m, &p);
 }
 
@@ -380,9 +323,9 @@ static void test_outer_periods(void) {
     tParameter p = parameters();
     p.vlkp = 0;
     p.vlki = 1;
-    p.traj_limit_d1 = p.traj_limit_d2 = 0.0f;
+    p.acceleration_limit = p.deceleration_limit = 0.0f;
     fixture(&m, &h, p);
-    tCmdValue cmd = {.mode = MC_MODE_VELOCITY};
+    tCmdValue cmd = {.mode = MOTOR_SPEED_MODE};
     cmd.value.vel = 1;
     run(&m, cmd);
     float medium_dt = m.timing.dt * m.timing.medium_div;
@@ -399,7 +342,7 @@ static void test_outer_periods(void) {
     for (unsigned cascade = 0; cascade < 2; ++cascade) {
         p.pos_pidmode = cascade ? POS_PID_PVC : POS_PID_PC;
         fixture(&m, &h, p);
-        cmd = (tCmdValue){.mode = MC_MODE_POSITION};
+        cmd = (tCmdValue){.mode = MOTOR_POSITION_MODE};
         cmd.value.position.pos = 1;
         run(&m, cmd);
         unsigned factor = cascade ? MC_PVC_DIV : 1;
@@ -425,7 +368,7 @@ static void test_openloop_duty_limit(void) {
     tMock h;
     tParameter p = parameters();
     fixture(&m, &h, p);
-    tCmdValue cmd = {.mode = MC_MODE_OPENLOOP};
+    tCmdValue cmd = {.mode = MOTOR_OPENLOOP};
     cmd.value.openloop.duty = 2.0f;
     run(&m, cmd);
     tPwm initial = h.written;
@@ -450,12 +393,12 @@ static void test_current_and_torque_command(void) {
     tMock h;
     tParameter p = parameters();
     fixture(&m, &h, p);
-    tCmdValue cmd = {.mode = MC_MODE_CURRENT};
+    tCmdValue cmd = {.mode = MOTOR_CURRENT_MODE};
     cmd.value.current = 1.0f;
     run(&m, cmd);
     NEAR(m.ctrl.iref.q, 1.0f, 1e-6);
     m.ctrl.iq.integral = 0.2f;
-    tCmdCfg cfg = {.mode = MC_MODE_CURRENT, .config.torque_control = true};
+    tCmdCfg cfg = {.mode = MOTOR_CURRENT_MODE, .config.torque_control = true};
     motor_cmd_cfg(&m, &cfg);
     cmd.value.current = 0.4f;
     motor_cmd_set(&m, &cmd);
@@ -466,16 +409,16 @@ static void test_current_and_torque_command(void) {
     motor_stop(&m);
     run_config(&m, cfg, cmd);
     NEAR(m.ctrl.iref.q, 2.0f, 1e-6);
-    assert(m.ctrl.mode == MC_MODE_CURRENT);
+    assert(m.ctrl.mode == MOTOR_CURRENT_MODE);
 }
 
 static void test_velocity_ramp(void) {
     tParameter p = parameters();
     tMotorTiming timing = mc_timing_default(0.001f);
-    p.traj_limit_d1 = 100.0f;
-    p.traj_limit_d2 = 50.0f;
-    tCmdCfg cfg = {.mode = MC_MODE_VELOCITY};
-    tCmdValue cmd = {.mode = MC_MODE_VELOCITY, .value.vel = 2.5f};
+    p.acceleration_limit = 100.0f;
+    p.deceleration_limit = 50.0f;
+    tCmdCfg cfg = {.mode = MOTOR_SPEED_MODE};
+    tCmdValue cmd = {.mode = MOTOR_SPEED_MODE, .value.vel = 2.5f};
     tMcMotion motion;
     motion_begin(&motion, &cfg, &p, &(tRotor){0}, &timing);
     motion_accept(&motion, &cmd, &p);
@@ -500,7 +443,7 @@ static void test_velocity_ramp(void) {
     motion_step(&motion);
     NEAR(motion.ref.vel, -1.0f, 1e-6);
 
-    p.traj_limit_d1 = p.traj_limit_d2 = 0.0f;
+    p.acceleration_limit = p.deceleration_limit = 0.0f;
     motion_begin(&motion, &cfg, &p, &(tRotor){0}, &timing);
     motion_accept(&motion, &cmd, &p);
     motion_step(&motion);
@@ -511,7 +454,7 @@ static void test_current_duty_compensation(void) {
     tParameter p = parameters();
     tMotorTiming timing = mc_timing_default(0.00005f);
     tCtrl c;
-    ctrl_configure(&c, &p, &timing, &(tCmdCfg){.mode = MC_MODE_CURRENT});
+    ctrl_configure(&c, &p, &timing, &(tCmdCfg){.mode = MOTOR_CURRENT_MODE});
     c.voltage_compensation_duty = (tDq){0.2f, -0.3f};
     c.hfi_duty_d = 0.1f;
     tDq duty = ctrl_step(&c, &(tRef){0}, (tDq){0});
@@ -527,9 +470,9 @@ static void test_openloop_speed(void) {
     tMock h;
     tParameter p = parameters();
     fixture(&m, &h, p);
-    tCmdValue cmd = {.mode = MC_MODE_OPENLOOP};
+    tCmdValue cmd = {.mode = MOTOR_OPENLOOP};
     cmd.value.openloop.duty = 0.5f;
-    tCmdCfg cfg = {.mode = MC_MODE_OPENLOOP, .config.openloop_speed_control = true};
+    tCmdCfg cfg = {.mode = MOTOR_OPENLOOP, .config.openloop_speed_control = true};
     cmd.value.openloop.value = 1000.0f;
     run_config(&m, cfg, cmd);
     for (unsigned tick = 0; tick <= 25; ++tick) {
@@ -554,19 +497,19 @@ static void test_first_closed_loop_angle_and_modes(void) {
     h.sample.angle = MATH_PI / 2;
     h.sample.current[0] = 1.0f;
     h.sample.current[1] = h.sample.current[2] = -0.5f;
-    run(&m, (tCmdValue){.mode = MC_MODE_CURRENT});
+    run(&m, (tCmdValue){.mode = MOTOR_CURRENT_MODE});
     NEAR(m.sensor.i_dq.d, 0, 1e-6);
     NEAR(m.sensor.i_dq.q, -1, 1e-6);
     NEAR(m.ctrl.duty.d, 0, 1e-6);
-    for (tMcMode mode = MC_MODE_CURRENT; mode <= MC_MODE_MIT; ++mode) {
+    for (eMotorState mode = MOTOR_CURRENT_MODE; mode <= MOTOR_MIT_MODE; ++mode) {
         p = parameters();
         fixture(&m, &h, p);
         tCmdValue c = {.mode = mode};
         switch (mode) {
-        case MC_MODE_CURRENT: c.value.current = 1; break;
-        case MC_MODE_VELOCITY: c.value.vel = 1; break;
-        case MC_MODE_POSITION: c.value.position.pos = 1; break;
-        case MC_MODE_MIT:
+        case MOTOR_CURRENT_MODE: c.value.current = 1; break;
+        case MOTOR_SPEED_MODE: c.value.vel = 1; break;
+        case MOTOR_POSITION_MODE: c.value.position.pos = 1; break;
+        case MOTOR_MIT_MODE:
             c.value.mit.tau_ff = 0.2f;
             c.value.mit.vel = 0.3f;
             break;
@@ -577,7 +520,7 @@ static void test_first_closed_loop_angle_and_modes(void) {
             motor_tick(&m);
         assert(m.ctrl.iref.q > 0);
         assert(m.ctrl.iref.q <= p.motor_rated_current);
-        if (mode == MC_MODE_MIT) {
+        if (mode == MOTOR_MIT_MODE) {
             NEAR(m.motion.ref.tau_ff, 0.2, 1e-6);
             NEAR(m.motion.ref.vel, 0.3, 1e-6);
         }
@@ -590,7 +533,7 @@ static void test_stop_interrupt(void) {
         tMock h;
         tParameter p = parameters();
         fixture(&m, &h, p);
-        run(&m, (tCmdValue){.mode = MC_MODE_CURRENT});
+        run(&m, (tCmdValue){.mode = MOTOR_CURRENT_MODE});
         unsigned enables = h.enables;
         h.interrupt_restart = restart != 0;
         h.interrupt_at_lock = h.lock_calls + 2u; /* 输出提交前抢占。 */
@@ -611,18 +554,18 @@ static void test_config_and_instance_isolation(void) {
     fixture(&a, &ha, p);
     fixture(&b, &hb, p);
     active_mock = &ha;
-    tCmdValue ca = {.mode = MC_MODE_CURRENT};
+    tCmdValue ca = {.mode = MOTOR_CURRENT_MODE};
     ca.value.current = 1;
     run(&a, ca);
     for (unsigned i = 0; i < 100; ++i)
         motor_tick(&a);
     assert(a.ctrl.iq.integral != b.ctrl.iq.integral);
-    assert(!hb.enabled && b.mode == MC_MODE_IDLE && hb.writes == 1);
+    assert(!hb.enabled && b.mode == MOTOR_IDLE && hb.writes == 1);
     p.qclkp = 99;
     NEAR(a.param.qclkp, 0.1, 1e-6); /* 外部协议参数修改不渗入快环。 */
     motor_stop(&a);
-    assert(!hb.enabled && b.mode == MC_MODE_IDLE);
-    assert(a.mode == MC_MODE_IDLE && !ha.written.enabled);
+    assert(!hb.enabled && b.mode == MOTOR_IDLE);
+    assert(a.mode == MOTOR_IDLE && !ha.written.enabled);
     assert(ha.depth == 0 && hb.depth == 0);
 
 }
@@ -633,7 +576,6 @@ int main(void) {
     test_sensor_coordinates();
     test_pid_and_mit();
     test_current_limits_and_weakening();
-    test_trajectory();
     test_start_and_multirate();
     test_outer_periods();
     test_openloop_duty_limit();

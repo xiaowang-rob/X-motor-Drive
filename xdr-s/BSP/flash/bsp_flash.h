@@ -12,11 +12,7 @@
 // 驱动实例
 const tStorageDevHandle *Get_ParamPartHandle(void);
 const tStorageDevHandle *Get_LogPartHandle(void);
-const tStorageDevHandle *Get_IapPartHandle(void);
 // 驱动 ops（abs/flash.h 的 tFlashOps）
 extern const tStorageOps fla_mcu_ops;
 
-// MCU IAP 应用初始化函数
-// 在 IAP 应用启动时调用，用于初始化 MCU IAP 应用环境
-void mcu_iap_app_init(void);
 #endif // __BSP_FLASH_H

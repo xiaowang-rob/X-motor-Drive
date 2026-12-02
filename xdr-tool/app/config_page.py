@@ -1,10 +1,10 @@
 """参数配置中心：协议驱动的参数卡片与固定校准栏。"""
 
 from PyQt5.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QStackedWidget
-from qfluentwidgets import CaptionLabel, FluentIcon as FIF, HorizontalSeparator
+from qfluentwidgets import CaptionLabel, FluentIcon as FIF, HorizontalSeparator, PushButton, StrongBodyLabel
 from qfluentwidgets.components.navigation import SegmentedWidget
 
-from protocol import CmdId, Pidx
+from protocol import CmdId, PARAMETERS, Pidx
 from app.calibration_card import CalibrationCard, CalibrationSpec
 from app.ui_components import (
     TabbedPage,
@@ -53,19 +53,6 @@ OBSERVER_PAGES = (
         ),
     ),
     ("无感观测器", (Pidx.PARAM_HFI_SMO_THRESHOLD,)),
-    (
-        "HALL 编码器",
-        (
-            Pidx.PARAM_HALL_PSC,
-            Pidx.PARAM_HALL_FILTER,
-            Pidx.PARAM_HALL_TABLE_0,
-            Pidx.PARAM_HALL_TABLE_1,
-            Pidx.PARAM_HALL_TABLE_2,
-            Pidx.PARAM_HALL_TABLE_3,
-            Pidx.PARAM_HALL_TABLE_4,
-            Pidx.PARAM_HALL_TABLE_5,
-        ),
-    ),
     ("ABI 编码器", 
      (Pidx.PARAM_ABI_COUNT,
                  Pidx.PARAM_ABI_FILTER,
@@ -111,15 +98,16 @@ CONTROLLER_PAGES = (
             Pidx.PARAM_MIT_TMAX,
         ),
     ),
-    ("高级", (Pidx.PARAM_FWLKP, Pidx.PARAM_FWLKI)),
 )
 
-TRAJECTORY_PARAMS = (
-    Pidx.PARAM_TRAJ_MODE,
-    Pidx.PARAM_TRAJ_LIMIT_D1,
-    Pidx.PARAM_TRAJ_LIMIT_D2,
-    Pidx.PARAM_TRAJ_LIMIT_D3,
-    Pidx.PARAM_TRAJ_TOLERANCE,
+MOTION_SECTIONS = (
+    ("速度处理", (Pidx.PARAM_ACCELERATION_LIMIT, Pidx.PARAM_DECELERATION_LIMIT)),
+    ("弱磁控制", (
+        Pidx.PARAM_FW_DUTY_THRESHOLD,
+        Pidx.PARAM_FWLKP,
+        Pidx.PARAM_FWLKI,
+        Pidx.PARAM_FW_CURRENT_RATIO,
+    )),
 )
 
 COMMUNICATION_PARAMS = (
@@ -285,7 +273,6 @@ class ConfigPage(TabbedPage):
         self._build_motor()
         self._build_observer()
         self._build_controller()
-        self._build_trajectory()
         self._build_communication()
         self._build_protection()
         self.bind_parameters()
@@ -336,7 +323,23 @@ class ConfigPage(TabbedPage):
         for title, params in CONTROLLER_PAGES:
             card = ScrollCard(title)
             card.add_protocol_fields(*params)
+            for protocol_id in (Pidx.PARAM_POS_MIN_LIMIT, Pidx.PARAM_POS_MAX_LIMIT):
+                parameter = card.parameters.get(PARAMETERS[protocol_id].name)
+                if parameter is None:
+                    continue
+                button = PushButton("取当前位置", parameter)
+                button.setProperty("deviceAction", True)
+                button.setAccessibleName(f"取当前位置作为{PARAMETERS[protocol_id].name}")
+                parameter.layout().addWidget(button)
+                self.bind_action(button, "capture_position_limit", {"id": protocol_id})
             self.controller_nav.add_page(title, page_with(card))
+        self.motion_scroll = ScrollCard("运动处理")
+        for index, (title, params) in enumerate(MOTION_SECTIONS):
+            if index:
+                self.motion_scroll.content.addWidget(HorizontalSeparator())
+            self.motion_scroll.content.addWidget(StrongBodyLabel(title))
+            self.motion_scroll.add_protocol_fields(*params)
+        self.controller_nav.add_page("运动处理", page_with(self.motion_scroll))
         layout.addWidget(self.controller_nav, 1)
 
         calibration_row = QHBoxLayout()
@@ -344,12 +347,6 @@ class ConfigPage(TabbedPage):
         self.ctrl_calibration = CalibrationCard(CALIBRATIONS["ctrl"])
         calibration_row.addWidget(self.ctrl_calibration, 1)
         layout.addLayout(calibration_row)
-
-    def _build_trajectory(self):
-        layout = self.add_tab("trajectory", "轨迹规划器")
-        self.trajectory_scroll = ScrollCard("轨迹规划")
-        self.trajectory_scroll.add_protocol_fields(*TRAJECTORY_PARAMS)
-        layout.addWidget(self.trajectory_scroll, 1)
 
     def _build_communication(self):
         layout = self.add_tab("communication", "通讯")

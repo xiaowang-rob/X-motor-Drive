@@ -10,10 +10,11 @@ typedef struct {
     tPID pos;
     tPI vel, id, iq, fw;
     tMIT mit;
-    tMcMode mode;
+    eMotorState mode;
     bool cascade_position, fw_enable;
     uint8_t pvc_remaining;
     float imax, inv_kt, q_limit, velocity_limit;
+    float fw_duty_threshold;
     float vref, qref;
     float current_ref, current_fb, duty_output;
     tDq iref, duty;

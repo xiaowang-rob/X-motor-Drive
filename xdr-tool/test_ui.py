@@ -66,9 +66,9 @@ class UITest(unittest.TestCase):
         self.assertEqual(w.terminal_page.objectName(), "log_page")
 
         config = w.config_page
-        self.assertEqual(config.stack.count(), 6)
+        self.assertEqual(config.stack.count(), 5)
         self.assertEqual(list(config.tabs), [
-            "motor", "observer", "controller", "trajectory", "communication", "protection",
+            "motor", "observer", "controller", "communication", "protection",
         ])
         for route, tab in config.tabs.items():
             config.pivot.items[route].click()
@@ -81,8 +81,18 @@ class UITest(unittest.TestCase):
         self.assertIsInstance(page.observer_nav.nav, SegmentedWidget)
         self.assertIsInstance(page.controller_nav.nav, SegmentedWidget)
         self.assertIsInstance(page.protection_scroll, ScrollCard)
-        self.assertEqual(page.observer_nav.stack.count(), 6)
+        self.assertEqual(page.observer_nav.stack.count(), 5)
         self.assertEqual(page.controller_nav.stack.count(), 3)
+        self.assertEqual(
+            [page.motion_scroll.content.itemAt(index).widget().text() for index in (0, 4)],
+            ["速度处理", "弱磁控制"],
+        )
+        self.assertEqual(
+            [field.protocol_id for field in page.motion_scroll.parameters.values()],
+            [Pidx.PARAM_ACCELERATION_LIMIT, Pidx.PARAM_DECELERATION_LIMIT,
+             Pidx.PARAM_FW_DUTY_THRESHOLD, Pidx.PARAM_FWLKP, Pidx.PARAM_FWLKI,
+             Pidx.PARAM_FW_CURRENT_RATIO],
+        )
         self.assertEqual(
             set(page.protection_scroll.parameters),
             {PARAMETERS[param_id].name for param_id in PROTECTION_PAGES},
@@ -259,7 +269,7 @@ class UITest(unittest.TestCase):
         self.assertEqual(len(page.channel_badges), WAVE_CHANNEL_COUNT)
         self.assertEqual(page.channel_card.width(), 192)
         self.assertEqual(page.control_side.width(), 120)
-        self.assertEqual(len(page.action_buttons), 3)
+        self.assertEqual(len(page.action_buttons), 2)
         self.assertTrue(all(
             button.parentWidget() is page.control_side for button in page.action_buttons))
         self.assertLess(
@@ -736,7 +746,7 @@ class UITest(unittest.TestCase):
     def test_firmware_page(self):
         page = self.window.download_page
         self.assertEqual(set(page.device_card.parameters), {
-            "设备型号", "Bootloader 版本", "Application 版本",
+            "设备型号", "最低支持硬件版本", "最高支持硬件版本", "Application 版本",
         })
         for parameter in page.device_card.parameters.values():
             self.assertTrue(parameter.read_only)
@@ -847,12 +857,6 @@ class UITest(unittest.TestCase):
         self.assertEqual(len(codec.pack_ctrl_config(4, 1)), 2)
         self.assertEqual(len(codec.pack_ctrl_config_mit(1, 2)), 8)
         self.assertEqual(codec.pack_connect(True), b"\x01")
-        self.assertEqual(len(codec.pack_iap_erase(1024)), 4)
-        self.assertEqual(len(codec.pack_iap_write(0, b"x" * 120)), 124)
-        ack = struct.pack("<IB", 120, FbId.FB_EXECUTE)
-        offset, status = codec.unpack_iap_write_ack(ack)
-        self.assertEqual(offset, 120)
-        self.assertEqual(status, FbId.FB_EXECUTE)
 
     def test_output_and_business_isolation(self):
         w = self.window
@@ -865,9 +869,8 @@ class UITest(unittest.TestCase):
             if button.property("deviceAction"):
                 self.assertTrue(button.isEnabled())
         self.assertEqual(set(w.download_page.device_card.fields), {
-            "设备型号", "Bootloader 版本", "Application 版本",
+            "设备型号", "最低支持硬件版本", "最高支持硬件版本", "Application 版本",
         })
-        self.assertEqual(len(w.download_page.firmware_panels), 2)
         self.assertEqual(len(w.monitor_page.tabs), 2)
 
     def test_theme_and_local_controls(self):

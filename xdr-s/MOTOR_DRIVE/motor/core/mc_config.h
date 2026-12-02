@@ -13,8 +13,6 @@ typedef struct {
 } tMotorTiming;
 
 tMotorTiming mc_timing_default(float dt);
-#ifndef NDEBUG
 bool mc_config_valid(const tParameter *param, const tMotorTiming *timing);
-#endif
 
 #endif

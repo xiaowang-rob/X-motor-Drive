@@ -33,8 +33,7 @@ __attribute__((weak)) void PM_error_Callback(tProtectionManager *pm) {
 bool protection_init(tProtectionManager *pm) {
     if (!storage_init(&pm->log_storage, Get_LogPartHandle()))
         return false;
-    if (!led_init(&pm->led, Get_Gpio_LEDHandle()))
-        return false;
+    return led_init(&pm->led, Get_Gpio_LEDHandle());
 }
 
 void protection_config(tProtectionManager *pm, tParameter *param) {

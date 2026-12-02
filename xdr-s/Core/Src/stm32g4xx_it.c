@@ -25,6 +25,7 @@
 #include "bsp_enc_spi.h"
 #include "bsp_pwm.h"
 #include "bsp_uart.h"
+#include "bsp_usb.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -221,6 +222,8 @@ void DMA1_Channel1_IRQHandler(void)
 void USB_HP_IRQHandler(void)
 {
   /* USER CODE BEGIN USB_HP_IRQn 0 */
+  bsp_usb_irq_handler();
+  return;
 
   /* USER CODE END USB_HP_IRQn 0 */
   HAL_PCD_IRQHandler(&hpcd_USB_FS);
@@ -258,6 +261,11 @@ void FDCAN3_IT0_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
+void USB_LP_IRQHandler(void)
+{
+  bsp_usb_irq_handler();
+}
+
 void USART3_IRQHandler(void)
 {
   mcu_uart_irq();

@@ -3,8 +3,8 @@
 from pathlib import Path
 import struct
 
-from PyQt5.QtWidgets import QDialog, QFileDialog
-from PyQt5.QtCore import QObject
+from PyQt5.QtWidgets import QDialog
+from PyQt5.QtCore import QObject, QTimer
 from qfluentwidgets import FluentIcon as FIF, MessageBox
 
 from protocol import (
@@ -20,7 +20,6 @@ from protocol import (
 from app.dialogs import TextInputDialog
 from app.services.config_store import ConfigStore
 from app.services.serial_service import SerialService
-from app.services.iap_worker import IapWorker
 from app.services import payload_codec as codec
 
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
@@ -51,13 +50,14 @@ class DeviceService(QObject):
         self.serial = SerialService(self)
         self.config_store = ConfigStore(CONFIG_DIR)
         self._connected = False
-        self._firmware_files = {}
         self._cmd_names = self._build_cmd_names()
         self._wave_map = {}
         self._stream_channels = []
         self._rows_by_channel = {}
-        self._iap_worker = None
-        self._iap_route = None
+        self._position_limit_target = None
+        self._position_limit_timer = QTimer(self)
+        self._position_limit_timer.setSingleShot(True)
+        self._position_limit_timer.timeout.connect(self._position_limit_timed_out)
 
         self._wire()
         self._refresh_configs(initial=True)
@@ -169,11 +169,11 @@ class DeviceService(QObject):
 
     def _on_disconnected(self, reason):
         self._connected = False
+        self._position_limit_timer.stop()
+        self._position_limit_target = None
         self._wave_map = {}
         self._stream_channels = []
         self._rows_by_channel = {}
-        if self._iap_worker is not None:
-            self._iap_worker.stop()
         self.status.connect_but.setIcon(FIF.LINK)
         self.status.connect_but.setToolTip("连接设备")
         self.status.connect_but.setAccessibleName("连接设备")
@@ -190,8 +190,6 @@ class DeviceService(QObject):
             self._terminal(
                 f"RX {name} ({cmd_id:#04x}) len={len(payload)} {payload.hex(' ')}"
             )
-        if self._iap_worker is not None:
-            self._iap_worker.push_frame(cmd_id, payload)
         try:
             if cmd_id == CmdId.CMD_HEARTBEAT:
                 self._handle_heartbeat(payload)
@@ -199,6 +197,10 @@ class DeviceService(QObject):
 
             if cmd_id == CmdId.CMD_DATA_STREAM:
                 self._handle_data_stream(payload)
+                return
+
+            if cmd_id == CmdId.CMD_DATA_ASK and self._position_limit_target is not None:
+                self._receive_position_limit(payload)
                 return
 
             if cmd_id == CmdId.CMD_PARAM_READ:
@@ -220,42 +222,20 @@ class DeviceService(QObject):
                     )
                 return
 
-            if cmd_id == CmdId.CMD_IAP_WRITE_FLASH:
-                offset, status = codec.unpack_iap_write_ack(payload)
-                self._host(
-                    f"IAP 写入 offset={offset}："
-                    f"{'成功' if status == FbId.FB_EXECUTE else '失败'}"
-                )
-                return
-
-            if cmd_id in (
-                CmdId.CMD_IAP_ERASE_FLASH,
-                CmdId.CMD_IAP_VERIFY_FLASH,
-                CmdId.CMD_IAP_EXIT,
-            ):
-                if payload:
-                    self._host(
-                        f"{name}：{'成功' if payload[0] == FbId.FB_EXECUTE else '失败'}"
-                    )
-                return
-
-            if cmd_id in (
-                CmdId.CMD_ASK_APP_VERSION,
-                CmdId.CMD_ASK_BL_VERSION,
-                CmdId.CMD_ASK_DEVICE_MESSAGE,
-            ):
+            if cmd_id == CmdId.CMD_ASK_DEVICE_MESSAGE:
                 text = self._decode_text(payload)
                 if text:
                     self.iap_page.append_driver_log(f"{name}: {text}")
-                    if cmd_id == CmdId.CMD_ASK_APP_VERSION:
-                        self.iap_page.set_device_info({"Application 版本": text})
-                    elif cmd_id == CmdId.CMD_ASK_BL_VERSION:
-                        self.iap_page.set_device_info({"Bootloader 版本": text})
-                    elif cmd_id == CmdId.CMD_ASK_DEVICE_MESSAGE:
-                        self.iap_page.set_device_info({"设备型号": text})
+                    self.iap_page.set_device_info({"设备型号": text})
                 return
 
             if cmd_id == CmdId.CMD_CONNECT:
+                app, hw_min, hw_max = codec.unpack_connect_versions(payload)
+                self.iap_page.set_device_info({
+                    "Application 版本": app,
+                    "最低支持硬件版本": hw_min,
+                    "最高支持硬件版本": hw_max,
+                })
                 return
 
             if payload and payload[0] in (FbId.FB_EXECUTE, FbId.FB_FAILURE):
@@ -299,8 +279,6 @@ class DeviceService(QObject):
             self.status.update_status({"voltage": f"{float(value):.2f} V"})
         elif channel_id == Didx.DATA_DRIVER_TEMP:
             self.status.update_status({"temperature": f"{float(value):.1f} °C"})
-        elif channel_id == Didx.DATA_MOTOR_TEMP:
-            self.status.update_status({"motor_temperature": f"{float(value):.1f} °C"})
 
     @staticmethod
     def _option_text(channel_id, value):
@@ -312,6 +290,35 @@ class DeviceService(QObject):
         return str(value)
 
     # ---------- 参数 ----------
+    def _capture_position_limit(self, protocol_id):
+        if protocol_id not in (Pidx.PARAM_POS_MIN_LIMIT, Pidx.PARAM_POS_MAX_LIMIT):
+            return
+        if self._position_limit_target is not None:
+            if self._position_limit_timer.isActive():
+                self._host("正在读取当前位置")
+            else:
+                self._host("位置读取已超时，收到迟到回包或重新连接后可重试")
+            return
+        if self._send_payload(CmdId.CMD_DATA_ASK, bytes([Didx.DATA_POSITION]), "读取当前位置"):
+            self._position_limit_target = protocol_id
+            self._position_limit_timer.start(1000)
+
+    def _position_limit_timed_out(self):
+        # 回包没有请求 ID，保留目标用于丢弃迟到回包。
+        self._host("位置读取超时，收到迟到回包或重新连接后可重试")
+
+    def _receive_position_limit(self, payload):
+        protocol_id = self._position_limit_target
+        self._position_limit_target = None
+        if not self._position_limit_timer.isActive():
+            return
+        self._position_limit_timer.stop()
+        value, size = codec.unpack_value(OBSDATA[Didx.DATA_POSITION], payload)
+        if size != len(payload):
+            raise ValueError("位置回包长度无效")
+        self.config_page.set_protocol_parameter(protocol_id, value)
+        self._host(f"{PARAMETERS[protocol_id].name}已填入 {value:.6g} rad，可核对后写入参数")
+
     def _read_parameter(self, protocol_id):
         meta = PARAMETERS.get(protocol_id)
         if not meta:
@@ -378,8 +385,6 @@ class DeviceService(QObject):
             self._handle_config_action(action, payload)
         elif page is self.control_page:
             self._handle_control_action(action, payload)
-        elif page is self.iap_page:
-            self._handle_iap_action(action, payload)
 
     def _handle_config_action(self, action, payload):
         if action == "load_config":
@@ -388,6 +393,8 @@ class DeviceService(QObject):
             self._save_config_as()
         elif action == "delete_config":
             self._delete_config()
+        elif action == "capture_position_limit":
+            self._capture_position_limit(payload.get("id"))
         elif action == "read_parameters":
             self._read_all_parameters()
         elif action == "write_parameters":
@@ -438,8 +445,6 @@ class DeviceService(QObject):
             self._send_enable_control()
         elif action == "set_zero":
             self._send_empty(CmdId.CMD_SET_ZERO_POS, "设置零点")
-        elif action == "set_limit":
-            self._send_empty(CmdId.CMD_SET_LIMIT_POS, "以当前位置设置极限位置")
 
     def _build_target_payload(self, channel, value):
         mode = self.control_page.get_mode()
@@ -550,62 +555,6 @@ class DeviceService(QObject):
                 codec.pack_stream_set(channels),
                 f"订阅示波数据流 {len(channels)} 通道",
             )
-
-    def _handle_iap_action(self, action, payload):
-        if action.startswith("firmware_") and action.endswith("_select"):
-            route = action[len("firmware_") : -len("_select")]
-            self._select_firmware(route)
-        elif action.startswith("firmware_") and action.endswith("_烧录"):
-            route = action[len("firmware_") : -len("_烧录")]
-            self._burn_firmware(route)
-        elif action.startswith("firmware_") and action.endswith("_取消"):
-            if self._iap_worker is not None:
-                self._iap_worker.stop()
-                self._host("已请求取消固件升级")
-
-    def _select_firmware(self, route):
-        path, _ = QFileDialog.getOpenFileName(
-            self.window, "选择固件文件", "", "Binary Files (*.bin);;All Files (*)"
-        )
-        if not path:
-            return
-        self._firmware_files[route] = path
-        self.iap_page.firmware_paths[route].setText(path)
-        self._host(f"已选择 {route} 固件：{path}")
-
-    def _burn_firmware(self, route):
-        path = self._firmware_files.get(route)
-        if not path:
-            self._host("请先选择固件文件")
-            return
-        if self._iap_worker is not None and self._iap_worker.isRunning():
-            self._host("已有升级任务在运行")
-            return
-        self._iap_route = route
-        self.iap_page.set_progress(route, 0)
-        worker = IapWorker(self.serial, path, self)
-        worker.progress.connect(
-            lambda value, _text, r=route: self.iap_page.set_progress(r, value)
-        )
-        worker.log.connect(self._host)
-        worker.result.connect(self._on_iap_finished)
-        worker.finished.connect(lambda w=worker: self._on_iap_thread_finished(w))
-        self._iap_worker = worker
-        worker.start()
-        self._host(f"开始烧录 {route}：{path}")
-
-    def _on_iap_finished(self, success, message):
-        route = self._iap_route
-        if route:
-            self.iap_page.set_progress(route, 100 if success else 0)
-        self.iap_page.append_driver_log(message)
-        self._host(message)
-        self._iap_route = None
-
-    def _on_iap_thread_finished(self, worker):
-        if self._iap_worker is worker:
-            self._iap_worker = None
-        worker.deleteLater()
 
     # ---------- 本地配置 ----------
     def _refresh_configs(self, initial=False):

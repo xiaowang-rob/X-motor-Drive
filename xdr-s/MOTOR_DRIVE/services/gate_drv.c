@@ -91,6 +91,7 @@ bool gd_init(tGateDrv *gd) {
     gd->Temp = gd->sp.temperature;
     gd->pwm_arr = gd->pd.cfg.pwm_arr;
     pwm_power_on(&gd->pd, true);
+    return true;
 }
 
 void gd_loop_task(tGateDrv *gd) {

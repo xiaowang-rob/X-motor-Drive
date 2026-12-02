@@ -5,17 +5,18 @@
 #include "parameter_list.h"
 
 typedef struct {
-    tMcMode mode;
+    eMotorState mode;
     union {
         bool openloop_speed_control;
         bool torque_control;
         bool fw_enable;
+        bool pvt_enable;
         struct { float kp, kd; } mit;
     } config;
 } tCmdCfg;
 
 typedef struct {
-    tMcMode mode;
+    eMotorState mode;
     union {
         struct {
             float value; /* 电角度 rad 或电角速度 rad/s，由配置决定 */
@@ -28,9 +29,7 @@ typedef struct {
     } value;
 } tCmdValue;
 
-tCmdCfg cmd_default(tMcMode mode, const tParameter *param);
-#ifndef NDEBUG
+tCmdCfg cmd_default(eMotorState mode, const tParameter *param);
 bool cmd_config_valid(const tCmdCfg *cmd, const tParameter *param);
-#endif
 
 #endif

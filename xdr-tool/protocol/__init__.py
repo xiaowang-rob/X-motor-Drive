@@ -39,14 +39,6 @@ class Pidx:
     PARAM_THETA_OFFSET = 23  # 角度偏移
     PARAM_POSITIVE_DIR = 24  # 方向反转
     PARAM_HFI_SMO_THRESHOLD = 25  # HFI/SMO切换阈值
-    PARAM_HALL_PSC = 26  # 捕获时基PSC
-    PARAM_HALL_FILTER = 27  # 滤波系数
-    PARAM_HALL_TABLE_0 = 28  # HALL编码器表0
-    PARAM_HALL_TABLE_1 = 29  # HALL编码器表1
-    PARAM_HALL_TABLE_2 = 30  # HALL编码器表2
-    PARAM_HALL_TABLE_3 = 31  # HALL编码器表3
-    PARAM_HALL_TABLE_4 = 32  # HALL编码器表4
-    PARAM_HALL_TABLE_5 = 33  # HALL编码器表5
     PARAM_ABI_COUNT = 34  # ABI编码器线数
     PARAM_ABI_FILTER = 35  # 滤波系数
     PARAM_ABI_INDEX = 36  # abi编码器有无 I输入
@@ -74,11 +66,8 @@ class Pidx:
     PARAM_MIT_TMAX = 58  # MIT最大扭矩
     PARAM_FWLKP = 59  # 弱磁Kp
     PARAM_FWLKI = 60  # 弱磁Ki
-    PARAM_TRAJ_MODE = 61  # 轨迹规划器模式
-    PARAM_TRAJ_LIMIT_D1 = 62  # 轨迹一阶限幅
-    PARAM_TRAJ_LIMIT_D2 = 63  # 轨迹二阶限幅
-    PARAM_TRAJ_LIMIT_D3 = 64  # 轨迹三阶限幅
-    PARAM_TRAJ_TOLERANCE = 65  # 轨迹容差
+    PARAM_ACCELERATION_LIMIT = 62  # 加速度限制
+    PARAM_DECELERATION_LIMIT = 63  # 减速度限制
     PARAM_UNDERVOLTAGE_THRESHOLD = 66  # 欠压阈值
     PARAM_OVERVOLTAGE_THRESHOLD = 67  # 过压阈值
     PARAM_OVERTEMP_THRESHOLD = 68  # 过温阈值
@@ -87,9 +76,11 @@ class Pidx:
     PARAM_CAN_RATE = 71  # CAN速率
     PARAM_CAN_ID = 72  # CAN ID
     PARAM_CAN_MODE = 73  # CAN模式
+    PARAM_FW_DUTY_THRESHOLD = 74  # 弱磁触发阈值
+    PARAM_FW_CURRENT_RATIO = 75  # 弱磁电流上限比例
     PARAM_ALL = 255  # 全部参数；写入时仅发送此 ID 表示应用全部已写入参数，重置时表示全部重置，不携带 value
-    NUM_OF_PARAM = 74  # PARAM总数
-PARAM_NUM = 74
+    NUM_OF_PARAM = 76  # PARAM总数
+PARAM_NUM = 76
 
 class Didx:
     DATA_CURRENT_U = 1  # U相电流
@@ -116,7 +107,7 @@ class Didx:
 DATA_NUM = 21
 
 class CmdId:
-    CMD_CONNECT = 240  # 连接状态
+    CMD_CONNECT = 240  # 设置连接状态并返回应用版本和支持的硬件版本范围
     CMD_HEARTBEAT = 251  # 心跳请求；只回状态包，不与示波数据流耦合
     CMD_CORE_NRST = 253  # 核心复位
     CMD_SYSTEM_RESET = 252  # 系统复位
@@ -141,13 +132,6 @@ class CmdId:
     CMD_DISABLE = 187  # 释放电机
     CMD_SET_ZERO_POS = 189  # 设置零点
     CMD_SET_LIMIT_POS = 190  # 以当前位置设置极限位置
-    CMD_IAP_ENTER = 161  # 保存目标版本和大小后进入IAP模式；保存失败不得复位
-    CMD_IAP_ERASE_FLASH = 162  # 擦除Flash
-    CMD_IAP_WRITE_FLASH = 163  # 写入Flash
-    CMD_IAP_VERIFY_FLASH = 164  # 校验Flash
-    CMD_IAP_EXIT = 165  # 退出IAP模式
-    CMD_ASK_BL_VERSION = 166  # 查询bootloader版本
-    CMD_ASK_APP_VERSION = 167  # 查询app版本
     CMD_ASK_DEVICE_MESSAGE = 168  # 查询设备信息
     CMD_DATA_STREAM = 202  # 示波数据流主动上报；由订阅决定内容
 
@@ -178,7 +162,6 @@ SensorlessList = eSensorlessList
 class eEncList:
     ENC_NONE = 0  # 禁用
     ENC_INT = 1  # 内置编码器
-    ENC_HALL = 2  # HALL编码器
     ENC_SPI = 3  # SPI编码器
     ENC_ABI = 4  # ABI编码器
     ENC_SINCOS = 5  # SIN/COS编码器
@@ -211,13 +194,6 @@ class ePosLimitMode:
     POS_LIMIT_BOTH = 3  # 双端位置限制
 
 PosLimitMode = ePosLimitMode
-
-class eTrajMode:
-    TRAJ_DISABLE = 0  # 禁用
-    TRAJ_TRAPEZOID = 1  # 梯形轨迹(斜坡缓冲)
-    TRAJ_S_CURVE = 2  # 曲线轨迹(双重缓冲)
-
-TrajMode = eTrajMode
 
 class eCanRate:
     CAN_RATE_1000K = 0  # 1Mbps
@@ -299,19 +275,11 @@ PARAMETERS = {
     18: ProtocolField(18, 'PARAM_QCLKI', 'qclki', 'q轴电流环Ki', 'A/(V·s)', 'FLD_F32', 0.0, None),
     19: ProtocolField(19, 'PARAM_CFALPHA', 'cfalpha', '电流滤波系数', '0~1', 'FLD_F32', 0.5, None),
     20: ProtocolField(20, 'PARAM_SENSORLESS', 'sensorless', '无感观测', '', 'FLD_U8', 0, [('禁用', 0), ('HFI+SMO', 1)]),
-    21: ProtocolField(21, 'PARAM_ROTOR_ENC', 'rotor_enc', '转子编码器', '', 'FLD_U8', 0, [('禁用', 0), ('内置编码器', 1), ('HALL编码器', 2), ('SPI编码器', 3), ('ABI编码器', 4), ('SIN/COS编码器', 5)]),
-    22: ProtocolField(22, 'PARAM_ABS_POS_ENC', 'abs_pos_enc', '绝对位置编码器', '', 'FLD_U8', 0, [('禁用', 0), ('内置编码器', 1), ('HALL编码器', 2), ('SPI编码器', 3), ('ABI编码器', 4), ('SIN/COS编码器', 5)]),
+    21: ProtocolField(21, 'PARAM_ROTOR_ENC', 'rotor_enc', '转子编码器', '', 'FLD_U8', 0, [('禁用', 0), ('内置编码器', 1), ('SPI编码器', 3), ('ABI编码器', 4), ('SIN/COS编码器', 5)]),
+    22: ProtocolField(22, 'PARAM_ABS_POS_ENC', 'abs_pos_enc', '绝对位置编码器', '', 'FLD_U8', 0, [('禁用', 0), ('内置编码器', 1), ('SPI编码器', 3), ('ABI编码器', 4), ('SIN/COS编码器', 5)]),
     23: ProtocolField(23, 'PARAM_THETA_OFFSET', 'theta_offset', '角度偏移', 'rad', 'FLD_F32', 0.0, None),
     24: ProtocolField(24, 'PARAM_POSITIVE_DIR', 'positive_dir', '方向反转', '', 'FLD_BOOL', False, None),
     25: ProtocolField(25, 'PARAM_HFI_SMO_THRESHOLD', 'hfi_smo_threshold', 'HFI/SMO切换阈值', 'rad/s', 'FLD_F32', 0.0, None),
-    26: ProtocolField(26, 'PARAM_HALL_PSC', 'hall_psc', '捕获时基PSC', '', 'FLD_U16', 0, None),
-    27: ProtocolField(27, 'PARAM_HALL_FILTER', 'hall_filter', '滤波系数', '', 'FLD_F32', 0.5, None),
-    28: ProtocolField(28, 'PARAM_HALL_TABLE_0', 'hall_table_0', 'HALL编码器表0', '', 'FLD_U8', 255, None),
-    29: ProtocolField(29, 'PARAM_HALL_TABLE_1', 'hall_table_1', 'HALL编码器表1', '', 'FLD_U8', 255, None),
-    30: ProtocolField(30, 'PARAM_HALL_TABLE_2', 'hall_table_2', 'HALL编码器表2', '', 'FLD_U8', 255, None),
-    31: ProtocolField(31, 'PARAM_HALL_TABLE_3', 'hall_table_3', 'HALL编码器表3', '', 'FLD_U8', 255, None),
-    32: ProtocolField(32, 'PARAM_HALL_TABLE_4', 'hall_table_4', 'HALL编码器表4', '', 'FLD_U8', 255, None),
-    33: ProtocolField(33, 'PARAM_HALL_TABLE_5', 'hall_table_5', 'HALL编码器表5', '', 'FLD_U8', 255, None),
     34: ProtocolField(34, 'PARAM_ABI_COUNT', 'abi_count', 'ABI编码器线数', 'counts/rev', 'FLD_U16', 8192, None),
     35: ProtocolField(35, 'PARAM_ABI_FILTER', 'abi_filter', '滤波系数', '', 'FLD_F32', 0.5, None),
     36: ProtocolField(36, 'PARAM_ABI_INDEX', 'abi_index', 'abi编码器有无 I输入', '', 'FLD_U8', 0, [('无', 0), ('有', 1)]),
@@ -339,11 +307,8 @@ PARAMETERS = {
     58: ProtocolField(58, 'PARAM_MIT_TMAX', 'mit_tmax', 'MIT最大扭矩', 'N·m', 'FLD_F32', 0.0, None),
     59: ProtocolField(59, 'PARAM_FWLKP', 'fwlkp', '弱磁Kp', '', 'FLD_F32', 0.0, None),
     60: ProtocolField(60, 'PARAM_FWLKI', 'fwlki', '弱磁Ki', '', 'FLD_F32', 0.0, None),
-    61: ProtocolField(61, 'PARAM_TRAJ_MODE', 'traj_mode', '轨迹规划器模式', '', 'FLD_U8', 0, [('禁用', 0), ('梯形轨迹(斜坡缓冲)', 1), ('曲线轨迹(双重缓冲)', 2)]),
-    62: ProtocolField(62, 'PARAM_TRAJ_LIMIT_D1', 'traj_limit_d1', '轨迹一阶限幅', 'unit/s', 'FLD_F32', 0.0, None),
-    63: ProtocolField(63, 'PARAM_TRAJ_LIMIT_D2', 'traj_limit_d2', '轨迹二阶限幅', 'unit/s²', 'FLD_F32', 0.0, None),
-    64: ProtocolField(64, 'PARAM_TRAJ_LIMIT_D3', 'traj_limit_d3', '轨迹三阶限幅', 'unit/s³', 'FLD_F32', 0.0, None),
-    65: ProtocolField(65, 'PARAM_TRAJ_TOLERANCE', 'traj_tolerance', '轨迹容差', '0~1', 'FLD_F32', 0.0, None),
+    62: ProtocolField(62, 'PARAM_ACCELERATION_LIMIT', 'acceleration_limit', '加速度限制', 'rad/s²', 'FLD_F32', 0.0, None),
+    63: ProtocolField(63, 'PARAM_DECELERATION_LIMIT', 'deceleration_limit', '减速度限制', 'rad/s²', 'FLD_F32', 0.0, None),
     66: ProtocolField(66, 'PARAM_UNDERVOLTAGE_THRESHOLD', 'undervoltage_threshold', '欠压阈值', 'V', 'FLD_F32', 20, None),
     67: ProtocolField(67, 'PARAM_OVERVOLTAGE_THRESHOLD', 'overvoltage_threshold', '过压阈值', 'V', 'FLD_F32', 26, None),
     68: ProtocolField(68, 'PARAM_OVERTEMP_THRESHOLD', 'overtemp_threshold', '过温阈值', '℃', 'FLD_F32', 80, None),
@@ -352,6 +317,8 @@ PARAMETERS = {
     71: ProtocolField(71, 'PARAM_CAN_RATE', 'can_rate', 'CAN速率', '', 'FLD_U8', 0, [('1Mbps', 0), ('500Kbps', 1)]),
     72: ProtocolField(72, 'PARAM_CAN_ID', 'can_id', 'CAN ID', '', 'FLD_U32', 1, None),
     73: ProtocolField(73, 'PARAM_CAN_MODE', 'can_mode', 'CAN模式', '', 'FLD_U8', 0, [('静默模式', 0), ('响应模式', 1)]),
+    74: ProtocolField(74, 'PARAM_FW_DUTY_THRESHOLD', 'fw_duty_threshold', '弱磁触发阈值', '0~1', 'FLD_F32', 0.95, None),
+    75: ProtocolField(75, 'PARAM_FW_CURRENT_RATIO', 'fw_current_ratio', '弱磁电流上限比例', '0~1', 'FLD_F32', 1.0, None),
 }
 PARAM_BY_NAME = {field.id_name: field for field in PARAMETERS.values()}
 

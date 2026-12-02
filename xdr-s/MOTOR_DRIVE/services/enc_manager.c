@@ -3,7 +3,6 @@
 #include "bsp_math.h"
 #include "enc_abi.h"
 #include "enc_as5047.h"
-#include "enc_hall.h"
 #include "enc_mt6816.h"
 #include "enc_mt6835.h"
 #include "enc_sincos.h"
@@ -14,7 +13,6 @@ bool em_init(tEncManager *em, tParameter *param) {
     em->positive_drive = param->positive_dir ? 1 : -1;
 
     const tEncDevHandle *handle;
-    tHallEncCfg hall_cfg;
     tAbiCfg abi_cfg;
     tSinCosEncCfg sincos_cfg;
     void *cfg = NULL;
@@ -23,19 +21,6 @@ bool em_init(tEncManager *em, tParameter *param) {
             return true;
         case ENC_INT:
             handle = Get_EncIntHandle();
-            break;
-        case ENC_HALL:
-            handle = Get_EncHallHandle();
-            hall_cfg.sequence[0] = param->hall_table_0;
-            hall_cfg.sequence[1] = param->hall_table_1;
-            hall_cfg.sequence[2] = param->hall_table_2;
-            hall_cfg.sequence[3] = param->hall_table_3;
-            hall_cfg.sequence[4] = param->hall_table_4;
-            hall_cfg.sequence[5] = param->hall_table_5;
-            hall_cfg.prescaler = param->hall_psc;
-            hall_cfg.filter = param->hall_filter;
-
-            cfg = &hall_cfg;
             break;
         case ENC_SPI:
             switch (param->enc_chip) {

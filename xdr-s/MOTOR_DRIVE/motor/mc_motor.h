@@ -20,7 +20,7 @@ typedef struct {
     tParameter param;             /* 当前协议参数快照 */
     tMotorTiming timing;
     tMotorOps port;
-    tMcMode mode;
+    eMotorState mode;
     tCmdCfg pending_config;
     tCmdValue pending_value;
     bool value_pending;
@@ -37,11 +37,11 @@ typedef struct {
 void motor_init(tMotorCtrl *motor, const tParameter *param,
                         const tMotorTiming *timing, const tMotorOps *port);
 /* IDLE 时应用参数。服务层负责配置和指令有效性。 */
-void motor_config(tMotorCtrl *motor, const tParameter *param);
+bool motor_config(tMotorCtrl *motor, const tParameter *param);
 /* IDLE 时提交配置，配置时隙完成后开始运行。 */
-void motor_cmd_cfg(tMotorCtrl *motor, const tCmdCfg *cfg);
+bool motor_cmd_cfg(tMotorCtrl *motor, const tCmdCfg *cfg);
 /* 提交当前模式的新目标值，在下一个运动时隙消费。 */
-void motor_cmd_set(tMotorCtrl *motor, const tCmdValue *cmd);
+bool motor_cmd_set(tMotorCtrl *motor, const tCmdValue *cmd);
 /* 服务层调用此接口立即关断 PWM。 */
 void motor_stop(tMotorCtrl *motor);
 void motor_zero(tMotorCtrl *motor);

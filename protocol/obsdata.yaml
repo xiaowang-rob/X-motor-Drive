@@ -140,18 +140,25 @@ fields:
       comment: 电机状态
       items:
         - id_name: MOTOR_IDLE
+          id: 0
           comment: 释放
         - id_name: MOTOR_STARTING
+          id: 1
           comment: 启动中
         - id_name: MOTOR_OPENLOOP
+          id: 2
           comment: 开环模式
         - id_name: MOTOR_CURRENT_MODE
+          id: 3
           comment: 电流模式
         - id_name: MOTOR_SPEED_MODE
+          id: 4
           comment: 速度模式
         - id_name: MOTOR_POSITION_MODE
+          id: 5
           comment: 位置模式
         - id_name: MOTOR_MIT_MODE
+          id: 6
           comment: MIT模式
   - field: fault
     name: 故障

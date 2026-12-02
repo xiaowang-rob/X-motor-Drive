@@ -21,7 +21,6 @@ add_library(motor_drive STATIC
         motor/common/mit.c
         motor/common/pid.c
         motor/common/pll.c
-        motor/common/trajectory.c
         motor/control/mc_controller.c
         motor/control/mc_motion.c
         motor/control/mc_pwm.c

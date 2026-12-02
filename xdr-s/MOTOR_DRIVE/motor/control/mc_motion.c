@@ -15,50 +15,49 @@ void motion_begin(tMcMotion *s, const tCmdCfg *cfg, const tParameter *p,
     *s = (tMcMotion){
         .cfg = *cfg,
         .ref.pos = r->pos,
-        .ref.vel = cfg->mode == MC_MODE_VELOCITY ? r->vel : 0.0f,
+        .ref.vel = cfg->mode == MOTOR_SPEED_MODE ? r->vel : 0.0f,
         .target_speed = r->vel,
-        /* 速度模式复用协议的 D1、D2，分别作为加速、减速率。 */
-        .accel_step = p->traj_limit_d1 * dt,
-        .decel_step = p->traj_limit_d2 * dt,
+        .accel_step = p->acceleration_limit * dt,
+        .decel_step = p->deceleration_limit * dt,
         .phase = r->theta_e
     };
 }
 
 void motion_accept(tMcMotion *s, const tCmdValue *c, const tParameter *p) {
     switch (s->cfg.mode) {
-    case MC_MODE_OPENLOOP:
+    case MOTOR_OPENLOOP:
         if (s->cfg.config.openloop_speed_control)
             s->ref.vel_e = c->value.openloop.value;
         else
             s->phase = MATH_ANGLE_2PI(c->value.openloop.value);
         s->ref.openloop_duty = MATH_CLAMP(c->value.openloop.duty, 0.0f, 1.0f);
         break;
-    case MC_MODE_CURRENT: {
+    case MOTOR_CURRENT_MODE: {
         float iq = c->value.current;
         if (s->cfg.config.torque_control)
             iq /= p->motor_ke;
         s->ref.iq = MATH_CLAMP(iq, -p->motor_rated_current, p->motor_rated_current);
         break;
     }
-    case MC_MODE_VELOCITY:
+    case MOTOR_SPEED_MODE:
         s->target_speed = MATH_CLAMP(c->value.vel, -p->velocity_limit, p->velocity_limit);
         break;
-    case MC_MODE_POSITION:
+    case MOTOR_POSITION_MODE:
         s->ref.pos = position_limit(c->value.position.pos, p);
         break;
-    case MC_MODE_MIT:
+    case MOTOR_MIT_MODE:
         s->ref.pos = position_limit(c->value.mit.pos, p);
         s->ref.vel = MATH_CLAMP(c->value.mit.vel, -p->velocity_limit, p->velocity_limit);
         s->ref.tau_ff = MATH_CLAMP(c->value.mit.tau_ff, -p->mit_tmax, p->mit_tmax);
         break;
-    case MC_MODE_IDLE:
-    case MC_MODE_STARTING:
+    case MOTOR_IDLE:
+    case MOTOR_STARTING:
         break;
     }
 }
 
 void motion_step(tMcMotion *s) {
-    if (s->cfg.mode != MC_MODE_VELOCITY)
+    if (s->cfg.mode != MOTOR_SPEED_MODE)
         return;
 
     float speed = s->ref.vel;

@@ -5,7 +5,8 @@
 static usb_rx_frame_cb rx_cb;
 static void *rx_ctx;
 static bool open_dev(void *dev) { return dev != NULL; }
-static bool send_msg(void *dev, const uint8_t *data, uint16_t len) {
+static bool send_msg(void *dev, uint8_t id, const uint8_t *data, uint16_t len) {
+    (void)id;
     return dev != NULL && data != NULL && len != 0;
 }
 static void set_rx(void *dev, usb_rx_frame_cb cb, void *ctx) {
@@ -15,7 +16,9 @@ static void set_rx(void *dev, usb_rx_frame_cb cb, void *ctx) {
 }
 
 int main(void) {
-    static const tUsbOps ops = {open_dev, send_msg, set_rx, open_dev};
+    static const tUsbOps ops = {
+        .open = open_dev, .send = send_msg, .set_rx_cb = set_rx, .is_ready = open_dev,
+    };
     int dev = 0;
     const tUsbDevHandle handle = {&ops, &dev};
     uint8_t slots[2 * (8 + 2)];

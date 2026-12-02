@@ -2,8 +2,8 @@
 """从 protocol/*.yaml 生成命令枚举、参数/观测元数据和设备常量。
 
 payload 描述仅供查阅，不参与生成或校验。
-固件 payload 宏手工维护于 firmware/app/payload.h，
-上位机编解码手工维护于 software/app/services/payload_codec.py。
+固件 payload 宏手工维护于 xdr-s/MOTOR_DRIVE/app/payload.h，
+上位机编解码手工维护于 xdr-tool/app/services/payload_codec.py。
 使用 --check 检查生成文件是否与 YAML 元数据一致。
 """
 import argparse
@@ -20,6 +20,21 @@ NOTE = "# 此文件由 protocol/gen_protocol.py 自动生成，请勿手动修�
 
 def _hex(value):
     return f"0x{value:02X}"
+
+
+def _numbered(items, start):
+    seen = set()
+    for index, item in enumerate(items, start):
+        value = item.get("id", index)
+        value = int(value, 0) if isinstance(value, str) else value
+        if type(value) is not int or not start <= value <= 255 or value in seen:
+            raise ValueError(f"无效或重复的协议 ID: {item['id_name']}={value}")
+        seen.add(value)
+        yield value, item
+
+
+def _field_limit(fields):
+    return max((value for value, _ in _numbered(fields, 1)), default=0) + 1
 
 
 def _render_class(name, entries, alias=True):
@@ -48,13 +63,13 @@ def _render_init(types, params, obs, doc):
         ("Didx", obs["fields"], "DATA", "DATA_NUM"),
     ):
         entries = [(field["id_name"], index, field.get("name", ""))
-                   for index, field in enumerate(fields, 1)]
+                   for index, field in _numbered(fields, 1)]
         if prefix == "PARAM":
             entries.extend((item["id_name"], int(item["id"], 0), item.get("comment", ""))
                            for item in params.get("special_ids", []))
-        entries.append((f"NUM_OF_{prefix}", len(fields) + 1, f"{prefix}总数"))
+        entries.append((f"NUM_OF_{prefix}", _field_limit(fields), f"{prefix}总数"))
         lines.extend(_render_class(class_name, entries, alias=False))
-        lines.append(f"{count_name} = {len(fields) + 1}")
+        lines.append(f"{count_name} = {_field_limit(fields)}")
         lines.append("")
     lines.extend(_render_class("CmdId", [
         (command["id_name"], command["id"], command.get("comment", ""))
@@ -79,7 +94,7 @@ def _render_init(types, params, obs, doc):
             continue
         seen_options[name] = option
         lines.extend(_render_class(name, [(item["id_name"], index, item.get("comment", ""))
-                                          for index, item in enumerate(option["items"])]))
+                                          for index, item in _numbered(option["items"], 0)]))
         lines.append("")
     lines.append("eCmdId = CmdId")
     lines.append("FbId = FeedBack")
@@ -97,9 +112,9 @@ def _render_init(types, params, obs, doc):
     ])
     for variable, fields, index in (("PARAMETERS", params["fields"], "Pidx"), ("OBSDATA", obs["fields"], "Didx")):
         lines.append(f"{variable} = {{")
-        for position, field in enumerate(fields, 1):
+        for position, field in _numbered(fields, 1):
             options = field.get("options", {}).get("items", [])
-            option_data = [(item.get("comment", ""), pos) for pos, item in enumerate(options)] or None
+            option_data = [(item.get("comment", ""), pos) for pos, item in _numbered(options, 0)] or None
             lines.append("    %d: ProtocolField(%d, %r, %r, %r, %r, %r, %r, %r)," % (
                 position, position, field["id_name"], field["field"], field.get("name", ""),
                 field.get("unit", ""), field["val_type"], field.get("default", 0), option_data))
@@ -160,7 +175,7 @@ def _render_c_headers(types, params, obs, doc):
         fields = data["fields"]
         lines = ['#include "fieldvaluetype.h"', ""]
         entries = [(field["id_name"], _hex(index), field.get("name", ""))
-                   for index, field in enumerate(fields, 1)]
+                   for index, field in _numbered(fields, 1)]
         entries.extend((item["id_name"], item["id"], item.get("comment", ""))
                        for item in data.get("special_ids", []))
         lines += _c_enum(data["enum_name"], entries)
@@ -170,12 +185,12 @@ def _render_c_headers(types, params, obs, doc):
             if option and option["enum_name"] not in seen:
                 seen.add(option["enum_name"])
                 lines += _c_enum(option["enum_name"], [(item["id_name"], index, item.get("comment", ""))
-                                                         for index, item in enumerate(option["items"])])
+                                                         for index, item in _numbered(option["items"], 0)])
         lines += ["typedef struct", "{"]
         for field in fields:
             ctype = value_types[field["val_type"]]["c_type"]
             lines.append(f"    {ctype} {'*' if pointers else ''}{field['field']};")
-        lines += [f"}} {data['struct_name']};", "", f"#define {prefix}_NUM {_hex(len(fields) + 1)}", ""]
+        lines += [f"}} {data['struct_name']};", "", f"#define {prefix}_NUM {_hex(_field_limit(fields))}", ""]
         rows = []
         for field in fields:
             args = [field["id_name"], field["field"], field["val_type"]]

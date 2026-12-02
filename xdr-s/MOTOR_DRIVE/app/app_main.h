@@ -21,7 +21,7 @@
 
 bool app_main_init(void);
 
-void app_main_config(void);
+bool app_main_config(void);
 
 void app_main_start(void);
 

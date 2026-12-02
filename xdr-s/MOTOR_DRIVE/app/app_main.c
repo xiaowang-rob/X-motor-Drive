@@ -24,11 +24,18 @@ static const tAppCmdServices cmd_services = {
     .tune = &tune,
 };
 
-static void motor_read_sample(tMcSample *sample);
+static void motor_read_sample(tMcSample *sample) {
+    gd_read_sample(&gate_drv, sample->current, &sample->vbus);
+    sample->angle = enc_manager.theta_r;
+}
 
-static void motor_enable(bool enable);
+static void motor_enable(bool enable) {
+    gd_pwmenable(&gate_drv, enable);
+}
 
-static void motor_set_pwm(const tPwm *pwm);
+static void motor_set_pwm(const tPwm *pwm) {
+    gd_output(&gate_drv, pwm->duty[0], pwm->duty[1], pwm->duty[2]);
+}
 
 const static tMotorOps motor_ops = {
     .read_sample = motor_read_sample,
@@ -86,12 +93,18 @@ bool app_main_init(void) {
     if (!comm_init(&comm))
         return false;
     // 栅极驱动模块初始化
-    gd_init(&gate_drv);
+    return gd_init(&gate_drv);
+}
 
+bool app_main_config(void) {
+    if (!motor_config(&motor, &param.value))
+        return false;
+
+    protection_config(&pro_manager, &param.value);
     return true;
 }
 
-void app_param_apply(void) {
+static void app_param_apply(void) {
     // 配置保护服务
     protection_config(&pro_manager, &param.value);
     // 配置电机控制总线

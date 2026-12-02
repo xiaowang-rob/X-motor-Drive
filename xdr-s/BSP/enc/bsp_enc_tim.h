@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 // TIM3 捕获链路层：引脚/时钟初始化、IRQ 分发与寄存器访问。
-// ABI / Hall 驱动互斥使用 TIM3，open 时注册自己的 ISR，close 时注销。
+// ABI 驱动使用 TIM3，open 时注册自己的 ISR，close 时注销。
 // 具体编码器只填写模式参数，不直接访问 TIM3 寄存器。
 
 typedef struct {

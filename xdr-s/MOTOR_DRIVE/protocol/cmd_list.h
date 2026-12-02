@@ -4,7 +4,7 @@
 
 typedef enum
 {
-    CMD_CONNECT = 0xF0, /* 连接状态 */
+    CMD_CONNECT = 0xF0, /* 设置连接状态并返回应用版本和支持的硬件版本范围 */
     CMD_HEARTBEAT = 0xFB, /* 心跳请求；只回状态包，不与示波数据流耦合 */
     CMD_CORE_NRST = 0xFD, /* 核心复位 */
     CMD_SYSTEM_RESET = 0xFC, /* 系统复位 */
@@ -29,13 +29,6 @@ typedef enum
     CMD_DISABLE = 0xBB, /* 释放电机 */
     CMD_SET_ZERO_POS = 0xBD, /* 设置零点 */
     CMD_SET_LIMIT_POS = 0xBE, /* 以当前位置设置极限位置 */
-    CMD_IAP_ENTER = 0xA1, /* 保存目标版本和大小后进入IAP模式；保存失败不得复位 */
-    CMD_IAP_ERASE_FLASH = 0xA2, /* 擦除Flash */
-    CMD_IAP_WRITE_FLASH = 0xA3, /* 写入Flash */
-    CMD_IAP_VERIFY_FLASH = 0xA4, /* 校验Flash */
-    CMD_IAP_EXIT = 0xA5, /* 退出IAP模式 */
-    CMD_ASK_BL_VERSION = 0xA6, /* 查询bootloader版本 */
-    CMD_ASK_APP_VERSION = 0xA7, /* 查询app版本 */
     CMD_ASK_DEVICE_MESSAGE = 0xA8, /* 查询设备信息 */
     CMD_DATA_STREAM = 0xCA, /* 示波数据流主动上报；由订阅决定内容 */
 } eCmdId;

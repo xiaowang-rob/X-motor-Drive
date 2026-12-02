@@ -11,8 +11,7 @@ STATUS_STREAM_IDS = (
     Didx.DATA_VBUS,
     Didx.DATA_DRIVER_TEMP,
 )
-MAX_STREAM_CHANNELS = 5
-IAP_MAX_DATA = 124
+MAX_STREAM_CHANNELS = 3
 
 # 参数和观测项仍使用生成的元数据，基础值的字节表示由上位机维护。
 _VALUE_FORMATS = {
@@ -178,9 +177,18 @@ def pack_stream_set(channel_ids):
     return bytes([len(ids), *ids])
 
 
+def unpack_connect_versions(payload):
+    """三个小端 u32，版本编码为 0x00MMmmpp。"""
+    _length(payload, 12)
+    return tuple(
+        f"{version >> 16}.{(version >> 8) & 0xFF}.{version & 0xFF}"
+        for version in struct.unpack("<III", payload)
+    )
+
+
 def pack_heartbeat(status_values):
     """[state:u8][fault:u8][vbus:u16 / 2^8][driver_temp:u8][motor_temp:u8]。"""
-    if len(status_values) != len(STATUS_STREAM_IDS):
+    if len(status_values) != 5:
         raise ValueError("心跳状态块数量不匹配")
     state, fault, vbus, driver_temp, motor_temp = status_values
     buf = bytearray(6)
@@ -294,38 +302,3 @@ def pack_mit_ctrl(position, velocity=0.0, torque=0.0, velocity_exp=6, torque_exp
     scales = (-int(velocity_exp) & 0x0F) | ((-int(torque_exp) & 0x0F) << 4)
     return (position_raw.to_bytes(3, "little", signed=True) + bytes([scales])
             + struct.pack("<hh", velocity_raw, torque_raw))
-
-
-def pack_iap_enter(version, size):
-    buf = bytearray(8)
-    _pack(buf, "<I", 0, _integer(version, 0, 0xFFFFFF))
-    _pack(buf, "<I", 4, _integer(size, 8, 0xFFFFFFFF))
-    return bytes(buf)
-
-
-def pack_iap_erase(size):
-    buf = bytearray(4)
-    _pack(buf, "<I", 0, _integer(size, 0, 0xFFFFFFFF))
-    return bytes(buf)
-
-
-def pack_iap_write(offset, data):
-    data = bytes(data)
-    if len(data) > IAP_MAX_DATA:
-        raise ValueError("IAP 数据过长")
-    buf = bytearray(4 + len(data))
-    _pack(buf, "<I", 0, _integer(offset, 0, 0xFFFFFFFF))
-    buf[4:] = data
-    return bytes(buf)
-
-
-def unpack_iap_write_ack(payload):
-    _length(payload, 5)
-    return struct.unpack("<IB", payload)
-
-
-def pack_iap_verify(crc32, size):
-    buf = bytearray(8)
-    _pack(buf, "<I", 0, _integer(crc32, 0, 0xFFFFFFFF))
-    _pack(buf, "<I", 4, _integer(size, 0, 0xFFFFFFFF))
-    return bytes(buf)

@@ -29,7 +29,7 @@
 
 #define TIC_PWM 4249 //PWM arr
 #define F_PWM PWM_FREQ// PWM频率
-#define T_PWM (1/F_PWM) //pwm 周期
+#define T_PWM (1.0f / F_PWM) //pwm 周期
 #define F_CON  F_PWM // 控制基频 (Hz)
 #define T_CON  T_PWM // 控制周期 (s)
 

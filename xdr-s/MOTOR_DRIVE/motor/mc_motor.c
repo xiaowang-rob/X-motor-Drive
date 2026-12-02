@@ -21,13 +21,13 @@ enum {
 
 _Static_assert(MC_SLOT_VELOCITY + 1 == MC_MEDIUM_MIN_DIV, "invalid medium schedule");
 
-static void run_motion_slot(tMotorCtrl *m, tMcMode mode) {
+static void run_motion_slot(tMotorCtrl *m, eMotorState mode) {
     uint32_t token = bsp_critical_enter();
     if (m->mode != mode) {
         bsp_critical_exit(token);
         return;
     }
-    bool starting = mode == MC_MODE_STARTING;
+    bool starting = mode == MOTOR_STARTING;
     tCmdCfg cfg;
     tCmdValue value;
     if (starting)
@@ -46,7 +46,7 @@ static void run_motion_slot(tMotorCtrl *m, tMcMode mode) {
     motion_step(&m->motion);
 }
 
-static void run_medium_slot(tMotorCtrl *m, uint16_t slot, tMcMode mode) {
+static void run_medium_slot(tMotorCtrl *m, uint16_t slot, eMotorState mode) {
     const tRef *ref = motion_reference(&m->motion);
     const tRotor *rotor = &m->sensor.rotor;
     switch (slot) {
@@ -57,7 +57,7 @@ static void run_medium_slot(tMotorCtrl *m, uint16_t slot, tMcMode mode) {
         ctrl_measure(&m->ctrl, m->sensor.i_dq);
         break;
     case MC_SLOT_CONFIG:
-        if (mode == MC_MODE_STARTING) {
+        if (mode == MOTOR_STARTING) {
             ctrl_configure(&m->ctrl, &m->param, &m->timing, &m->motion.cfg);
             uint32_t token = bsp_critical_enter();
             if (m->mode == mode)
@@ -87,7 +87,7 @@ void motor_init(tMotorCtrl *m, const tParameter *p,
                 const tMotorTiming *t, const tMotorOps *port) {
     assert(mc_config_valid(p, t));
     memset(m, 0, sizeof(*m));
-    m->mode = MC_MODE_IDLE;
+    m->mode = MOTOR_IDLE;
     m->param = *p;
     m->timing = *t;
     m->port = *port;
@@ -95,41 +95,48 @@ void motor_init(tMotorCtrl *m, const tParameter *p,
     reset_algorithms(m);
 }
 
-void motor_config(tMotorCtrl *m, const tParameter *p) {
-    assert(mc_config_valid(p, &m->timing));
+bool motor_config(tMotorCtrl *m, const tParameter *p) {
+    if (!mc_config_valid(p, &m->timing))
+        return false;
+
     uint32_t token = bsp_critical_enter();
-    if (m->mode == MC_MODE_IDLE) {
+    bool accepted = m->mode == MOTOR_IDLE;
+    if (accepted) {
         m->param = *p;
         reset_algorithms(m);
     }
     bsp_critical_exit(token);
+    return accepted;
 }
 
-void motor_cmd_cfg(tMotorCtrl *m, const tCmdCfg *cfg) {
+bool motor_cmd_cfg(tMotorCtrl *m, const tCmdCfg *cfg) {
     uint32_t token = bsp_critical_enter();
-    if (m->mode == MC_MODE_IDLE && mc_mode_is_active(cfg->mode)) {
-        assert(cmd_config_valid(cfg, &m->param));
+    bool accepted = m->mode == MOTOR_IDLE && cmd_config_valid(cfg, &m->param);
+    if (accepted) {
         m->pending_config = *cfg;
         m->value_pending = false;
         m->medium_slot = MC_SLOT_MOTION;
-        m->mode = MC_MODE_STARTING;
+        m->mode = MOTOR_STARTING;
     }
     bsp_critical_exit(token);
+    return accepted;
 }
 
-void motor_cmd_set(tMotorCtrl *m, const tCmdValue *cmd) {
+bool motor_cmd_set(tMotorCtrl *m, const tCmdValue *cmd) {
     uint32_t token = bsp_critical_enter();
-    tMcMode mode = m->mode == MC_MODE_STARTING ? m->pending_config.mode : m->mode;
-    if (mc_mode_is_active(mode) && cmd->mode == mode) {
+    eMotorState mode = m->mode == MOTOR_STARTING ? m->pending_config.mode : m->mode;
+    bool accepted = mc_mode_is_active(mode) && cmd->mode == mode;
+    if (accepted) {
         m->pending_value = *cmd;
         m->value_pending = true;
     }
     bsp_critical_exit(token);
+    return accepted;
 }
 
 void motor_stop(tMotorCtrl *m) {
     uint32_t token = bsp_critical_enter();
-    m->mode = MC_MODE_IDLE;
+    m->mode = MOTOR_IDLE;
     m->value_pending = false;
     pwm_off(m);
     bsp_critical_exit(token);
@@ -137,7 +144,7 @@ void motor_stop(tMotorCtrl *m) {
 
 void motor_zero(tMotorCtrl *m) {
     uint32_t token = bsp_critical_enter();
-    if (m->mode == MC_MODE_IDLE) {
+    if (m->mode == MOTOR_IDLE) {
         sensor_zero(&m->sensor);
     }
     bsp_critical_exit(token);
@@ -146,7 +153,7 @@ void motor_zero(tMotorCtrl *m) {
 void motor_tick(tMotorCtrl *m) {
     uint32_t token = bsp_critical_enter();
     tPwm pwm = m->pwm;
-    tMcMode mode = m->mode;
+    eMotorState mode = m->mode;
     uint16_t slot = m->medium_slot;
     bsp_critical_exit(token);
 
@@ -157,7 +164,7 @@ void motor_tick(tMotorCtrl *m) {
 
     bool active = mc_mode_is_active(mode);
     if (active) {
-        float angle = mode == MC_MODE_OPENLOOP
+        float angle = mode == MOTOR_OPENLOOP
             ? motion_openloop_angle(&m->motion, m->timing.dt)
             : m->sensor.rotor.theta_e;
         if (!pwm.enabled)
@@ -170,7 +177,7 @@ void motor_tick(tMotorCtrl *m) {
         mc_pwm_modulate(duty, m->sensor.sin, m->sensor.cos, pwm.duty);
     } else {
         sensor_current(&m->sensor, sample.current);
-        if (mode == MC_MODE_IDLE)
+        if (mode == MOTOR_IDLE)
             return;
     }
 

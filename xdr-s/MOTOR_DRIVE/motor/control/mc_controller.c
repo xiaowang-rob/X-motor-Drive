@@ -11,7 +11,7 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
                     const tCmdCfg *cfg) {
     *c = (tCtrl){.mode = cfg->mode, .imax = p->motor_rated_current,
                  .q_limit = p->motor_rated_current, .velocity_limit = p->velocity_limit};
-    if (cfg->mode == MC_MODE_OPENLOOP)
+    if (cfg->mode == MOTOR_OPENLOOP)
         return;
 
     float medium_dt = t->dt * t->medium_div;
@@ -19,7 +19,7 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
     pi_init(&c->iq, p->qclkp, p->qclki, t->dt, -1.0f, 1.0f);
 
     switch (cfg->mode) {
-    case MC_MODE_POSITION: {
+    case MOTOR_POSITION_MODE: {
         c->cascade_position = p->pos_pidmode == POS_PID_PVC;
         float dt = c->cascade_position ? medium_dt * MC_PVC_DIV : medium_dt;
         float limit = c->cascade_position ? c->velocity_limit : c->imax;
@@ -28,13 +28,16 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
             pi_init(&c->vel, p->vlkp, p->vlki, medium_dt, -c->imax, c->imax);
         break;
     }
-    case MC_MODE_VELOCITY:
+    case MOTOR_SPEED_MODE:
         pi_init(&c->vel, p->vlkp, p->vlki, medium_dt, -c->imax, c->imax);
         c->fw_enable = cfg->config.fw_enable;
-        if (c->fw_enable)
-            pi_init(&c->fw, p->fwlkp, p->fwlki, medium_dt, -c->imax, 0.0f);
+        if (c->fw_enable) {
+            c->fw_duty_threshold = p->fw_duty_threshold;
+            float fw_current_max = c->imax * p->fw_current_ratio;
+            pi_init(&c->fw, p->fwlkp, p->fwlki, medium_dt, -fw_current_max, 0.0f);
+        }
         break;
-    case MC_MODE_MIT:
+    case MOTOR_MIT_MODE:
         c->inv_kt = 1.0f / p->motor_ke;
         mit_init(&c->mit, MATH_CLAMP(cfg->config.mit.kp, 0.0f, p->mit_kpmax),
                  MATH_CLAMP(cfg->config.mit.kd, 0.0f, p->mit_kdmax), p->mit_tmax, medium_dt, 0.05f);
@@ -51,10 +54,10 @@ void ctrl_measure(tCtrl *c, tDq current) {
 }
 
 void ctrl_position_step(tCtrl *c, const tRef *ref, const tRotor *rotor) {
-    if (c->mode == MC_MODE_MIT) {
+    if (c->mode == MOTOR_MIT_MODE) {
         float torque = mit_update(&c->mit, ref->pos, rotor->pos, ref->vel, rotor->vel, ref->tau_ff);
         c->qref = MATH_CLAMP(torque * c->inv_kt, -c->imax, c->imax);
-    } else if (c->mode == MC_MODE_POSITION) {
+    } else if (c->mode == MOTOR_POSITION_MODE) {
         if (c->cascade_position && c->pvc_remaining) {
             --c->pvc_remaining;
             return;
@@ -70,15 +73,14 @@ void ctrl_position_step(tCtrl *c, const tRef *ref, const tRotor *rotor) {
 }
 
 void ctrl_velocity_step(tCtrl *c, const tRef *ref, const tRotor *rotor) {
-    if (c->mode != MC_MODE_VELOCITY && !(c->mode == MC_MODE_POSITION && c->cascade_position))
+    if (c->mode != MOTOR_SPEED_MODE && !(c->mode == MOTOR_POSITION_MODE && c->cascade_position))
         return;
 
-    if (c->mode == MC_MODE_VELOCITY)
+    if (c->mode == MOTOR_SPEED_MODE)
         c->vref = ref->vel;
     c->qref = pi_update(&c->vel, c->vref, rotor->vel);
     if (c->fw_enable) {
-        /* 当前协议只提供弱磁 PI 增益。 */
-        float id = pi_update(&c->fw, 0.95f, c->duty_output);
+        float id = pi_update(&c->fw, c->fw_duty_threshold, c->duty_output);
         c->iref.d = id;
         c->q_limit = MATH_SQRTF(MATH_MAXF(0.0f, (c->imax - id) * (c->imax + id)));
         float applied = MATH_CLAMP(c->qref, -c->q_limit, c->q_limit);
@@ -88,12 +90,12 @@ void ctrl_velocity_step(tCtrl *c, const tRef *ref, const tRotor *rotor) {
 }
 
 tDq ctrl_step(tCtrl *c, const tRef *ref, tDq current) {
-    if (c->mode == MC_MODE_OPENLOOP) {
+    if (c->mode == MOTOR_OPENLOOP) {
         c->duty = (tDq){ref->openloop_duty, 0.0f};
         return c->duty;
     }
 
-    float iq = c->mode == MC_MODE_CURRENT ? ref->iq : c->qref;
+    float iq = c->mode == MOTOR_CURRENT_MODE ? ref->iq : c->qref;
     c->iref.q = MATH_CLAMP(iq, -c->q_limit, c->q_limit);
     float d_offset = c->voltage_compensation_duty.d + c->hfi_duty_d;
     float q_offset = c->voltage_compensation_duty.q;

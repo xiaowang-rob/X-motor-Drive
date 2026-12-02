@@ -84,6 +84,15 @@ static inline int payload_i4(uint8_t nibble) {
         (_out_length) = 6;                                                     \
     } while (0)
 
+#define CONNECT_RESPONSE_SIZE 12U
+
+static inline void payload_connect_versions(uint8_t *out, uint32_t app,
+                                            uint32_t hw_min, uint32_t hw_max) {
+    payload_put_u32(out, app);
+    payload_put_u32(out + 4U, hw_min);
+    payload_put_u32(out + 8U, hw_max);
+}
+
 #define DEPACK_CONNECT_REQUEST(_out_length, _packet, _state)                   \
     do {                                                                       \
         (_state) = ((const uint8_t *)(_packet))[0];                            \
@@ -184,38 +193,6 @@ static inline int payload_i4(uint8_t nibble) {
                       payload_pow2(payload_i4(_payload_in[3]));                \
         (_torque) = payload_i16(_payload_in + 6) *                             \
                     payload_pow2(payload_i4(_payload_in[3] >> 4));             \
-        (_out_length) = 8;                                                     \
-    } while (0)
-
-/* IAP：u32 字段均为小端。 */
-#define DEPACK_IAP_ENTER_REQUEST(_out_length, _packet, _version, _size)        \
-    do {                                                                       \
-        const uint8_t *_payload_in = (_packet);                                \
-        (_version) = payload_u32(_payload_in);                                 \
-        (_size) = payload_u32(_payload_in + 4);                                \
-        (_out_length) = 8;                                                     \
-    } while (0)
-
-#define DEPACK_IAP_ERASE_FLASH_REQUEST(_out_length, _packet, _size)            \
-    do {                                                                       \
-        (_size) = payload_u32(_packet);                                        \
-        (_out_length) = 4;                                                     \
-    } while (0)
-
-#define ENPACK_IAP_WRITE_FLASH_RESPONSE(                                       \
-    _out_length, _packet, _offset, _status)                                    \
-    do {                                                                       \
-        uint8_t *_payload_out = (_packet);                                     \
-        payload_put_u32(_payload_out, (_offset));                              \
-        _payload_out[4] = (uint8_t)(_status);                                  \
-        (_out_length) = 5;                                                     \
-    } while (0)
-
-#define DEPACK_IAP_VERIFY_FLASH_REQUEST(_out_length, _packet, _crc32, _size)   \
-    do {                                                                       \
-        const uint8_t *_payload_in = (_packet);                                \
-        (_crc32) = payload_u32(_payload_in);                                   \
-        (_size) = payload_u32(_payload_in + 4);                                \
         (_out_length) = 8;                                                     \
     } while (0)
 

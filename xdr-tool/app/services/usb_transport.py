@@ -128,8 +128,8 @@ class UsbTransport:
         if device is None:
             raise RuntimeError("USB 设备未打开")
         try:
-            # 大小为 packet 的倍数；允许最大帧、短包、ZLP 和多次传输重组。
-            return bytes(device.read(0x81, 65 * USB_PACKET_SIZE, timeout=100))
+            # 每次读一个 Bulk 包，将收到的字节立即交给帧解析器。
+            return bytes(device.read(0x81, USB_PACKET_SIZE, timeout=100))
         except usb_core.USBTimeoutError:
             return b""  # 无数据不是断线；业务层负责心跳超时。
 
@@ -139,9 +139,6 @@ class UsbTransport:
             raise RuntimeError("USB 设备未打开")
         if device.write(0x01, packet, timeout=500) != len(packet):
             raise IOError("USB 发送不完整")
-        if len(packet) % USB_PACKET_SIZE == 0:
-            if device.write(0x01, b"", timeout=500) != 0:
-                raise IOError("USB ZLP 发送失败")
 
     def close(self):
         device, self._device = self._device, None

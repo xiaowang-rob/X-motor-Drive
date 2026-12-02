@@ -16,8 +16,13 @@ class ProtocolTest(unittest.TestCase):
                          bytes([eMotorState.MOTOR_OPENLOOP, 1]))
         self.assertEqual(codec.pack_ctrl_config_mit(1.0, 2.0),
                          bytes([eMotorState.MOTOR_MIT_MODE]) + bytes.fromhex("10000001000002"))
-        self.assertEqual(codec.pack_iap_erase(1024), b"\x00\x04\x00\x00")
-        self.assertEqual(codec.pack_iap_verify(0x12345678, 12).hex(), "785634120c000000")
+
+    def test_connect_versions(self):
+        payload = bytes.fromhex("030201000001000007000200")
+        self.assertEqual(codec.unpack_connect_versions(payload),
+                         ("1.2.3", "0.1.0", "2.0.7"))
+        with self.assertRaises(ValueError):
+            codec.unpack_connect_versions(payload[:8])
 
     def test_parameters_and_special_requests(self):
         meta = PARAMETERS[Pidx.PARAM_MOTOR_RS]
@@ -82,9 +87,6 @@ class ProtocolTest(unittest.TestCase):
                 codec.pack_ctrl_config(mode)
 
     def test_limits_and_invalid_values(self):
-        self.assertEqual(len(codec.pack_iap_write(0, b"x" * 124)), 128)
-        with self.assertRaises(ValueError):
-            codec.pack_iap_write(0, b"x" * 125)
         saturated = codec.pack_openloop_ctrl(1e9, 0)
         self.assertEqual(saturated[0:2], b"\xff\xff")
         with self.assertRaises(ValueError):
@@ -93,8 +95,6 @@ class ProtocolTest(unittest.TestCase):
             codec.unpack_heartbeat(b"\x01")
         with self.assertRaises(ValueError):
             codec.pack_value(PARAMETERS[Pidx.PARAM_MOTOR_RS], math.inf)
-        offset, status = codec.unpack_iap_write_ack(b"\x78\x56\x34\x12" + bytes([FbId.FB_EXECUTE]))
-        self.assertEqual((offset, status), (0x12345678, FbId.FB_EXECUTE))
 
 
 if __name__ == "__main__":

@@ -16,8 +16,6 @@ typedef struct {
     tParameter value;
     tStorage storage;
     tField fields[PARAM_NUM];
-    uint32_t new_firmware;
-    uint32_t firmware_size;
 } tParamService;
 
 // ---- 读写 / 持久化 ----
@@ -30,8 +28,5 @@ void param_get(const tParamService *param, eParameter para, uint8_t *value, uint
 bool param_init(tParamService *param);  // 初始化存储单元、读取 、校验
 bool param_save(tParamService *param);  // 保存进存储单元
 bool param_reset(tParamService *param); // 恢复默认值
-
-/* 升级元数据保存在参数记录头中；设置/清除只有持久化成功才生效。 */
-bool upgrade_save(tParamService *param, uint32_t version, uint32_t size);
 
 #endif // __PARAMETERS_H

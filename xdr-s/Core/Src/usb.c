@@ -32,6 +32,8 @@ void MX_USB_PCD_Init(void)
 {
 
   /* USER CODE BEGIN USB_Init 0 */
+  /* The BSP starts TinyUSB when the application opens the USB device. */
+  return;
 
   /* USER CODE END USB_Init 0 */
 

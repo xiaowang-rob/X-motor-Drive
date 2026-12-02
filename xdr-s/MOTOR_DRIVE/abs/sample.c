@@ -24,10 +24,10 @@ bool sample_init(tSample *s, const tSampleDevHandle *handle) {
     if (!s->handle->ops->open(s->handle->dev))
         return false;
 
-    do { // 采样前端启动后，等待 VBUS 上电
-        if (!handle->ops->get_vt(handle->dev, &s->vbus, &s->temperature))
-            return false;
-    } while (s->vbus < 0.1f);
+    // do { // 采样前端启动后，等待 VBUS 上电
+    //     if (!handle->ops->get_vt(handle->dev, &s->vbus, &s->temperature))
+    //         return false;
+    // } while (s->vbus < 0.1f);
 
     s->dstate = DEV_ONLINE;
     return true;

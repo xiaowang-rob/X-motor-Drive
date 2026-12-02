@@ -4,18 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-typedef enum {
-    MC_MODE_OPENLOOP = 0,
-    MC_MODE_CURRENT,
-    MC_MODE_VELOCITY,
-    MC_MODE_POSITION,
-    MC_MODE_MIT,
-    MC_MODE_IDLE,
-    MC_MODE_STARTING
-} tMcMode;
+#include "data_list.h"
 
-static inline bool mc_mode_is_active(tMcMode mode) {
-    return (unsigned)mode <= (unsigned)MC_MODE_MIT;
+static inline bool mc_mode_is_active(eMotorState mode) {
+    return mode >= MOTOR_OPENLOOP && mode <= MOTOR_MIT_MODE;
 }
 
 typedef struct { float d, q; } tDq;

@@ -8,7 +8,6 @@ add_library(bsp STATIC
         enc/bsp_enc_spi.c
         enc/bsp_enc_tim.c
         enc/abi/enc_abi.c
-        enc/hall/enc_hall.c
         enc/sincos/enc_sincos.c
         enc/spi/enc_as5047.c
         enc/spi/enc_mt6816.c
@@ -40,7 +39,6 @@ target_include_directories(bsp PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/bus"
         "${CMAKE_CURRENT_SOURCE_DIR}/enc"
         "${CMAKE_CURRENT_SOURCE_DIR}/enc/abi"
-        "${CMAKE_CURRENT_SOURCE_DIR}/enc/hall"
         "${CMAKE_CURRENT_SOURCE_DIR}/enc/sincos"
         "${CMAKE_CURRENT_SOURCE_DIR}/enc/spi"
         "${CMAKE_CURRENT_SOURCE_DIR}/mcu"

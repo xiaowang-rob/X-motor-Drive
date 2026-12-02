@@ -55,10 +55,6 @@ tMcuFlashPart log_part = {
     .start_addr = LOG_START_ADDR,
     .size = LOG_SIZE,
 };
-tMcuFlashPart iap_part = {
-    .start_addr = APP_START_ADDR,
-    .size = APP_SIZE,
-};
 
 // ---------- bank/页换算（双 bank 器件页号在 bank 内重新计数） ----------
 static uint32_t pages_per_bank(void) {
@@ -181,9 +177,9 @@ static bool fla_mcu_write(void *dev, uint32_t addr, const uint8_t *data,
     bool ok = true;
 
     for (uint32_t i = 0U; i < aligned_len; i += 8U) {
-        /* 默认填充 0xEE */
+        /* 尾部填充保留擦除态，供上层重启时定位记录末尾。 */
         uint8_t buf[8];
-        memset(buf, 0xEE, sizeof(buf));
+        memset(buf, 0xFF, sizeof(buf));
 
         /* 当前 Double Word 中实际数据长度 */
         uint32_t copy_len = 0U;
@@ -237,13 +233,6 @@ static bool fla_mcu_erase_addr(void *dev, uint32_t addr, uint32_t len) {
     return ok;
 }
 
-// MCU App 初始化：复位向量表偏移至 BL 之后，承接bl跳转app
-// 中断必须恢复（重启后）
-void mcu_iap_app_init(void) {
-    SCB->VTOR = APP_START_ADDR;
-    __enable_irq();
-}
-
 // ---- 驱动出口 ----
 const tStorageOps mcu_fla_ops = {
     .open = fla_mcu_open,
@@ -260,10 +249,5 @@ static const tStorageDevHandle log_part_ha = {
     .ops = &mcu_fla_ops,
     .dev = &log_part,
 };
-static const tStorageDevHandle iap_part_ha = {
-    .ops = &mcu_fla_ops,
-    .dev = &iap_part,
-};
 const tStorageDevHandle *Get_ParamPartHandle(void) { return &param_part_ha; }
 const tStorageDevHandle *Get_LogPartHandle(void) { return &log_part_ha; }
-const tStorageDevHandle *Get_IapPartHandle(void) { return &iap_part_ha; }

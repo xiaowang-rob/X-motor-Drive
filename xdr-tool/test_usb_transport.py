@@ -102,14 +102,14 @@ class UsbTransportTests(unittest.TestCase):
         self.assertEqual(self.transport.read(), b'\x01\x02')
         with self.assertRaises(self.core.USBError):
             self.transport.read()
-        self.device.read.assert_called_with(0x81, 4160, timeout=100)
+        self.device.read.assert_called_with(0x81, 64, timeout=100)
 
-    def test_write_adds_zlp_only_for_multiple_of_packet_size(self):
+    def test_write_sends_aligned_frame_in_one_call(self):
         self.transport.open(self.entry)
         self.device.write.side_effect = lambda address, data, timeout: len(data)
         self.transport.write(usb.build_usb_packet(1, bytes(57)))
         calls = self.device.write.call_args_list
-        self.assertEqual([len(call.args[1]) for call in calls], [64, 0])
+        self.assertEqual([len(call.args[1]) for call in calls], [64])
         self.device.write.reset_mock()
         self.transport.write(usb.build_usb_packet(1, b''))
         self.assertEqual(self.device.write.call_count, 1)

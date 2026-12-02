@@ -31,14 +31,6 @@ typedef enum
     PARAM_THETA_OFFSET = 0x17, /* 角度偏移 */
     PARAM_POSITIVE_DIR = 0x18, /* 方向反转 */
     PARAM_HFI_SMO_THRESHOLD = 0x19, /* HFI/SMO切换阈值 */
-    PARAM_HALL_PSC = 0x1A, /* 捕获时基PSC */
-    PARAM_HALL_FILTER = 0x1B, /* 滤波系数 */
-    PARAM_HALL_TABLE_0 = 0x1C, /* HALL编码器表0 */
-    PARAM_HALL_TABLE_1 = 0x1D, /* HALL编码器表1 */
-    PARAM_HALL_TABLE_2 = 0x1E, /* HALL编码器表2 */
-    PARAM_HALL_TABLE_3 = 0x1F, /* HALL编码器表3 */
-    PARAM_HALL_TABLE_4 = 0x20, /* HALL编码器表4 */
-    PARAM_HALL_TABLE_5 = 0x21, /* HALL编码器表5 */
     PARAM_ABI_COUNT = 0x22, /* ABI编码器线数 */
     PARAM_ABI_FILTER = 0x23, /* 滤波系数 */
     PARAM_ABI_INDEX = 0x24, /* abi编码器有无 I输入 */
@@ -66,11 +58,8 @@ typedef enum
     PARAM_MIT_TMAX = 0x3A, /* MIT最大扭矩 */
     PARAM_FWLKP = 0x3B, /* 弱磁Kp */
     PARAM_FWLKI = 0x3C, /* 弱磁Ki */
-    PARAM_TRAJ_MODE = 0x3D, /* 轨迹规划器模式 */
-    PARAM_TRAJ_LIMIT_D1 = 0x3E, /* 轨迹一阶限幅 */
-    PARAM_TRAJ_LIMIT_D2 = 0x3F, /* 轨迹二阶限幅 */
-    PARAM_TRAJ_LIMIT_D3 = 0x40, /* 轨迹三阶限幅 */
-    PARAM_TRAJ_TOLERANCE = 0x41, /* 轨迹容差 */
+    PARAM_ACCELERATION_LIMIT = 0x3E, /* 加速度限制 */
+    PARAM_DECELERATION_LIMIT = 0x3F, /* 减速度限制 */
     PARAM_UNDERVOLTAGE_THRESHOLD = 0x42, /* 欠压阈值 */
     PARAM_OVERVOLTAGE_THRESHOLD = 0x43, /* 过压阈值 */
     PARAM_OVERTEMP_THRESHOLD = 0x44, /* 过温阈值 */
@@ -79,6 +68,8 @@ typedef enum
     PARAM_CAN_RATE = 0x47, /* CAN速率 */
     PARAM_CAN_ID = 0x48, /* CAN ID */
     PARAM_CAN_MODE = 0x49, /* CAN模式 */
+    PARAM_FW_DUTY_THRESHOLD = 0x4A, /* 弱磁触发阈值 */
+    PARAM_FW_CURRENT_RATIO = 0x4B, /* 弱磁电流上限比例 */
     PARAM_ALL = 0xFF, /* 全部参数；写入时仅发送此 ID 表示应用全部已写入参数，重置时表示全部重置，不携带 value */
 } eParameter;
 
@@ -98,7 +89,6 @@ typedef enum
 {
     ENC_NONE = 0, /* 禁用 */
     ENC_INT = 1, /* 内置编码器 */
-    ENC_HALL = 2, /* HALL编码器 */
     ENC_SPI = 3, /* SPI编码器 */
     ENC_ABI = 4, /* ABI编码器 */
     ENC_SINCOS = 5, /* SIN/COS编码器 */
@@ -130,13 +120,6 @@ typedef enum
     POS_LIMIT_MAX = 2, /* 最大位置限制 */
     POS_LIMIT_BOTH = 3, /* 双端位置限制 */
 } ePosLimitMode;
-
-typedef enum
-{
-    TRAJ_DISABLE = 0, /* 禁用 */
-    TRAJ_TRAPEZOID = 1, /* 梯形轨迹(斜坡缓冲) */
-    TRAJ_S_CURVE = 2, /* 曲线轨迹(双重缓冲) */
-} eTrajMode;
 
 typedef enum
 {
@@ -177,14 +160,6 @@ typedef struct
     float theta_offset;
     bool positive_dir;
     float hfi_smo_threshold;
-    uint16_t hall_psc;
-    float hall_filter;
-    uint8_t hall_table_0;
-    uint8_t hall_table_1;
-    uint8_t hall_table_2;
-    uint8_t hall_table_3;
-    uint8_t hall_table_4;
-    uint8_t hall_table_5;
     uint16_t abi_count;
     float abi_filter;
     uint8_t abi_index;
@@ -212,11 +187,8 @@ typedef struct
     float mit_tmax;
     float fwlkp;
     float fwlki;
-    uint8_t traj_mode;
-    float traj_limit_d1;
-    float traj_limit_d2;
-    float traj_limit_d3;
-    float traj_tolerance;
+    float acceleration_limit;
+    float deceleration_limit;
     float undervoltage_threshold;
     float overvoltage_threshold;
     float overtemp_threshold;
@@ -225,9 +197,11 @@ typedef struct
     uint8_t can_rate;
     uint32_t can_id;
     uint8_t can_mode;
+    float fw_duty_threshold;
+    float fw_current_ratio;
 } tParameter;
 
-#define PARAM_NUM 0x4A
+#define PARAM_NUM 0x4C
 
 #define PARAM_FIELDS(X) \
     X(PARAM_MOTOR_TYPE, motor_type, FLD_U8, 0u) \
@@ -255,14 +229,6 @@ typedef struct
     X(PARAM_THETA_OFFSET, theta_offset, FLD_F32, 0.0f) \
     X(PARAM_POSITIVE_DIR, positive_dir, FLD_BOOL, false) \
     X(PARAM_HFI_SMO_THRESHOLD, hfi_smo_threshold, FLD_F32, 0.0f) \
-    X(PARAM_HALL_PSC, hall_psc, FLD_U16, 0u) \
-    X(PARAM_HALL_FILTER, hall_filter, FLD_F32, 0.5f) \
-    X(PARAM_HALL_TABLE_0, hall_table_0, FLD_U8, 255u) \
-    X(PARAM_HALL_TABLE_1, hall_table_1, FLD_U8, 255u) \
-    X(PARAM_HALL_TABLE_2, hall_table_2, FLD_U8, 255u) \
-    X(PARAM_HALL_TABLE_3, hall_table_3, FLD_U8, 255u) \
-    X(PARAM_HALL_TABLE_4, hall_table_4, FLD_U8, 255u) \
-    X(PARAM_HALL_TABLE_5, hall_table_5, FLD_U8, 255u) \
     X(PARAM_ABI_COUNT, abi_count, FLD_U16, 8192u) \
     X(PARAM_ABI_FILTER, abi_filter, FLD_F32, 0.5f) \
     X(PARAM_ABI_INDEX, abi_index, FLD_U8, 0u) \
@@ -290,11 +256,8 @@ typedef struct
     X(PARAM_MIT_TMAX, mit_tmax, FLD_F32, 0.0f) \
     X(PARAM_FWLKP, fwlkp, FLD_F32, 0.0f) \
     X(PARAM_FWLKI, fwlki, FLD_F32, 0.0f) \
-    X(PARAM_TRAJ_MODE, traj_mode, FLD_U8, 0u) \
-    X(PARAM_TRAJ_LIMIT_D1, traj_limit_d1, FLD_F32, 0.0f) \
-    X(PARAM_TRAJ_LIMIT_D2, traj_limit_d2, FLD_F32, 0.0f) \
-    X(PARAM_TRAJ_LIMIT_D3, traj_limit_d3, FLD_F32, 0.0f) \
-    X(PARAM_TRAJ_TOLERANCE, traj_tolerance, FLD_F32, 0.0f) \
+    X(PARAM_ACCELERATION_LIMIT, acceleration_limit, FLD_F32, 0.0f) \
+    X(PARAM_DECELERATION_LIMIT, deceleration_limit, FLD_F32, 0.0f) \
     X(PARAM_UNDERVOLTAGE_THRESHOLD, undervoltage_threshold, FLD_F32, 20.0f) \
     X(PARAM_OVERVOLTAGE_THRESHOLD, overvoltage_threshold, FLD_F32, 26.0f) \
     X(PARAM_OVERTEMP_THRESHOLD, overtemp_threshold, FLD_F32, 80.0f) \
@@ -302,5 +265,7 @@ typedef struct
     X(PARAM_PRO_TOLERANCE_TIME_MS, pro_tolerance_time_ms, FLD_F32, 1.0f) \
     X(PARAM_CAN_RATE, can_rate, FLD_U8, 0u) \
     X(PARAM_CAN_ID, can_id, FLD_U32, 1u) \
-    X(PARAM_CAN_MODE, can_mode, FLD_U8, 0u)
+    X(PARAM_CAN_MODE, can_mode, FLD_U8, 0u) \
+    X(PARAM_FW_DUTY_THRESHOLD, fw_duty_threshold, FLD_F32, 0.95f) \
+    X(PARAM_FW_CURRENT_RATIO, fw_current_ratio, FLD_F32, 1.0f)
 #endif

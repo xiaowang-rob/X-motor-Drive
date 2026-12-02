@@ -24,14 +24,17 @@ enums:
 commands:
   - id_name: CMD_CONNECT
     id: "0xF0"
-    comment: 连接状态
+    comment: 设置连接状态并返回应用版本和支持的硬件版本范围
     request:
       - name: state
         type: FLD_U8
         enum: { disconnect: 0, connect: 1 }
         size: 1
         offset: 0
-    response: feedback
+    response:
+      - { name: app_version, type: FLD_U32, size: 4, offset: 0 }
+      - { name: hw_version_min, type: FLD_U32, size: 4, offset: 4 }
+      - { name: hw_version_max, type: FLD_U32, size: 4, offset: 8 }
   - id_name: CMD_HEARTBEAT
     id: "0xFB"
     comment: 心跳请求；只回状态包，不与示波数据流耦合
@@ -168,8 +171,8 @@ commands:
         enum_from:
           - MOTOR_OPENLOOP
           - MOTOR_CURRENT_MODE
-          - MOTOR_PID_SPEED
-          - MOTOR_PID_POSITION
+          - MOTOR_SPEED_MODE
+          - MOTOR_POSITION_MODE
           - MOTOR_MIT_MODE
         size: 1
         offset: 0
@@ -203,7 +206,7 @@ commands:
         - name: mode
           type: FLD_U8
           enum_from:
-            - MOTOR_PID_SPEED
+            - MOTOR_SPEED_MODE
           size: 1
           offset: 0
         - name: control
@@ -215,7 +218,7 @@ commands:
         - name: mode
           type: FLD_U8
           enum_from:
-            - MOTOR_PID_POSITION
+            - MOTOR_POSITION_MODE
           size: 1
           offset: 0
         - name: control
@@ -344,52 +347,6 @@ commands:
     comment: 以当前位置设置极限位置
     request: []
     response: none
-  - id_name: CMD_IAP_ENTER
-    id: "0xA1"
-    comment: 保存目标版本和大小后进入IAP模式；保存失败不得复位
-    request:
-      - { name: version, type: FLD_U32, size: 4, offset: 0 }
-      - { name: size, type: FLD_U32, size: 4, offset: 4 }
-    response: feedback
-  - id_name: CMD_IAP_ERASE_FLASH
-    id: "0xA2"
-    comment: 擦除Flash
-    request:
-      - { name: size, type: FLD_U32, size: 4, offset: 0 }
-    response: feedback
-  - id_name: CMD_IAP_WRITE_FLASH
-    id: "0xA3"
-    comment: 写入Flash
-    request:
-      - { name: offset, type: FLD_U32, size: 4, offset: 0 }
-      - { name: data, type: BYTES, max_size: 124, size: null, offset: 4 }
-    response:
-      - { name: offset, type: FLD_U32, size: 4, offset: 0 }
-      - { name: status, type: FLD_U8, enum: eFeedBack, size: 1, offset: 4 }
-  - id_name: CMD_IAP_VERIFY_FLASH
-    id: "0xA4"
-    comment: 校验Flash
-    request:
-      - { name: crc32, type: FLD_U32, size: 4, offset: 0 }
-      - { name: size, type: FLD_U32, size: 4, offset: 4 }
-    response: feedback
-  - id_name: CMD_IAP_EXIT
-    id: "0xA5"
-    comment: 退出IAP模式
-    request: []
-    response: none
-  - id_name: CMD_ASK_BL_VERSION
-    id: "0xA6"
-    comment: 查询bootloader版本
-    request: []
-    response:
-      - { name: text, type: STRING, encoding: utf-8, size: null, offset: 0 }
-  - id_name: CMD_ASK_APP_VERSION
-    id: "0xA7"
-    comment: 查询app版本
-    request: []
-    response:
-      - { name: text, type: STRING, encoding: utf-8, size: null, offset: 0 }
   - id_name: CMD_ASK_DEVICE_MESSAGE
     id: "0xA8"
     comment: 查询设备信息

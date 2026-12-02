@@ -8,11 +8,11 @@
 
 ## Build and Run
 
-Use CMake 3.22 or newer, Ninja, and the Arm GNU toolchain (`arm-none-eabi-gcc` and `arm-none-eabi-g++` on `PATH`). Run from the repository root.
+Use CMake 3.22 or newer, Ninja, and the Arm GNU toolchain (`arm-none-eabi-gcc` and `arm-none-eabi-g++` on `PATH`). Run from the `xdr-s/` directory.
 
 - `cmake --preset Debug && cmake --build --preset Debug` builds `build/Debug/XDr-S.elf` with debug symbols.
 - `cmake --preset Release && cmake --build --preset Release` builds the size-optimized firmware under `build/Release/`.
-- Load the ELF onto the STM32G474 target with a compatible debug probe to run it on hardware. The firmware presets currently build the CubeMX application and drivers. They leave the motor modules out.
+- Load the ELF onto the STM32G474 target with a compatible debug probe to run it on hardware. The presets build the CubeMX application, BSP, motor control and services.
 
 ## Coding Style
 
@@ -20,7 +20,7 @@ Use C11 and match the file’s indentation. Motor code uses four spaces and open
 
 ## Testing
 
-`MOTOR_DRIVE/motor/tests/test_motor.c` is a standalone host regression suite using C assertions and mocked hardware callbacks. Name new cases `test_<behavior>` and call them from `main()`. Build with a host C compiler, assertions enabled, and `-lm`. The current tree omits the required `parameter_list.h` and `xmath.h` headers and has no CTest target or configured coverage threshold.
+`MOTOR_DRIVE/motor/tests/test_motor.c` is a standalone host regression suite using C assertions and mocked hardware callbacks. Name new cases `test_<behavior>` and call them from `main()`. Build with a host C compiler, assertions enabled, and `-lm`. The repository README lists the host build command and service regression commands.
 
 ## Commits and Pull Requests
 

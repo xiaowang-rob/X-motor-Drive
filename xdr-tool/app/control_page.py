@@ -355,7 +355,7 @@ class ControlPage(ContentPage):
         side.setContentsMargins(0, 0, 0, 0)
         side.setSpacing(8)
         self.action_buttons = []
-        for text in ["释放电机", "设置零点", "设置限位"]:
+        for text in ["释放电机", "设置零点"]:
             button = preview_button(text)
             button.setFixedWidth(120)
             side.addWidget(button)
@@ -409,7 +409,7 @@ class ControlPage(ContentPage):
 
         self.bind_parameters()
         for button, action in zip(
-            self.action_buttons, ("disable", "set_zero", "set_limit")
+            self.action_buttons, ("disable", "set_zero")
         ):
             self.bind_action(button, action)
 
