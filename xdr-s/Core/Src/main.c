@@ -99,10 +99,9 @@ int main(void)
   MX_TIM1_Init();
   MX_ADC1_Init();
   MX_TIM2_Init();
-  MX_USB_PCD_Init();
   MX_ADC3_Init();
-  MX_FDCAN3_Init();
-  MX_USART3_UART_Init();
+  MX_FDCAN2_Init();
+  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
   if (!app_main_init())
     Error_Handler();

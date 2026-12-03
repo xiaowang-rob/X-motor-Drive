@@ -1,4 +1,5 @@
-set(TINYUSB_SRC "${PROJECT_SOURCE_DIR}/Middlewares/Third_Party/tinyusb/src")
+# Keep this dependency outside the CubeMX project tree.
+set(TINYUSB_SRC "${CMAKE_CURRENT_LIST_DIR}/../../third_party/tinyusb/src")
 
 add_library(bsp STATIC
         math/bsp_math.c

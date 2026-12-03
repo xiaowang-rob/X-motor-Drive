@@ -4,7 +4,7 @@
 #include "uart_com.h"
 
 // ---------- 本板配置 ----------
-#define MCU_UART USART3
+#define MCU_UART USART2
 #define MCU_UART_DMA DMA1
 #define MCU_UART_RX_DMA_CH LL_DMA_CHANNEL_2
 #define MCU_UART_TX_DMA_CH LL_DMA_CHANNEL_3

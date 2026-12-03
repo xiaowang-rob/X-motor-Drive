@@ -1,10 +1,10 @@
 // ============================================================
 // bus_can.c — CAN 通讯底层驱动（板级，直连 HAL）
 //
-// 本板为 STM32G474 的 FDCAN3（经典帧模式，见 Core/Src/fdcan.c），
+// 本板为 STM32G474 的 FDCAN2（经典帧模式，见 Core/Src/fdcan.c），
 // 与 F4 的 bxCAN（HAL_CAN_*）是不同外设，故本驱动走 FDCAN API。
 // 实现 abs/bus_com.h 的 tBusOps；HAL 收帧回调由本驱动定义（本板 CAN
-// 只有 FDCAN3 一路）。
+// 只有 FDCAN2 一路）。
 // ============================================================
 #include "bsp_bus.h"
 
@@ -22,7 +22,7 @@ typedef struct tCanBus {
 } tCanBus;
 
 tCanBus can0 = {
-    .hcan = &hfdcan3,
+    .hcan = &hfdcan2,
     .rx_cb = NULL,
     .rx_ctx = NULL,
 };

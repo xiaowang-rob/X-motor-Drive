@@ -12,7 +12,7 @@ typedef struct tGpioLed {
     bool active_level;  // 触发电平（true 高电平点亮）
 } tGpioLed;
 
-tGpioLed gpio_led = {.port = GPIOB, .pin = GPIO_PIN_12, .active_level = false};
+tGpioLed gpio_led = {.port = STATE_LED0_GPIO_Port, .pin = STATE_LED0_Pin, .active_level = false};
 // ---------- 驱动接口（tLedOps） ----------
 
 static bool led_gpio_open(void *dev) {

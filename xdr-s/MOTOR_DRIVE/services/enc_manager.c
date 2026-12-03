@@ -1,11 +1,9 @@
 #include "enc_manager.h"
 
 #include "bsp_math.h"
-#include "enc_abi.h"
 #include "enc_as5047.h"
 #include "enc_mt6816.h"
 #include "enc_mt6835.h"
-#include "enc_sincos.h"
 
 // 外接编码器初始化
 bool em_init(tEncManager *em, tParameter *param) {
@@ -13,15 +11,9 @@ bool em_init(tEncManager *em, tParameter *param) {
     em->positive_drive = param->positive_dir ? 1 : -1;
 
     const tEncDevHandle *handle;
-    tAbiCfg abi_cfg;
-    tSinCosEncCfg sincos_cfg;
-    void *cfg = NULL;
     switch (param->rotor_enc) {
         case ENC_NONE:
             return true;
-        case ENC_INT:
-            handle = Get_EncIntHandle();
-            break;
         case ENC_SPI:
             switch (param->enc_chip) {
                 case ENC_MT6816:
@@ -37,28 +29,18 @@ bool em_init(tEncManager *em, tParameter *param) {
                     return false;
             }
             break;
+        case ENC_INT:
         case ENC_ABI:
-            handle = Get_EncAbiHandle();
-            abi_cfg.enc_counts_per_rev = param->abi_count;
-            abi_cfg.filter = param->abi_filter;
-            abi_cfg.index_falling = param->abi_index;
-            cfg = &abi_cfg;
-            break;
         case ENC_SINCOS:
-            handle = Get_EncSinCosHandle();
-            sincos_cfg.sin_offset = param->sin_offset;
-            sincos_cfg.cos_offset = param->cos_offset;
-            sincos_cfg.sin_gain = param->sin_amp;
-            sincos_cfg.cos_gain = param->cos_amp;
-            sincos_cfg.filter_alpha = param->sincos_fl;
-            cfg = &sincos_cfg;
-            break;
+            /* This board currently supports only the external SPI pin route.
+             * Sin/cos will use ADC2 triggered by TIM3 when enabled. */
+            return false;
 
         default:
             return false;
     }
 
-    em->enc_active = enc_init(&em->enc, handle, cfg);
+    em->enc_active = enc_init(&em->enc, handle, NULL);
     return em->enc_active;
 }
 

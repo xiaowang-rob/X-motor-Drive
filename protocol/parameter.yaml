@@ -191,7 +191,7 @@ fields:
     id: 0x15
     unit: ""
     val_type: FLD_U8
-    default: 0
+    default: 3
     options:
       enum_name: eEncList
       comment: 编码器

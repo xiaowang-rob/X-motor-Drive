@@ -37,6 +37,10 @@ static void motor_set_pwm(const tPwm *pwm) {
     gd_output(&gate_drv, pwm->duty[0], pwm->duty[1], pwm->duty[2]);
 }
 
+static void motors_main_tick() {
+    motor_tick(&motor);
+}
+
 const static tMotorOps motor_ops = {
     .read_sample = motor_read_sample,
     .set_enable = motor_enable,
@@ -105,6 +109,7 @@ bool app_main_config(void) {
 }
 
 static void app_param_apply(void) {
+    pwm_register_callback(NULL,NULL);
     // 配置保护服务
     protection_config(&pro_manager, &param.value);
     // 配置电机控制总线
@@ -119,6 +124,7 @@ static void app_param_apply(void) {
         .medium_div = 10,
     };
     motor_init(&motor, &param.value, &motor_timing, &motor_ops);
+    pwm_register_callback(motors_main_tick,NULL);
 }
 
 void app_main_start(void) {

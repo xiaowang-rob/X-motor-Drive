@@ -26,7 +26,9 @@ typedef struct MCU_ADC_DEVICE {
 static tMcuAdcDev mcu_adc;
 
 static const float current_scale = 3.3f * SENSE_CUR_GAIN / 4095.0f;
-static const float vbus_scale = 3.3f * SENSE_VBUS_GAIN / 4095.0f;
+/* ADC3 is configured for 8-bit conversions in XDr-S.ioc. */
+#define VT_ADC_FULL_SCALE 255.0f
+static const float vbus_scale = 3.3f * SENSE_VBUS_GAIN / VT_ADC_FULL_SCALE;
 
 // 校准时必须 ADEN=0；ADC 内部稳压器已由 CubeMX 初始化并等待稳定。
 static bool adc_enable(ADC_TypeDef *adc) {
@@ -52,22 +54,9 @@ static bool adc_enable(ADC_TypeDef *adc) {
 static bool vt_open(volatile uint16_t *adc_buf) {
     if (LL_ADC_IsEnabled(VT_ADC))
         return false;
-    LL_ADC_REG_SetSequencerLength(VT_ADC, LL_ADC_REG_SEQ_SCAN_ENABLE_2RANKS);
-    LL_ADC_REG_SetSequencerRanks(VT_ADC, LL_ADC_REG_RANK_1, LL_ADC_CHANNEL_12);
-    LL_ADC_REG_SetSequencerRanks(VT_ADC, LL_ADC_REG_RANK_2, LL_ADC_CHANNEL_1);
-    LL_ADC_SetChannelSingleDiff(VT_ADC, LL_ADC_CHANNEL_1, LL_ADC_SINGLE_ENDED);
-    LL_ADC_SetChannelSamplingTime(VT_ADC, LL_ADC_CHANNEL_12, LL_ADC_SAMPLINGTIME_247CYCLES_5);
-    LL_ADC_SetChannelSamplingTime(VT_ADC, LL_ADC_CHANNEL_1, LL_ADC_SAMPLINGTIME_247CYCLES_5);
-    LL_ADC_REG_SetTriggerSource(VT_ADC, LL_ADC_REG_TRIG_EXT_TIM2_TRGO);
-    LL_ADC_REG_SetDMATransfer(VT_ADC, LL_ADC_REG_DMA_TRANSFER_UNLIMITED);
     if (!adc_enable(VT_ADC))
         return false;
     LL_DMA_DisableChannel(VT_ADC_DMA, VT_ADC_DMA_CH);
-    LL_DMA_ConfigTransfer(VT_ADC_DMA, VT_ADC_DMA_CH,
-                          LL_DMA_DIRECTION_PERIPH_TO_MEMORY | LL_DMA_MODE_CIRCULAR |
-                          LL_DMA_MEMORY_INCREMENT | LL_DMA_PDATAALIGN_HALFWORD |
-                          LL_DMA_MDATAALIGN_HALFWORD | LL_DMA_PRIORITY_LOW);
-    LL_DMA_SetPeriphRequest(VT_ADC_DMA, VT_ADC_DMA_CH, LL_DMAMUX_REQ_ADC3);
     LL_DMA_SetPeriphAddress(
         VT_ADC_DMA,
         VT_ADC_DMA_CH,
@@ -132,7 +121,7 @@ static bool sample_vt(void *dev, float *vbus, uint8_t *temp) {
     if (vbus)
         *vbus = bus;
     if (temp && bus >= 0.1f) {
-        float index = adc->vt_adc_buf[TEMP_CH] * (255.0f / 4095.0f) * (24.0f / bus);
+        float index = adc->vt_adc_buf[TEMP_CH] * (255.0f / VT_ADC_FULL_SCALE) * (24.0f / bus);
         *temp = TEMP_TABLE[index < 255.0f ? (unsigned)index : 255u];
     }
     return true;

@@ -31,6 +31,10 @@ TinyUSB 启用了 256 字节 RX FIFO 和 8192 字节 TX FIFO。单次 USB 读取
 
 ## 固件接入
 
+TinyUSB 0.21.0 的固件所需源码和许可证随仓库保存在
+[third_party/tinyusb](../../../third_party/tinyusb/)，位于 CubeMX 工程目录 `xdr-s/` 之外。
+BSP 的 CMake 配置从这里编译 Vendor、DFU 和 STM32 FSDEV 源码。
+
 `Get_USB_VendorHandle()` 提供 `tUsbOps`。发送成功表示完整编码帧已进入 TinyUSB 发送路径，FIFO 空间不足时返回失败。接收时 BSP 重组并校验后，以 `[cmd][payload]` 交给 abs 的 USB 接收队列。
 
 CubeMX 生成的 `MX_USB_PCD_Init()` 在 USER CODE 段提前返回。通讯服务通过 `usb_start()` 启动 TinyUSB，USB HP 和 LP 中断转发至 `bsp_usb_irq_handler()`。主循环中的 `usb_process_frame()` 通过 abs 的轮询接口推进 TinyUSB 事件。

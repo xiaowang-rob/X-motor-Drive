@@ -155,9 +155,6 @@ static void enc_spi_finish(tBspEncSpiResult result) {
 /* ======================== 对外接口 ======================== */
 
 bool bsp_enc_spi_init(const tBspEncSpiConfig *config) {
-    LL_SPI_InitTypeDef SPI_InitStruct = {0};
-    LL_GPIO_InitTypeDef GPIO_InitStruct = {0};
-
     /* 参数检查 */
     if (config == NULL || config->cs_port == NULL || config->cs_pin == 0U) {
         return false;
@@ -186,125 +183,13 @@ bool bsp_enc_spi_init(const tBspEncSpiConfig *config) {
     s_enc_spi.callback = config->callback;
     s_enc_spi.context = config->context;
 
-    /* ==================== 时钟使能 ==================== */
-
-    LL_APB2_GRP1_EnableClock(LL_APB2_GRP1_PERIPH_SPI1);
-
-    LL_AHB2_GRP1_EnableClock(LL_AHB2_GRP1_PERIPH_GPIOA);
-
-    /* ==================== CS GPIO 初始化 ==================== */
-
-    LL_GPIO_SetOutputPin(SPI1_ICS_GPIO_Port, SPI1_ICS_Pin);
-    LL_GPIO_SetOutputPin(SPI1_ECS_GPIO_Port, SPI1_ECS_Pin);
-    enc_spi_cs_high();
-
-    /* ==================== SPI GPIO 初始化 ==================== */
-
-    /*
-     * PA5 -> SPI1_SCK
-     * PA6 -> SPI1_MISO
-     * PA7 -> SPI1_MOSI
-     */
-
-    GPIO_InitStruct.Pin = LL_GPIO_PIN_5;
-    GPIO_InitStruct.Mode = LL_GPIO_MODE_ALTERNATE;
-    GPIO_InitStruct.Speed = LL_GPIO_SPEED_FREQ_LOW;
-    GPIO_InitStruct.OutputType = LL_GPIO_OUTPUT_PUSHPULL;
-    GPIO_InitStruct.Pull = LL_GPIO_PULL_NO;
-    GPIO_InitStruct.Alternate = LL_GPIO_AF_5;
-    LL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
-    GPIO_InitStruct.Pin = LL_GPIO_PIN_6;
-    LL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
-    GPIO_InitStruct.Pin = LL_GPIO_PIN_7;
-    LL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
-    /* ==================== DMA 初始化 ==================== */
-
-    /* SPI1 RX: DMA1 Channel 5 */
-
-    LL_DMA_SetPeriphRequest(DMA1, LL_DMA_CHANNEL_5, LL_DMAMUX_REQ_SPI1_RX);
-
-    LL_DMA_SetDataTransferDirection(
-        DMA1, LL_DMA_CHANNEL_5, LL_DMA_DIRECTION_PERIPH_TO_MEMORY);
-
-    LL_DMA_SetChannelPriorityLevel(DMA1, LL_DMA_CHANNEL_5, LL_DMA_PRIORITY_LOW);
-
-    LL_DMA_SetMode(DMA1, LL_DMA_CHANNEL_5, LL_DMA_MODE_NORMAL);
-
-    LL_DMA_SetPeriphIncMode(DMA1, LL_DMA_CHANNEL_5, LL_DMA_PERIPH_NOINCREMENT);
-
-    LL_DMA_SetMemoryIncMode(DMA1, LL_DMA_CHANNEL_5, LL_DMA_MEMORY_INCREMENT);
-
-    /* SPI1 TX: DMA1 Channel 6 */
-
-    LL_DMA_SetPeriphRequest(DMA1, LL_DMA_CHANNEL_6, LL_DMAMUX_REQ_SPI1_TX);
-
-    LL_DMA_SetDataTransferDirection(
-        DMA1, LL_DMA_CHANNEL_6, LL_DMA_DIRECTION_MEMORY_TO_PERIPH);
-
-    LL_DMA_SetChannelPriorityLevel(DMA1, LL_DMA_CHANNEL_6, LL_DMA_PRIORITY_LOW);
-
-    LL_DMA_SetMode(DMA1, LL_DMA_CHANNEL_6, LL_DMA_MODE_NORMAL);
-
-    LL_DMA_SetPeriphIncMode(DMA1, LL_DMA_CHANNEL_6, LL_DMA_PERIPH_NOINCREMENT);
-
-    LL_DMA_SetMemoryIncMode(DMA1, LL_DMA_CHANNEL_6, LL_DMA_MEMORY_INCREMENT);
-
-    /* 根据 SPI 数据位宽配置 DMA */
+    /* CubeMX configures the bus and DMA routes. Only chip-specific settings vary. */
+    LL_SPI_Disable(ENC_SPI);
+    LL_SPI_SetClockPolarity(ENC_SPI, (config->mode & 2U) ? LL_SPI_POLARITY_HIGH : LL_SPI_POLARITY_LOW);
+    LL_SPI_SetClockPhase(ENC_SPI, (config->mode & 1U) ? LL_SPI_PHASE_2EDGE : LL_SPI_PHASE_1EDGE);
+    LL_SPI_SetDataWidth(ENC_SPI, config->data_bits == BSP_ENC_SPI_DATA_8BIT
+                                   ? LL_SPI_DATAWIDTH_8BIT : LL_SPI_DATAWIDTH_16BIT);
     enc_spi_dma_configure_width(config->data_bits);
-
-    /* ==================== SPI 参数初始化 ==================== */
-
-    SPI_InitStruct.TransferDirection = LL_SPI_FULL_DUPLEX;
-    SPI_InitStruct.Mode = LL_SPI_MODE_MASTER;
-
-    SPI_InitStruct.DataWidth = (config->data_bits == BSP_ENC_SPI_DATA_8BIT)
-                                   ? LL_SPI_DATAWIDTH_8BIT
-                                   : LL_SPI_DATAWIDTH_16BIT;
-
-    switch (config->mode) {
-
-    case BSP_ENC_SPI_MODE_0:
-        SPI_InitStruct.ClockPolarity = LL_SPI_POLARITY_LOW;
-        SPI_InitStruct.ClockPhase = LL_SPI_PHASE_1EDGE;
-        break;
-
-    case BSP_ENC_SPI_MODE_1:
-        SPI_InitStruct.ClockPolarity = LL_SPI_POLARITY_LOW;
-        SPI_InitStruct.ClockPhase = LL_SPI_PHASE_2EDGE;
-        break;
-
-    case BSP_ENC_SPI_MODE_2:
-        SPI_InitStruct.ClockPolarity = LL_SPI_POLARITY_HIGH;
-        SPI_InitStruct.ClockPhase = LL_SPI_PHASE_1EDGE;
-        break;
-
-    case BSP_ENC_SPI_MODE_3:
-        SPI_InitStruct.ClockPolarity = LL_SPI_POLARITY_HIGH;
-        SPI_InitStruct.ClockPhase = LL_SPI_PHASE_2EDGE;
-        break;
-
-    default:
-        return false;
-    }
-
-    SPI_InitStruct.NSS = LL_SPI_NSS_SOFT;
-    SPI_InitStruct.BaudRate = LL_SPI_BAUDRATEPRESCALER_DIV32;
-    SPI_InitStruct.BitOrder = LL_SPI_MSB_FIRST;
-    SPI_InitStruct.CRCCalculation = LL_SPI_CRCCALCULATION_DISABLE;
-    SPI_InitStruct.CRCPoly = 7U;
-
-    /* SPI 必须处于禁用状态 */
-    LL_SPI_Disable(SPI1);
-
-    if (LL_SPI_Init(SPI1, &SPI_InitStruct) != SUCCESS) {
-        return false;
-    }
-
-    LL_SPI_SetStandard(SPI1, LL_SPI_PROTOCOL_MOTOROLA);
-    LL_SPI_DisableNSSPulseMgt(SPI1);
 
     /* RX FIFO 阈值 */
     if (config->data_bits == BSP_ENC_SPI_DATA_8BIT) {
@@ -312,18 +197,6 @@ bool bsp_enc_spi_init(const tBspEncSpiConfig *config) {
     } else {
         LL_SPI_SetRxFIFOThreshold(SPI1, LL_SPI_RX_FIFO_TH_HALF);
     }
-
-    /* ==================== NVIC 初始化 ==================== */
-
-    NVIC_SetPriority(SPI1_IRQn,
-                     NVIC_EncodePriority(NVIC_GetPriorityGrouping(), 1, 1));
-
-    NVIC_EnableIRQ(SPI1_IRQn);
-    uint32_t dma_priority = NVIC_EncodePriority(NVIC_GetPriorityGrouping(), 1, 1);
-    NVIC_SetPriority(DMA1_Channel5_IRQn, dma_priority);
-    NVIC_SetPriority(DMA1_Channel6_IRQn, dma_priority);
-    NVIC_EnableIRQ(DMA1_Channel5_IRQn);
-    NVIC_EnableIRQ(DMA1_Channel6_IRQn);
 
     /* ==================== DMA 中断配置 ==================== */
 

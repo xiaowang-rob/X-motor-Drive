@@ -224,7 +224,7 @@ typedef struct
     X(PARAM_QCLKI, qclki, FLD_F32, 0.0f) \
     X(PARAM_CFALPHA, cfalpha, FLD_F32, 0.5f) \
     X(PARAM_SENSORLESS, sensorless, FLD_U8, 0u) \
-    X(PARAM_ROTOR_ENC, rotor_enc, FLD_U8, 0u) \
+    X(PARAM_ROTOR_ENC, rotor_enc, FLD_U8, 3u) \
     X(PARAM_ABS_POS_ENC, abs_pos_enc, FLD_U8, 0u) \
     X(PARAM_THETA_OFFSET, theta_offset, FLD_F32, 0.0f) \
     X(PARAM_POSITIVE_DIR, positive_dir, FLD_BOOL, false) \

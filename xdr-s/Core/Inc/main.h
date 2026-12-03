@@ -72,10 +72,12 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define SPI1_ICS_Pin LL_GPIO_PIN_3
-#define SPI1_ICS_GPIO_Port GPIOA
+#define STATE_LED0_Pin LL_GPIO_PIN_13
+#define STATE_LED0_GPIO_Port GPIOC
 #define SPI1_ECS_Pin LL_GPIO_PIN_4
 #define SPI1_ECS_GPIO_Port GPIOA
+#define SPI1_ICS_Pin LL_GPIO_PIN_2
+#define SPI1_ICS_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 

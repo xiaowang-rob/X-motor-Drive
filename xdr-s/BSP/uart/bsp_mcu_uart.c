@@ -16,7 +16,7 @@ typedef struct tMcuUart {
     void *rx_ctx;                    // 回调上下文（uart_com 实例）
 } tMcuUart;
 
-tMcuUart mcu_uart3 = {
+tMcuUart mcu_uart = {
     .s_rx_last_pos = 0,
     .rx_cb = NULL,
     .rx_ctx = NULL,
@@ -33,19 +33,19 @@ void mcu_uart_irq(void) {
         /* DMA 剩余计数 → 当前写指针位置 */
         uint32_t remain = LL_DMA_GetDataLength(DMA1, LL_DMA_CHANNEL_2);
         uint16_t cur = (uint16_t)(MCU_UART_RX_SIZE - remain) % MCU_UART_RX_SIZE;
-        uint16_t start = mcu_uart3.s_rx_last_pos;
-        if (mcu_uart3.rx_cb && cur != start) {
+        uint16_t start = mcu_uart.s_rx_last_pos;
+        if (mcu_uart.rx_cb && cur != start) {
             if (cur < start) {
-                mcu_uart3.rx_cb(mcu_uart3.rx_ctx, mcu_uart3.rx_buffer + start,
+                mcu_uart.rx_cb(mcu_uart.rx_ctx, mcu_uart.rx_buffer + start,
                                MCU_UART_RX_SIZE - start);
                 start = 0;
             }
             if (cur > start)
-                mcu_uart3.rx_cb(mcu_uart3.rx_ctx, mcu_uart3.rx_buffer + start, cur - start);
+                mcu_uart.rx_cb(mcu_uart.rx_ctx, mcu_uart.rx_buffer + start, cur - start);
         }
 
         /* 只更新位置，不动 DMA —— 无空窗、不丢字节 */
-        mcu_uart3.s_rx_last_pos = cur;
+        mcu_uart.s_rx_last_pos = cur;
     }
 
     /* ============ 出错处理 ============ */
@@ -83,21 +83,6 @@ static bool mcu_uart_open(void *dev) {
     while (LL_DMA_IsEnabledChannel(MCU_UART_DMA, MCU_UART_RX_DMA_CH)) {
     }
 
-    /* 当前 CubeMX 只初始化 USART3，引导 DMA 由驱动负责。 */
-    LL_DMA_ConfigTransfer(MCU_UART_DMA, MCU_UART_RX_DMA_CH,
-                         LL_DMA_DIRECTION_PERIPH_TO_MEMORY | LL_DMA_MODE_CIRCULAR |
-                         LL_DMA_MEMORY_INCREMENT | LL_DMA_PRIORITY_LOW);
-    LL_DMA_SetPeriphRequest(MCU_UART_DMA, MCU_UART_RX_DMA_CH, LL_DMAMUX_REQ_USART3_RX);
-    LL_DMA_ConfigTransfer(MCU_UART_DMA, MCU_UART_TX_DMA_CH,
-                         LL_DMA_DIRECTION_MEMORY_TO_PERIPH | LL_DMA_MODE_NORMAL |
-                         LL_DMA_MEMORY_INCREMENT | LL_DMA_PRIORITY_LOW);
-    LL_DMA_SetPeriphRequest(MCU_UART_DMA, MCU_UART_TX_DMA_CH, LL_DMAMUX_REQ_USART3_TX);
-    uint32_t priority = NVIC_EncodePriority(NVIC_GetPriorityGrouping(), 1, 0);
-    NVIC_SetPriority(USART3_IRQn, priority);
-    NVIC_SetPriority(DMA1_Channel3_IRQn, priority);
-    NVIC_EnableIRQ(USART3_IRQn);
-    NVIC_EnableIRQ(DMA1_Channel3_IRQn);
-
     /* 2. 装载地址和长度 */
     LL_DMA_SetDataLength(MCU_UART_DMA, MCU_UART_RX_DMA_CH, MCU_UART_RX_SIZE);
     LL_DMA_SetPeriphAddress(
@@ -105,7 +90,7 @@ static bool mcu_uart_open(void *dev) {
         MCU_UART_RX_DMA_CH,
         LL_USART_DMA_GetRegAddr(MCU_UART, LL_USART_DMA_REG_DATA_RECEIVE));
     LL_DMA_SetMemoryAddress(
-        MCU_UART_DMA, MCU_UART_RX_DMA_CH, (uint32_t)mcu_uart3.rx_buffer);
+        MCU_UART_DMA, MCU_UART_RX_DMA_CH, (uint32_t)mcu_uart.rx_buffer);
 
     /* 3. 清残留标志（HT/TC/IDLE），否则首次进 ISR 会误触发 */
     LL_DMA_ClearFlag_HT2(MCU_UART_DMA);
@@ -113,7 +98,7 @@ static bool mcu_uart_open(void *dev) {
     LL_USART_ClearFlag_IDLE(MCU_UART);
 
     /* 4. 状态归零 */
-    mcu_uart3.s_rx_last_pos = 0;
+    mcu_uart.s_rx_last_pos = 0;
 
     /* 5. 开 DMA 通道 + 开 UART 的 DMA RX 请求 + 开 IDLE 中断 */
     LL_DMA_EnableChannel(MCU_UART_DMA, MCU_UART_RX_DMA_CH);
@@ -173,7 +158,7 @@ const tUartOps mcu_uart_ops = {
 
 static const tUartDevHandle s_dev_handle = {
     .ops = &mcu_uart_ops,
-    .dev = &mcu_uart3,
+    .dev = &mcu_uart,
 };
 
 const tUartDevHandle *Get_MCU_UsartHandle(void) { return &s_dev_handle; }
