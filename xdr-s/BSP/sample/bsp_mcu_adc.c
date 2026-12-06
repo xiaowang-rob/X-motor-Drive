@@ -26,8 +26,8 @@ typedef struct MCU_ADC_DEVICE {
 static tMcuAdcDev mcu_adc;
 
 static const float current_scale = 3.3f * SENSE_CUR_GAIN / 4095.0f;
-/* ADC3 is configured for 8-bit conversions in XDr-S.ioc. */
-#define VT_ADC_FULL_SCALE 255.0f
+/* ADC3 右对齐 12 位。母线用完整结果，温度表使用 8 位索引。 */
+#define VT_ADC_FULL_SCALE 4095.0f
 static const float vbus_scale = 3.3f * SENSE_VBUS_GAIN / VT_ADC_FULL_SCALE;
 
 // 校准时必须 ADEN=0；ADC 内部稳压器已由 CubeMX 初始化并等待稳定。
@@ -121,8 +121,10 @@ static bool sample_vt(void *dev, float *vbus, uint8_t *temp) {
     if (vbus)
         *vbus = bus;
     if (temp && bus >= 0.1f) {
-        float index = adc->vt_adc_buf[TEMP_CH] * (255.0f / VT_ADC_FULL_SCALE) * (24.0f / bus);
-        *temp = TEMP_TABLE[index < 255.0f ? (unsigned)index : 255u];
+        const uint16_t ntc = adc->vt_adc_buf[TEMP_CH];
+        // 查表前沿用 24 V 标定基准补偿，再压到 8 位索引。
+        const float index = ntc * (255.0f / VT_ADC_FULL_SCALE) * (24.0f / bus);
+        *temp = TEMP_TABLE[index < 255.0f ? (uint8_t)index : UINT8_MAX];
     }
     return true;
 }

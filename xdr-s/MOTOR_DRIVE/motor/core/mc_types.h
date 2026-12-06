@@ -22,6 +22,8 @@ typedef struct {
     float current[3]; /* 服务层提供的 U、V、W 三相电流，单位 A */
     float vbus; /* V，必须为本次有效测量 */
     float angle; /* 原始单圈机械角 rad */
+    uint16_t pwm_compare[3]; /* 上一拍写入的 U、V、W 比较值 */
+    uint16_t pwm_period; /* 0 表示端口未提供比较值 */
 } tMcSample;
 
 typedef struct {

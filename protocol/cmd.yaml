@@ -9,6 +9,8 @@ notes:
   - scale_exp 字段 API 使用正配置指数，线上存其负数；scale_exp_ref 的物理值为 raw * 2^(-配置指数)。
   - overflow 默认为 error；显式 saturate 时才执行饱和裁剪。
   - "request: [] 表示空请求，response: none 表示无回复，feedback 引用 enums.eFeedBack。"
+  - 控制命令正常接收时无回包，拒绝时返回单字节 FB_FAILURE。
+  - 校准回包 status 取 eFeedBack，result 取 eCalibrationResult；RL 接受后在终态回包。
   - CMD_DATA_STREAM 是设备主动上报；values 的类型和顺序来自订阅上下文。
 enums:
   - enum_name: eUartFrame
@@ -21,6 +23,29 @@ enums:
     items:
       - { id_name: FB_EXECUTE, id: "0x91", comment: 执行成功 }
       - { id_name: FB_FAILURE, id: "0x9E", comment: 执行失败 }
+  - enum_name: eCalibrationResult
+    comment: 校准指令回包结果
+    items:
+      - { id_name: CAL_OK, id: 0, comment: 成功 }
+      - { id_name: CAL_INVALID_REQUEST, id: 1, comment: 请求参数无效 }
+      - { id_name: CAL_BUSY, id: 2, comment: 电机或校准正忙 }
+      - { id_name: CAL_NOT_READY, id: 3, comment: 校准启动条件未满足 }
+      - { id_name: CAL_UNSUPPORTED, id: 4, comment: 校准尚未实现 }
+      - { id_name: CAL_ABORTED, id: 5, comment: 校准已取消 }
+      - { id_name: CAL_LINK_TIMEOUT, id: 6, comment: 校准连接超时 }
+      - { id_name: CAL_TIMEOUT, id: 7, comment: 校准算法超时 }
+      - { id_name: CAL_INVALID_DATA, id: 8, comment: 校准数据或辨识结果无效 }
+      - { id_name: CAL_NOISE, id: 9, comment: 校准数据噪声过大 }
+      - { id_name: CAL_IMBALANCE, id: 10, comment: 相电阻不平衡 }
+      - { id_name: CAL_UNDERVOLTAGE, id: 11, comment: 校准时母线低电压 }
+      - { id_name: CAL_OVERVOLTAGE, id: 12, comment: 校准时母线过电压 }
+      - { id_name: CAL_OVERCURRENT, id: 13, comment: 校准时过电流 }
+      - { id_name: CAL_PROTECTION, id: 14, comment: 校准被运行保护中止 }
+      - { id_name: CAL_APPLY_FAILED, id: 15, comment: 校准结果应用失败 }
+      - { id_name: CAL_OVERTEMP, id: 16, comment: 校准时过温 }
+      - { id_name: CAL_RS_CROSS_CURRENT, id: 17, comment: R 扫幅横向电流超限 }
+      - { id_name: CAL_RS_FIT_RESIDUAL, id: 18, comment: R 拟合残差过大 }
+      - { id_name: CAL_LS_WEAK_SIGNAL, id: 19, comment: L 注入响应过小 }
 commands:
   - id_name: CMD_CONNECT
     id: "0xF0"
@@ -37,7 +62,7 @@ commands:
       - { name: hw_version_max, type: FLD_U32, size: 4, offset: 8 }
   - id_name: CMD_HEARTBEAT
     id: "0xFB"
-    comment: 心跳请求；只回状态包，不与示波数据流耦合
+    comment: 心跳状态与示波独立；空请求返回基础字段，单字节 0x01 请求追加三个 f32（电流 A、占空比 0~1、额定电流 A）
     request: []
     response:
       - { name: state, type: FLD_U8, size: 1, offset: 0 }
@@ -60,41 +85,53 @@ commands:
     comment: RL校准
     request:
       - { name: tune_current, type: FLD_F32, size: 4, offset: 0 }
-    response: none
+    response:
+      - { name: status, type: FLD_U8, size: 1, offset: 0 }
+      - { name: result, type: FLD_U8, size: 1, offset: 1 }
   - id_name: CMD_PSIF_TUNNING
     id: "0xE2"
     comment: Psif校准
     request:
       - { name: tune_vel, type: FLD_F32, size: 4, offset: 0 }
-    response: none
+    response:
+      - { name: status, type: FLD_U8, size: 1, offset: 0 }
+      - { name: result, type: FLD_U8, size: 1, offset: 1 }
   - id_name: CMD_MECH_TUNNING
     id: "0xE3"
     comment: 机械参数校准
     request:
       - { name: tune_current, type: FLD_F32, size: 4, offset: 0 }
       - { name: tune_vel, type: FLD_F32, size: 4, offset: 4 }
-    response: none
+    response:
+      - { name: status, type: FLD_U8, size: 1, offset: 0 }
+      - { name: result, type: FLD_U8, size: 1, offset: 1 }
   - id_name: CMD_OBS_TUNNING
     id: "0xE4"
     comment: 观测器校准
     request:
       - { name: tune_current, type: FLD_F32, size: 4, offset: 0 }
       - { name: tune_vel, type: FLD_F32, size: 4, offset: 4 }
-    response: none
+    response:
+      - { name: status, type: FLD_U8, size: 1, offset: 0 }
+      - { name: result, type: FLD_U8, size: 1, offset: 1 }
   - id_name: CMD_PID_TUNNING
     id: "0xE5"
     comment: PID参数校准
     request:
       - { name: tune_current, type: FLD_F32, size: 4, offset: 0 }
       - { name: tune_vel, type: FLD_F32, size: 4, offset: 4 }
-    response: none
+    response:
+      - { name: status, type: FLD_U8, size: 1, offset: 0 }
+      - { name: result, type: FLD_U8, size: 1, offset: 1 }
   - id_name: CMD_MIT_TUNNING
     id: "0xE6"
     comment: MIT参数校准
     request:
       - { name: tune_current, type: FLD_F32, size: 4, offset: 0 }
       - { name: tune_vel, type: FLD_F32, size: 4, offset: 4 }
-    response: none
+    response:
+      - { name: status, type: FLD_U8, size: 1, offset: 0 }
+      - { name: result, type: FLD_U8, size: 1, offset: 1 }
   - id_name: CMD_PARAM_RELOAD
     id: "0xC4"
     comment: 参数重置；特殊 ID 见 parameter.yaml

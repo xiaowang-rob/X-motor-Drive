@@ -1,12 +1,31 @@
 """不依赖 Qt 的协议生成与编解码回归测试。"""
 import math
+import struct
 import unittest
 
 from app.services import payload_codec as codec
-from protocol import CmdId, Didx, FbId, PARAMETERS, Pidx, eMotorState
+from protocol import CmdId, Didx, FbId, PARAMETERS, Pidx, eCalibrationResult, eMotorState
 
 
 class ProtocolTest(unittest.TestCase):
+    def test_extended_heartbeat_keeps_legacy_fields(self):
+        base = codec.pack_heartbeat([1, 0, 24.0, 35, 0])
+        extension = struct.pack("<fff", 2.5, 0.375, 5.0)
+        self.assertEqual(codec.unpack_heartbeat(base), [1, 0, 24.0, 35, 0])
+        self.assertEqual(codec.unpack_heartbeat(base + extension),
+                         [1, 0, 24.0, 35, 0, 2.5, 0.375, 5.0])
+
+    def test_calibration_feedback_is_separate_from_runtime_faults(self):
+        self.assertIsNone(codec.unpack_calibration_feedback(bytes([FbId.FB_EXECUTE, 0])))
+        self.assertEqual(codec.unpack_calibration_feedback(bytes([
+            FbId.FB_FAILURE, eCalibrationResult.CAL_IMBALANCE,
+        ])), "相电阻不平衡")
+        for status in (FbId.FB_EXECUTE, FbId.FB_FAILURE):
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                codec.unpack_calibration_feedback(bytes([status]))
+        with self.assertRaises(ValueError):
+            codec.unpack_calibration_feedback(bytes([FbId.FB_FAILURE, 0]))
+
     def test_fixed_payload_bytes(self):
         self.assertEqual(codec.pack_connect(True), b"\x01")
         self.assertEqual(codec.pack_openloop_ctrl(0.5, 1.0).hex(), "80000000803f")

@@ -62,6 +62,7 @@ void protection_config(tProtectionManager *pm, tParameter *param) {
 
 // 保护程序复位
 void protection_reset(tProtectionManager *pm, tMotorCtrl *motor) {
+    motor_stop(motor);
     pm->fault = FAULT_NONE;
 }
 
@@ -77,35 +78,43 @@ void protection_fault(tProtectionManager *pm, eFault fault) {
 // 保护服务主循环
 void protection_loop_task(tProtectionManager *pm, tMotorCtrl *motor,
                           const tObsData *data) {
-    status_fb_loop_task(pm);
     if (pm->fault != FAULT_NONE)
-        return;
+        goto feedback;
 
     // --- 错误监测
 
     // 过压
     if (*data->vbus > pm->max_voltage) {
-        protection_fault(pm, FAULT_OVERVOLTAGE);
+        if (motor->rl.state == MOTOR_RL_RUNNING)
+            motor_rl_abort(motor, CAL_OVERVOLTAGE);
+        else
+            protection_fault(pm, FAULT_OVERVOLTAGE);
+        goto feedback;
     }
 
-    // 电流过大
-    if (tolerance_check(
-        *data->current_fb, pm->max_current, -pm->max_current)) {
-        protection_fault(pm, FAULT_OVERCURRENT);
+    // 停机后的控制器缓存仍保留上一拍电流，禁止用它触发运行过流。
+    if (motor->pwm.enabled &&
+        tolerance_check(*data->current_fb, pm->max_current, -pm->max_current)) {
+        if (motor->rl.state == MOTOR_RL_RUNNING)
+            motor_rl_abort(motor, CAL_OVERCURRENT);
+        else
+            protection_fault(pm, FAULT_OVERCURRENT);
+        goto feedback;
     }
 
     // 温度过高
     if (*data->driver_temp > pm->max_temp) {
-        protection_fault(pm, FAULT_OVERTEMP);
+        if (motor->rl.state == MOTOR_RL_RUNNING)
+            motor_rl_abort(motor, CAL_OVERTEMP);
+        else
+            protection_fault(pm, FAULT_OVERTEMP);
+        goto feedback;
     }
 
-    // 使能之后保护
-    if (pm->state == STATE_RUNNING) {
-        // 电压异常
-        if (*data->vbus > pm->max_voltage) {
-            protection_fault(pm, FAULT_OVERVOLTAGE);
-        }
-    }
+feedback:
+    pm->state = pm->fault != FAULT_NONE ? STATE_FAULT :
+        (motor->mode != MOTOR_IDLE ? STATE_RUNNING : STATE_IDLE);
+    status_fb_loop_task(pm);
 }
 
 

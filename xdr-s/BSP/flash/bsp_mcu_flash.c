@@ -18,8 +18,8 @@
     4096U // 页大小（双Bank G4：2KB）页大小（单Bank G4：4KB）
 #define FLASH_TOTAL_PAGES (FLASH_CAPACITY / FLASH_PAGE_BYTES) // 32页
 
-#define MCU_NUM_PAGE_BL 0U    // 32 KiB Bootloader
-#define MCU_NUM_PAGE_APP 28U  // 80 KiB App
+#define MCU_NUM_PAGE_BL 0U    // 无独立 Bootloader 分区
+#define MCU_NUM_PAGE_APP 28U  // 112 KiB App
 #define MCU_NUM_PAGE_PARAM 3U // 12 KiB 参数数据
 #define MCU_NUM_PAGE_LOG 1U   // 4 KiB 日志数据
 

@@ -103,7 +103,10 @@ void gd_loop_task(tGateDrv *gd) {
 // 对外接口
 void gd_poweron(tGateDrv *gd, bool on) { pwm_power_on(&gd->pd, on); }
 
-void gd_pwmenable(tGateDrv *gd, bool en) { pwm_enable(&gd->pd, en); }
+void gd_pwmenable(tGateDrv *gd, bool en) {
+    gd->enable = en;
+    pwm_enable(&gd->pd, en);
+}
 
 void gd_output(tGateDrv *gd, float Du, float Dv, float Dw) {
     // TODO：添加死区补偿
@@ -133,8 +136,15 @@ duty_c = clampf(duty_c, 0.0f, 1.0f);
     gd->sector = pwm_sector(gd->ticU, gd->ticV, gd->ticW);
 }
 
-void gd_read_sample(const tGateDrv *gd, float is[3], float *vbus) {
+void gd_read_sample(const tGateDrv *gd, float is[3], float *vbus, bool fresh_current) {
+    float corrected[3];
     const float *current = gd->sp.cur;
+    if (fresh_current &&
+        gd->sp.handle->ops->get_cur_raw(gd->sp.handle->dev, corrected)) {
+        for (unsigned i = 0; i < 3; ++i)
+            corrected[i] -= gd->sp.cur_zero[i];
+        current = corrected;
+    }
 
 #if GD_CURRENT_SAMPLING == GD_SAMPLE_ABC
     if (gd->sector == 1 || gd->sector == 6) {

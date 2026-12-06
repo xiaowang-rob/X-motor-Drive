@@ -35,5 +35,5 @@ void gd_loop_task(tGateDrv *gd);
 void gd_poweron(tGateDrv *gd, bool on);
 void gd_pwmenable(tGateDrv *gd, bool en);
 void gd_output(tGateDrv *gd, float Du, float Dv, float Dw);
-void gd_read_sample(const tGateDrv *gd, float is[3], float *vbus);
+void gd_read_sample(const tGateDrv *gd, float is[3], float *vbus, bool fresh_current);
 #endif

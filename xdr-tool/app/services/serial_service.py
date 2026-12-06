@@ -5,6 +5,7 @@ USB：A5 5A | id:u8 | len:u16 LE | payload | CRC16/CCITT-FALSE LE
 业务 payload 编解码仍由 DeviceService 负责。
 """
 
+from collections import deque
 import threading
 import time
 from queue import Full, Queue
@@ -30,6 +31,7 @@ from app.services.usb_transport import (
 
 KNOWN_DEVICE_NAMES = set(USB_DEVICES.values())
 MAX_PAYLOAD = 128
+MAX_BUFFERED_STREAM_FRAMES = 256
 AUTO_CONNECT = False  # 需要自动连接时改为 True
 HEARTBEAT_INTERVAL_MS = 200
 HEARTBEAT_TIMEOUT_S = 2.0
@@ -56,6 +58,9 @@ class SerialService(QObject):
         self._send_queue = Queue(maxsize=100)
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._stream_lock = threading.Lock()
+        self._stream_frames = deque(maxlen=MAX_BUFFERED_STREAM_FRAMES)
+        self._stream_dropped = 0
         self._reader_thread = None
         self._writer_thread = None
         self._buffer = bytearray()
@@ -222,6 +227,7 @@ class SerialService(QObject):
                     self.error.emit(f"关闭设备失败：{error}")
         self._reader_thread = self._writer_thread = None
         self._buffer.clear()
+        self.take_stream_frames()
         self._usb_parser = UsbFrameParser()
         self._send_queue = Queue(maxsize=100)
 
@@ -274,7 +280,7 @@ class SerialService(QObject):
 
     def _send_heartbeat(self):
         if self.is_connected:
-            self.send(CmdId.CMD_HEARTBEAT, b"")
+            self.send(CmdId.CMD_HEARTBEAT, b"\x01")
 
     def _on_heartbeat_timer(self):
         self._send_heartbeat()
@@ -292,10 +298,9 @@ class SerialService(QObject):
                 if self._usb is not None:
                     data = self._usb.read()
                     for cmd_id, payload in self._usb_parser.feed(data):
-                        self._last_rx = time.monotonic()
-                        self.frame_received.emit(cmd_id, payload)
+                        self._dispatch_frame(cmd_id, payload)
                 else:
-                    data = self.serial_port.read(1)
+                    data = self.serial_port.read(min(self.serial_port.in_waiting or 1, 4096))
                     if not data:
                         continue
                     self._buffer.extend(data)
@@ -303,6 +308,27 @@ class SerialService(QObject):
             except Exception as error:
                 self._transport_failed.emit(f"接收失败：{error}")
                 break
+
+    def take_stream_frames(self):
+        with self._stream_lock:
+            frames = list(self._stream_frames)
+            self._stream_frames.clear()
+            dropped = self._stream_dropped
+            self._stream_dropped = 0
+        return frames, dropped
+
+    def _dispatch_frame(self, cmd_id, payload):
+        self._last_rx = time.monotonic()
+        if cmd_id == CmdId.CMD_DATA_STREAM:
+            with self._stream_lock:
+                if len(self._stream_frames) == self._stream_frames.maxlen:
+                    self._stream_dropped += 1
+                self._stream_frames.append(payload)
+            return
+        if cmd_id == CmdId.CMD_DATA_STREAM_SET:
+            # Frames on the wire before the subscription ACK use the old layout.
+            self.take_stream_frames()
+        self.frame_received.emit(cmd_id, payload)
 
     def _parse_buffer(self):
         while len(self._buffer) >= 5:
@@ -324,8 +350,7 @@ class SerialService(QObject):
             payload = bytes(self._buffer[3 : 3 + length])
             check = self._buffer[3 + length]
             if check == self._crc8(bytes([self._buffer[1], length]) + payload):
-                self._last_rx = time.monotonic()
-                self.frame_received.emit(self._buffer[1], payload)
+                self._dispatch_frame(self._buffer[1], payload)
             del self._buffer[:total]
 
     def _lost(self, reason):

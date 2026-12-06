@@ -46,11 +46,11 @@ class UITest(unittest.TestCase):
 
     def pages(self):
         w = self.window
-        return [w.config_page, w.monitor_page, w.control_page, w.download_page, w.terminal_page]
+        return [w.config_page, w.monitor_page, w.control_page, w.terminal_page]
 
     def test_navigation_and_pages(self):
         w = self.window
-        self.assertEqual(w.stackedWidget.count(), 5)
+        self.assertEqual(w.stackedWidget.count(), 4)
         for page in self.pages():
             item = w.navigationInterface.widget(page.objectName())
             QTest.mouseClick(item.itemWidget, Qt.LeftButton)
@@ -312,7 +312,7 @@ class UITest(unittest.TestCase):
             page.wave_ch[0].setCurrentIndex(1)
             self.assertEqual(requests, [])
 
-            page._wave_running = True
+            page._toggle_wave_row(0)
             page.add_wave_data(0, 1.0)
             self.assertIsNotNone(page.wave_canvas._channel_view(0))
 
@@ -331,8 +331,7 @@ class UITest(unittest.TestCase):
             # 取消通道（未选择）同样立即生效。
             requests.clear()
             page.wave_ch[0].setCurrentIndex(0)
-            self.assertEqual(requests[0][0], "wave_start")
-            self.assertEqual(requests[0][1]["channels"], [])
+            self.assertEqual(requests[0], ("wave_stop", None))
         finally:
             page.action_requested.disconnect()
             page.deleteLater()
@@ -340,6 +339,7 @@ class UITest(unittest.TestCase):
     def test_waveform_draw_reuses_buffer(self):
         from PyQt5.QtCore import QPointF
         canvas = WaveformWidget(max_points=4, min_view_points=2, max_view_points=3)
+        canvas.show()
         try:
             canvas.add_waveform_data(0, [1.0, 2.0, 3.0])
             canvas._batch_update_plot()
@@ -408,8 +408,7 @@ class UITest(unittest.TestCase):
             self.assertEqual(
                 canvas._channel_view(0).tolist(), [1.0, 2.0, 3.0, 4.0])
             # 缓冲满后环形覆盖最旧数据，顺序仍是旧 → 新。
-            for value in (5.0, 6.0):
-                canvas.add_waveform_data(0, value)
+            canvas.add_waveform_data(0, [5.0, 6.0])
             self.assertEqual(
                 canvas._channel_view(0).tolist(), [3.0, 4.0, 5.0, 6.0])
             # 同一采样值可同时写入多行（多行订阅同一信号）。
@@ -442,35 +441,27 @@ class UITest(unittest.TestCase):
         service = self.window.device_service
         try:
             with patch.object(service, "control_page", page), \
-                    patch.object(service, "_connected", False):
+                    patch.object(service, "_connected", True), \
+                    patch.object(service, "_send_payload", return_value=True):
                 service._wave_map = {
-                    0: Didx.DATA_POSITION,
-                    1: Didx.DATA_POSITION,
-                    2: Didx.DATA_VELOCITY,
+                    0: Didx.DATA_POSITION, 1: Didx.DATA_POSITION, 2: Didx.DATA_VELOCITY,
                 }
                 service._set_subscription()
-                # 同一信号只订阅一次，但两行都要上屏。
-                self.assertEqual(
-                    service._stream_channels,
-                    [Didx.DATA_POSITION, Didx.DATA_VELOCITY])
-                self.assertEqual(
-                    service._rows_by_channel[Didx.DATA_POSITION], [0, 1])
+                self.assertFalse(service._stream_channels)
+                service._finish_subscription(bytes([FbId.FB_EXECUTE]))
+                self.assertEqual(service._stream_channels, (Didx.DATA_POSITION, Didx.DATA_VELOCITY))
 
-                payload = codec.pack_data_stream(
-                    service._stream_channels, [1.5, -2.5])
-                service._handle_data_stream(payload)
-                self.assertEqual(
-                    page.wave_canvas._channel_view(0).tolist(), [1.5])
-                self.assertEqual(
-                    page.wave_canvas._channel_view(1).tolist(), [1.5])
-                self.assertEqual(
-                    page.wave_canvas._channel_view(2).tolist(), [-2.5])
+                payload = codec.pack_data_stream(service._stream_channels, [1.5, -2.5])
+                with patch.object(service.serial, "take_stream_frames", return_value=([payload] * 2, 0)):
+                    service._drain_stream()
+                self.assertEqual(page.wave_canvas._channel_view(0).tolist(), [1.5, 1.5])
+                self.assertEqual(page.wave_canvas._channel_view(1).tolist(), [1.5, 1.5])
+                self.assertEqual(page.wave_canvas._channel_view(2).tolist(), [-2.5, -2.5])
 
-                # 停止采样后到达的残留帧没有解码上下文，不能抛异常。
                 service._wave_map = {}
                 service._set_subscription()
-                self.assertEqual(service._stream_channels, [])
-                service._handle_data_stream(payload)
+                service._finish_subscription(bytes([FbId.FB_EXECUTE]))
+                self.assertEqual(service._stream_channels, ())
         finally:
             page.deleteLater()
 
@@ -743,35 +734,91 @@ class UITest(unittest.TestCase):
         finally:
             dialog.close()
 
-    def test_firmware_page(self):
-        page = self.window.download_page
-        self.assertEqual(set(page.device_card.parameters), {
-            "设备型号", "最低支持硬件版本", "最高支持硬件版本", "Application 版本",
-        })
-        for parameter in page.device_card.parameters.values():
-            self.assertTrue(parameter.read_only)
-            self.assertFalse(parameter.show_actions)
-            for button in (parameter.write_button, parameter.default_button, parameter.read_button):
-                self.assertTrue(button.isHidden())
+    def test_status_bar_firmware_row(self):
+        from app.status_bar import TOOL_VERSION
+        status = self.window.top_area
+        self.assertEqual(status.sw_version.text(), TOOL_VERSION)
+        status.set_firmware_version("1.2.3")
+        self.assertEqual(status.fw_version.text(), "1.2.3")
+        status.set_firmware_version("—")
+        self.assertEqual(status.fw_version.text(), "—")
 
-        self.assertIsInstance(page.driver_output, PlainTextEdit)
-        page.set_driver_log("line1\nline2")
-        self.assertEqual(page.driver_output.toPlainText(), "line1\nline2")
-        page.append_driver_log("line3")
-        self.assertIn("line3", page.driver_output.toPlainText())
-        page.clear_driver_log()
-        self.assertEqual(page.driver_output.toPlainText(), "")
+        # 固件栏只读，点击直接弹文件对话框；选中前烧录不可用。
+        firmware = status.firmware_file
+        firmware.firmware_path = ""
+        firmware.setText("")
+        status.flash_but.setEnabled(False)
+        self.assertTrue(firmware.isReadOnly())
+        self.assertFalse(status.flash_but.isEnabled())
+        with patch("app.status_bar.QFileDialog.getOpenFileName",
+                   return_value=("/tmp/firmware.bin", "")):
+            firmware.choose_file()
+        self.assertEqual(firmware.firmware_path, "/tmp/firmware.bin")
+        self.assertEqual(firmware.text(), "firmware.bin")
+        self.assertEqual(firmware.toolTip(), "/tmp/firmware.bin")
+        self.assertTrue(status.flash_but.isEnabled())
 
-        self.assertEqual(len(page.firmware_panels), 2)
-        for route, select_button in page.firmware_select_buttons.items():
-            self.assertIsInstance(select_button, ToolButton)
-            self.assertFalse(select_button.property("deviceAction"))
-            card = page.firmware_panels[route]
-            self.assertEqual(len(card.findChildren(PushButton)), 2)
-            self.assertEqual(len(card.findChildren(LineEdit)), 1)
-        page.set_progress("bootloader", 42)
-        self.assertEqual(
-            page.firmware_panels["bootloader"].findChildren(ProgressBar)[0].value(), 42)
+        # 日志终端就是状态栏的单行显示框，只保留最新一条输出。
+        self.assertTrue(status.host_output.isReadOnly())
+        status.set_host_text("第一行")
+        status.set_host_text("第二行")
+        self.assertEqual(status.host_output.text(), "第二行")
+
+        actions = []
+        status.action_requested.connect(actions.append)
+        try:
+            status.flash_but.clicked.emit()
+            self.assertEqual(actions, ["flash_firmware"])
+        finally:
+            status.action_requested.disconnect(actions.append)
+            firmware.firmware_path = ""
+            firmware.setText("")
+            status.flash_but.setEnabled(False)
+
+    def test_flash_firmware_guards(self):
+        service = self.window.device_service
+        status = self.window.top_area
+        status.firmware_file.firmware_path = ""
+        with patch("app.services.device_service.QProcess") as process_cls:
+            service._flash_firmware()
+            process_cls.assert_not_called()
+        self.assertIn("请先点击固件栏选择固件文件", status.host_output.text())
+        # 烧录进行中不允许重复启动。
+        with patch.object(service, "_flash_process", object()), \
+                patch("app.services.device_service.QProcess") as process_cls:
+            service._flash_firmware()
+            process_cls.assert_not_called()
+
+    def test_flash_firmware_builds_dfu_command(self):
+        import tempfile
+        from PyQt5.QtCore import QProcess
+        service = self.window.device_service
+        status = self.window.top_area
+        with tempfile.NamedTemporaryFile(suffix=".bin") as tmp:
+            tmp.write(b"\x00" * 16)
+            tmp.flush()
+            status.firmware_file.firmware_path = tmp.name
+            entry = {"transport": "usb", "type": "XDr-S BL",
+                     "vid": 0x0483, "pid": 0x5761, "device": "usb:0483:5761:1:2"}
+            try:
+                with patch.object(status.com_port, "currentData", return_value=entry), \
+                        patch("app.services.device_service.QProcess") as process_cls:
+                    process = process_cls.return_value
+                    service._flash_firmware()
+                    process.setProgram.assert_called_once_with("dfu-util")
+                    process.setArguments.assert_called_once_with(
+                        ["-d", "0483:5761", "-a", "0", "-D", tmp.name])
+                    process.start.assert_called_once_with()
+                    self.assertIs(service._flash_process, process)
+                    self.assertFalse(status.flash_but.isEnabled())
+                # 退出枚举比较要用真实 QProcess，放在 patch 之外模拟正常退出。
+                service._flash_finished(process, 0, QProcess.NormalExit)
+                self.assertIsNone(service._flash_process)
+                self.assertTrue(status.flash_but.isEnabled())
+                self.assertEqual(status.host_output.text(), "烧录完成")
+            finally:
+                status.firmware_file.firmware_path = ""
+                status.flash_but.setEnabled(False)
 
     def test_page_and_status_api(self):
         w = self.window
@@ -868,9 +915,6 @@ class UITest(unittest.TestCase):
         for button in w.findChildren(PushButton):
             if button.property("deviceAction"):
                 self.assertTrue(button.isEnabled())
-        self.assertEqual(set(w.download_page.device_card.fields), {
-            "设备型号", "最低支持硬件版本", "最高支持硬件版本", "Application 版本",
-        })
         self.assertEqual(len(w.monitor_page.tabs), 2)
 
     def test_theme_and_local_controls(self):
@@ -925,8 +969,10 @@ class UITest(unittest.TestCase):
                 gap = pos.y() - card_pos.y() - top.card.height()
                 self.assertTrue(24 <= gap <= 28)
                 self.assertLessEqual(top.height(), 130)
-                for widget in [top.com_port, top.connect_but, top.host_output,
-                               top.system_reset_button, top.reset_button, top.theme_toggle]:
+                for widget in [top.com_port, top.connect_but, top.fw_version,
+                               top.sw_version, top.firmware_file, top.flash_but,
+                               top.host_output, top.system_reset_button,
+                               top.reset_button, top.theme_toggle]:
                     rect = widget.rect().translated(widget.mapTo(top.card, widget.rect().topLeft()))
                     self.assertTrue(top.card.rect().contains(rect), widget.accessibleName())
             config = w.config_page

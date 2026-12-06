@@ -17,6 +17,10 @@ target_link_libraries(motor_interfaces INTERFACE protocol)
 # ---------------------------------------------------------------------------
 add_library(motor_drive STATIC
         motor/mc_motor.c
+        motor/calibration/mc_mechanical.c
+        motor/calibration/mc_psif.c
+        motor/calibration/mc_rl.c
+        motor/calibration/tune_alg.c
         motor/command/mc_command.c
         motor/common/mit.c
         motor/common/pid.c
@@ -28,6 +32,7 @@ add_library(motor_drive STATIC
         motor/sensor/mc_sensor.c
         utils/crc.c
         utils/filter.c
+        utils/tune_common.c
 )
 
 target_include_directories(motor_drive PUBLIC
@@ -44,7 +49,6 @@ target_compile_definitions(motor_drive PRIVATE $<$<NOT:$<CONFIG:Debug>>:NDEBUG>)
 add_library(motor_services STATIC
         utils/memory_pool.c
         utils/queue.c
-        utils/tune_alg.c
         abs/bus_com.c
         abs/enc.c
         abs/led.c
@@ -59,7 +63,6 @@ add_library(motor_services STATIC
         services/obsdata.c
         services/parameters.c
         services/protection.c
-        services/tune.c
 )
 
 target_include_directories(motor_services PUBLIC

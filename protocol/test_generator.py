@@ -72,7 +72,7 @@ class GeneratorTest(unittest.TestCase):
                          _render_init(self.types, params, self.obs, self.doc))
         self.assertEqual(headers["cmd_list.h"].count("#define"), 1)  # include guard
         self.assertNotIn("#include", headers["cmd_list.h"])
-        self.assertEqual(headers["cmd_list.h"].count("typedef enum"), 3)
+        self.assertEqual(headers["cmd_list.h"].count("typedef enum"), 4)
         self.assertEqual(set(headers), {"cmd_list.h", "fieldvaluetype.h",
                                         "parameter_list.h", "data_list.h"})
 
@@ -87,6 +87,7 @@ class GeneratorTest(unittest.TestCase):
                                     self.obs, self.doc)
         program = '''#include "payload.h"
 #include <assert.h>
+#include <math.h>
 int main(void) {
     unsigned char packet[] = {MOTOR_MIT_MODE, 16, 0, 128, 1, 0, 64, 0};
     int length = 0, mode = 0, control = 0;
@@ -167,12 +168,17 @@ int main(void) {
         program = r'''
 #include "payload.h"
 #include <assert.h>
+#include <math.h>
 int main(void) {
     uint8_t packet[16], length = 0, mode = 0, id = 0;
     float value = 0, duty = 0, position = 0, velocity = 0, torque = 0, kp = 0, kd = 0;
-    const uint8_t heartbeat[] = {1, 2, 0x80, 0x30, 40, 41};
-    ENPACK_HEARTBEAT_RESPONSE(length, packet, 1, 2, 48.5f, 40, 41);
-    assert(length == 6 && memcmp(packet, heartbeat, 6) == 0);
+    const uint8_t heartbeat[] = {1, 2, 0x80, 0x30, 40, 0};
+    payload_heartbeat(packet, 1, 2, 48.5f, 40);
+    assert(memcmp(packet, heartbeat, sizeof(heartbeat)) == 0);
+    payload_heartbeat(packet, 1, 2, NAN, -10.0f);
+    assert(payload_u16(packet + 2) == 0 && packet[4] == 0);
+    payload_heartbeat(packet, 1, 2, 500.0f, 300.0f);
+    assert(payload_u16(packet + 2) == UINT16_MAX && packet[4] == UINT8_MAX);
     ENPACK_FEEDBACK(length, packet, true);
     assert(length == 1 && packet[0] == 0x91);
     ENPACK_FEEDBACK(length, packet, false);

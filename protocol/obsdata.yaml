@@ -170,26 +170,16 @@ fields:
       enum_name: eFault
       comment: 错误
       items:
-        - { id_name: FAULT_NONE, comment: NONE }
-        - { id_name: FAULT_OBS_INIT, comment: 观测器初始化失败 }
-        - { id_name: FAULT_BUSCOM_INIT, comment: 总线通信初始化失败 }
-        - { id_name: FAULT_ENCODER_INIT, comment: 编码器初始化失败 }
-        - { id_name: FAULT_RS_IMBALANCE, comment: 相电阻不平衡 }
-        - { id_name: FAULT_RL_TUNE, comment: 电阻电感整定失败 }
-        - { id_name: FAULT_PSIF_TUNE, comment: 磁链整定失败 }
-        - { id_name: FAULT_OBS_TUNE, comment: 观测器校准失败 }
-        - { id_name: FAULT_POLE_PAIR_MISMATCH, comment: 极对数不匹配 }
-        - { id_name: FAULT_MOTOR_LOCK, comment: 电机堵转 }
-        - { id_name: FAULT_MECH_PARAM_FAIL, comment: 机械参数校准失败 }
-        - { id_name: FAULT_OVERVOLTAGE, comment: 过电压 }
-        - { id_name: FAULT_UNDERVOLTAGE, comment: 低电压 }
-        - { id_name: FAULT_OVERCURRENT, comment: 过电流 }
-        - { id_name: FAULT_OVERTEMP, comment: 过温 }
-        - { id_name: FAULT_OVERSPEED, comment: 超速 }
-        - { id_name: FAULT_POSITION_LIMIT, comment: 位置超限 }
-        - { id_name: FAULT_BUSCOM_RUN, comment: 总线通讯异常 }
-        - { id_name: FAULT_OBS_RUN, comment: 观测器运行异常 }
-        - { id_name: FAULT_INVALID_INPUT, comment: 非法输入 }
+        - { id_name: FAULT_NONE, id: 0, comment: NONE }
+        - { id_name: FAULT_MOTOR_LOCK, id: 9, comment: 电机堵转 }
+        - { id_name: FAULT_OVERVOLTAGE, id: 11, comment: 过电压 }
+        - { id_name: FAULT_UNDERVOLTAGE, id: 12, comment: 低电压 }
+        - { id_name: FAULT_OVERCURRENT, id: 13, comment: 过电流 }
+        - { id_name: FAULT_OVERTEMP, id: 14, comment: 过温 }
+        - { id_name: FAULT_OVERSPEED, id: 15, comment: 超速 }
+        - { id_name: FAULT_POSITION_LIMIT, id: 16, comment: 位置超限 }
+        - { id_name: FAULT_BUSCOM_RUN, id: 17, comment: 总线通讯异常 }
+        - { id_name: FAULT_OBS_RUN, id: 18, comment: 观测器运行异常 }
   - {
       field: vbus,
       name: 母线电压,

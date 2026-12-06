@@ -14,7 +14,6 @@ from app.status_bar import StatusBar
 from app.config_page import ConfigPage
 from app.monitor_page import MonitorPage
 from app.control_page import ControlPage
-from app.iap_page import IAPPage
 from app.terminal_page import TerminalPage
 from app.services.device_service import DeviceService
 
@@ -31,7 +30,6 @@ class MainWindow(FluentWindow):
         self.config_page = ConfigPage()
         self.monitor_page = MonitorPage()
         self.control_page = ControlPage()
-        self.download_page = IAPPage()
         self.terminal_page = TerminalPage()
         self.top_area = StatusBar(self)
         self._embed_status_bar()
@@ -39,7 +37,6 @@ class MainWindow(FluentWindow):
             (self.config_page, FIF.SETTING, "配置"),
             (self.control_page, FIF.SPEED_HIGH, "控制"),
             (self.monitor_page, FIF.CHAT, "监听"),
-            (self.download_page, FIF.DOWNLOAD, "固件"),
             (self.terminal_page, FIF.COMMAND_PROMPT, "日志"),
         ]:
             self.addSubInterface(page, icon, title)

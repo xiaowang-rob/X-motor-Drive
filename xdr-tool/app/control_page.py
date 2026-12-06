@@ -35,6 +35,7 @@ WAVE_CHANNELS = (
     (  # 通道 1：相电流与 dq 电流
         Didx.DATA_CURRENT_U,
         Didx.DATA_CURRENT_D, 
+        Didx.DATA_CURRENT,
         Didx.DATA_DUTY,  
         Didx.DATA_THETA_ELEC,
         Didx.DATA_THETA_MECH,
@@ -314,8 +315,8 @@ class ControlPage(ContentPage):
         self.wave_canvas.set_auto_y_scale(True)
         self.channel_card.content.addWidget(HorizontalSeparator())
         # 三个全局按钮竖排：开始、暂停、清空。
-        self.wave_start_all_button = PushButton("一键开始")
-        self.wave_pause_all_button = PushButton("一键暂停")
+        self.wave_start_all_button = preview_button("开始采样", primary=True)
+        self.wave_pause_all_button = PushButton("暂停采样")
         self.wave_clear_button = PushButton("清空")
         for button in (
             self.wave_start_all_button,
@@ -324,6 +325,8 @@ class ControlPage(ContentPage):
         ):
             button.setFixedHeight(32)
             self.channel_card.content.addWidget(button)
+        self.stream_status = BodyLabel("待采样")
+        self.channel_card.content.addWidget(self.stream_status)
         row.addWidget(self.channel_card)
         content.addLayout(row, 1)
         self.wave_start_all_button.clicked.connect(self._start_all_waves)
@@ -333,6 +336,7 @@ class ControlPage(ContentPage):
         # 必须在连接信号之前就绪：构造期若触发 currentIndexChanged 也要能安全处理。
         self._wave_rows = [False] * WAVE_CHANNEL_COUNT
         self._latest_values = [None] * WAVE_CHANNEL_COUNT
+        self._stream_loss = 0
         self._sync_wave_buttons()
         for row, combo in enumerate(self.wave_ch):
             combo.currentIndexChanged.connect(
@@ -675,7 +679,8 @@ class ControlPage(ContentPage):
         self._resubscribe()
 
     def _on_wave_channel_changed(self, row):
-        """选择框改动：新选中的行直接开始采样，并立即重新订阅。"""
+        """切换信号，保留该行原有的采样状态。"""
+        was_running = self._wave_rows[row]
         combo = self.wave_ch[row]
         # 换了信号就丢掉旧曲线，避免不同量纲的数据接在一起。
         self.wave_canvas.clear_row(row)
@@ -683,18 +688,20 @@ class ControlPage(ContentPage):
         if combo.currentData() is None:
             self._wave_rows[row] = False
             self.wave_values[row].setText("--")
-        else:
-            self._wave_rows[row] = True
+        elif self._wave_rows[row]:
             self.wave_canvas.align_row(row)
         self._sync_wave_buttons()
-        self._resubscribe()
+        if was_running:
+            self._resubscribe()
 
     def _refresh_wave_values(self):
         """把 1kHz 数据流的最新值按 10Hz 同步到数值框。"""
         for index, value in enumerate(self._latest_values):
             if value is None:
                 continue
-            self.wave_values[index].setText(f"{value:.3f}")
+            display = f"{value:.3f}"
+            if self.wave_values[index].text() != display:
+                self.wave_values[index].setText(display)
 
     def _clear_wave(self):
         self.wave_canvas.clear_waveforms()
@@ -711,6 +718,24 @@ class ControlPage(ContentPage):
         for row in rows:
             if 0 <= row < WAVE_CHANNEL_COUNT:
                 self._latest_values[row] = float(value)
+
+    def add_wave_batch(self, rows, values):
+        self.wave_canvas.add_waveform_data(rows, values)
+        for row in rows:
+            self._latest_values[row] = values[-1]
+
+    def record_stream_loss(self, count):
+        self._stream_loss += count
+        self.set_stream_status("采样中")
+
+    def set_stream_status(self, state):
+        suffix = f" · 丢帧 {self._stream_loss}" if self._stream_loss else ""
+        self.stream_status.setText(state + suffix)
+
+    def reset_stream(self):
+        self._pause_all_waves()
+        self._stream_loss = 0
+        self.set_stream_status("待采样")
 
     def _send_from_button(self, control):
         """点击发送：先把滑条对齐到目标值文本，再下发同一个值。"""

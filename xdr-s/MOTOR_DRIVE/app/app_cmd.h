@@ -6,7 +6,6 @@
 #include "obsdata.h"
 #include "parameters.h"
 #include "protection.h"
-#include "tune.h"
 
 typedef struct {
     tComm *comm;
@@ -15,7 +14,8 @@ typedef struct {
     tParamService *param;
     tProtectionManager *protection;
     tMotorCtrl *motor;
-    tTune *tune;
+    const bool *current_zero_ready;
+    const bool *motor_ready;
 } tAppCmdServices;
 
 void app_cmd_loop_task(const tAppCmdServices *services);

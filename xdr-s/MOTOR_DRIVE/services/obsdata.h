@@ -16,7 +16,7 @@ typedef struct {
 } tObsDataService;
 
 void dm_data_init(tObsDataService *dm, const tObsData *data);
-// 读一个通道（未绑定时返回 0.0f）
+// 读一个通道（未绑定时返回零长度）
 void dm_data_get(const tObsDataService *dm, eObsData data, uint8_t *val, uint8_t *len);
 
 #endif

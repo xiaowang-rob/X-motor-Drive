@@ -2,6 +2,7 @@
 #define MC_MOTOR_H
 
 #include "core/mc_config.h"
+#include "calibration/mc_rl.h"
 #include "control/mc_motion.h"
 #include "control/mc_controller.h"
 #include "control/mc_pwm.h"
@@ -27,6 +28,7 @@ typedef struct {
     tMcMotion motion;
     tCtrl ctrl;
     tMcSensor sensor;
+    tMotorRl rl;
     tPwm pwm;                     /* 实际提交到硬件的 PWM */
     uint16_t medium_slot;
     float vbus;
@@ -45,6 +47,9 @@ bool motor_cmd_set(tMotorCtrl *motor, const tCmdValue *cmd);
 /* 服务层调用此接口立即关断 PWM。 */
 void motor_stop(tMotorCtrl *motor);
 void motor_zero(tMotorCtrl *motor);
+bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
+void motor_rl_abort(tMotorCtrl *motor, eCalibrationResult result);
+bool motor_rl_apply(tMotorCtrl *motor, tParameter *param);
 /* 每 dt 调用一次，单一周期入口，不得并发/重入。 */
 void motor_tick(tMotorCtrl *motor);
 

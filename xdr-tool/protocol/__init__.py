@@ -108,7 +108,7 @@ DATA_NUM = 21
 
 class CmdId:
     CMD_CONNECT = 240  # 设置连接状态并返回应用版本和支持的硬件版本范围
-    CMD_HEARTBEAT = 251  # 心跳请求；只回状态包，不与示波数据流耦合
+    CMD_HEARTBEAT = 251  # 心跳状态与示波独立；空请求返回基础字段，单字节 0x01 请求追加三个 f32（电流 A、占空比 0~1、额定电流 A）
     CMD_CORE_NRST = 253  # 核心复位
     CMD_SYSTEM_RESET = 252  # 系统复位
     CMD_RL_TUNNING = 225  # RL校准
@@ -146,6 +146,30 @@ class eFeedBack:
     FB_FAILURE = 158  # 执行失败
 
 FeedBack = eFeedBack
+
+class eCalibrationResult:
+    CAL_OK = 0  # 成功
+    CAL_INVALID_REQUEST = 1  # 请求参数无效
+    CAL_BUSY = 2  # 电机或校准正忙
+    CAL_NOT_READY = 3  # 校准启动条件未满足
+    CAL_UNSUPPORTED = 4  # 校准尚未实现
+    CAL_ABORTED = 5  # 校准已取消
+    CAL_LINK_TIMEOUT = 6  # 校准连接超时
+    CAL_TIMEOUT = 7  # 校准算法超时
+    CAL_INVALID_DATA = 8  # 校准数据或辨识结果无效
+    CAL_NOISE = 9  # 校准数据噪声过大
+    CAL_IMBALANCE = 10  # 相电阻不平衡
+    CAL_UNDERVOLTAGE = 11  # 校准时母线低电压
+    CAL_OVERVOLTAGE = 12  # 校准时母线过电压
+    CAL_OVERCURRENT = 13  # 校准时过电流
+    CAL_PROTECTION = 14  # 校准被运行保护中止
+    CAL_APPLY_FAILED = 15  # 校准结果应用失败
+    CAL_OVERTEMP = 16  # 校准时过温
+    CAL_RS_CROSS_CURRENT = 17  # R 扫幅横向电流超限
+    CAL_RS_FIT_RESIDUAL = 18  # R 拟合残差过大
+    CAL_LS_WEAK_SIGNAL = 19  # L 注入响应过小
+
+CalibrationResult = eCalibrationResult
 
 class eMotorList:
     MOTOR_PMSM = 0  # PMSM-永磁同步电机
@@ -220,16 +244,7 @@ MotorState = eMotorState
 
 class eFault:
     FAULT_NONE = 0  # NONE
-    FAULT_OBS_INIT = 1  # 观测器初始化失败
-    FAULT_BUSCOM_INIT = 2  # 总线通信初始化失败
-    FAULT_ENCODER_INIT = 3  # 编码器初始化失败
-    FAULT_RS_IMBALANCE = 4  # 相电阻不平衡
-    FAULT_RL_TUNE = 5  # 电阻电感整定失败
-    FAULT_PSIF_TUNE = 6  # 磁链整定失败
-    FAULT_OBS_TUNE = 7  # 观测器校准失败
-    FAULT_POLE_PAIR_MISMATCH = 8  # 极对数不匹配
     FAULT_MOTOR_LOCK = 9  # 电机堵转
-    FAULT_MECH_PARAM_FAIL = 10  # 机械参数校准失败
     FAULT_OVERVOLTAGE = 11  # 过电压
     FAULT_UNDERVOLTAGE = 12  # 低电压
     FAULT_OVERCURRENT = 13  # 过电流
@@ -238,7 +253,6 @@ class eFault:
     FAULT_POSITION_LIMIT = 16  # 位置超限
     FAULT_BUSCOM_RUN = 17  # 总线通讯异常
     FAULT_OBS_RUN = 18  # 观测器运行异常
-    FAULT_INVALID_INPUT = 19  # 非法输入
 
 Fault = eFault
 
@@ -340,7 +354,7 @@ OBSDATA = {
     15: ProtocolField(15, 'DATA_POSITION', 'position', '位置', 'rad', 'FLD_F32', 0.0, None),
     16: ProtocolField(16, 'DATA_POSITION_REF', 'position_ref', '位置参考', 'rad', 'FLD_F32', 0.0, None),
     17: ProtocolField(17, 'DATA_MOTOR_STATE', 'motor_state', '电机状态', '', 'FLD_U8', 0, [('释放', 0), ('启动中', 1), ('开环模式', 2), ('电流模式', 3), ('速度模式', 4), ('位置模式', 5), ('MIT模式', 6)]),
-    18: ProtocolField(18, 'DATA_FAULT', 'fault', '故障', '', 'FLD_U8', 0, [('NONE', 0), ('观测器初始化失败', 1), ('总线通信初始化失败', 2), ('编码器初始化失败', 3), ('相电阻不平衡', 4), ('电阻电感整定失败', 5), ('磁链整定失败', 6), ('观测器校准失败', 7), ('极对数不匹配', 8), ('电机堵转', 9), ('机械参数校准失败', 10), ('过电压', 11), ('低电压', 12), ('过电流', 13), ('过温', 14), ('超速', 15), ('位置超限', 16), ('总线通讯异常', 17), ('观测器运行异常', 18), ('非法输入', 19)]),
+    18: ProtocolField(18, 'DATA_FAULT', 'fault', '故障', '', 'FLD_U8', 0, [('NONE', 0), ('电机堵转', 9), ('过电压', 11), ('低电压', 12), ('过电流', 13), ('过温', 14), ('超速', 15), ('位置超限', 16), ('总线通讯异常', 17), ('观测器运行异常', 18)]),
     19: ProtocolField(19, 'DATA_VBUS', 'vbus', '母线电压', 'V', 'FLD_F32', 0.0, None),
     20: ProtocolField(20, 'DATA_DRIVER_TEMP', 'driver_temp', '驱动温度', '°C', 'FLD_F32', 0.0, None),
 }

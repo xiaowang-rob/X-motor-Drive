@@ -1,5 +1,6 @@
 """运行真实连接/收发方法；仅替换 Qt 信号、定时器和硬件。"""
 import ast
+from collections import deque
 from pathlib import Path
 import threading
 import time
@@ -34,6 +35,9 @@ def load_service():
     service.is_connected = False
     service._stop = threading.Event()
     service._lock = threading.Lock()
+    service._stream_lock = threading.Lock()
+    service._stream_frames = deque(maxlen=256)
+    service._stream_dropped = 0
     service._send_queue = Queue(maxsize=100)
     service._buffer = bytearray()
     service._usb_parser = UsbFrameParser()
@@ -68,6 +72,21 @@ class UsbConnectionTests(unittest.TestCase):
         self.assertIsNone(self.service._usb)
         self.assertFalse(self.service.is_connected)
         self.service.heartbeat_timer.stop.assert_called_once()
+
+    def test_stream_buffer_is_bounded_and_ack_separates_layouts(self):
+        for i in range(260):
+            self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, bytes((i % 256,)))
+        self.service.frame_received.emit.assert_not_called()
+        frames, dropped = self.service.take_stream_frames()
+        self.assertEqual(dropped, 4)
+        self.assertEqual(len(frames), 256)
+        self.assertEqual(frames[0], b"\x04")
+
+        self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, b"old")
+        self.service._dispatch_frame(CmdId.CMD_DATA_STREAM_SET, b"ack")
+        self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, b"new")
+        self.service.frame_received.emit.assert_called_once_with(CmdId.CMD_DATA_STREAM_SET, b"ack")
+        self.assertEqual(self.service.take_stream_frames(), ([b"new"], 0))
 
     def test_open_failure_cleans_up(self):
         self.transport.open.side_effect = RuntimeError('permission')

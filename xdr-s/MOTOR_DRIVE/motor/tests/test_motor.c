@@ -570,6 +570,123 @@ static void test_config_and_instance_isolation(void) {
 
 }
 
+static void test_rl_runs_and_stops_in_motor_tick(void) {
+    tMotorCtrl motor;
+    tMock mock;
+    tParameter p = parameters();
+    fixture(&motor, &mock, p);
+    const tMotorRlLimits limits = {
+        .min_voltage = 14.0f, .max_voltage = 34.0f, .max_current = 8.0f,
+    };
+    mock.sample.pwm_period = 4249;
+    assert(motor_rl_start(&motor, 2.0f, limits));
+    tCmdValue command = {.mode = MOTOR_OPENLOOP};
+    assert(!motor_cmd_set(&motor, &command));
+
+    const float rs = 0.25f;
+    const float inductance = 150e-6f;
+    float plant_current[3] = {0};
+    float decay = expf(-rs * motor.timing.dt / inductance);
+    unsigned rotation_ticks = 0;
+    unsigned disturbed_ticks = 0;
+    for (unsigned tick = 0; tick < 200000 && motor.rl.state == MOTOR_RL_RUNNING; ++tick) {
+        if (mock.enabled) {
+            for (unsigned phase = 0; phase < 3; ++phase) {
+                mock.sample.pwm_compare[phase] =
+                    (uint16_t)(mock.written.duty[phase] * mock.sample.pwm_period + 0.5f);
+            }
+            const uint16_t *compare = mock.sample.pwm_compare;
+            float neutral = (compare[0] + compare[1] + compare[2]) / 3.0f;
+            for (unsigned phase = 0; phase < 3; ++phase) {
+                float phase_voltage = (compare[phase] - neutral) *
+                    (mock.sample.vbus / mock.sample.pwm_period);
+                plant_current[phase] = decay * plant_current[phase] +
+                    (1.0f - decay) * phase_voltage / rs;
+                float noise = (tick & 1U) ? 0.08f : -0.08f;
+                mock.sample.current[phase] = plant_current[phase] +
+                    (phase == 0 ? noise : -0.5f * noise);
+            }
+        }
+        // 编码器读数变化不能影响 RL 使用的激励角或辨识结果。
+        mock.sample.angle = (float)(tick % 100U) * 0.05f;
+        const tTune_rl_ctx *rl = &motor.rl.rl_ctx;
+        float previous_angle = rl->cmd.theta_e;
+        float previous_duty = rl->cmd.duty;
+        float previous_peak = rl->duty_peak;
+
+        bool measuring_resistance = rl->angle_idx < 3U;
+        // 在第一个方向已取到一个窗口后，叠加一段纯横向扰动。
+        if (rl->angle_idx == 0U && rl->rs_fit.n >= 1U &&
+            disturbed_ticks < rl->cfg.window_ticks) {
+            mock.sample.current[1] += 0.6f;
+            mock.sample.current[2] -= 0.6f;
+            ++disturbed_ticks;
+        }
+        motor_tick(&motor);
+        float angle_step = MATH_ANGLE_PI(rl->cmd.theta_e - previous_angle);
+        if (measuring_resistance && fabsf(angle_step) > 1e-5f) {
+            NEAR(angle_step, MATH_2PI / (3.0f * rl->cfg.transition_ticks), 2e-6f);
+            NEAR(rl->cmd.duty, previous_duty, 1e-7f);
+            NEAR(rl->cmd.duty, 0.65f * previous_peak, 1e-7f);
+            assert(mock.enabled);
+            ++rotation_ticks;
+        }
+    }
+    assert(rotation_ticks == 3U * motor.rl.rl_ctx.cfg.transition_ticks);
+    assert(disturbed_ticks == motor.rl.rl_ctx.cfg.window_ticks);
+    assert(motor.rl.rl_ctx.rs_peak_q_rms[0] > 0.3f);
+    for (unsigned direction = 0; direction < 3U; ++direction)
+        NEAR(motor.rl.rl_ctx.rs_meas[direction], rs, 0.01);
+    assert(motor.rl.state == MOTOR_RL_DONE && motor.rl.result == CAL_OK);
+    assert(motor.mode == MOTOR_IDLE && !mock.enabled);
+    assert(motor_rl_apply(&motor, &p));
+    NEAR(p.motor_rs, rs, 0.01);
+    NEAR(p.motor_ld, inductance, 5e-6);
+    NEAR(p.motor_lq, inductance, 5e-6);
+
+    tTune_rl_ctx one_bad_window;
+    tune_rl_init(&one_bad_window, motor.rl.rl_ctx.cfg);
+    unsigned bad_voltage_ticks = 0;
+    for (unsigned tick = 0; tick < 100000 &&
+         one_bad_window.state == TO_RUNNING && one_bad_window.angle_idx == 0U; ++tick) {
+        float voltage = one_bad_window.cmd.duty * 24.0f * MATH_INSQRT3;
+        float measured_voltage = voltage;
+        if (one_bad_window.rs_fit.n == 7U && bad_voltage_ticks < one_bad_window.cfg.window_ticks) {
+            measured_voltage += 0.2f;
+            ++bad_voltage_ticks;
+        }
+        tune_rl_update(&one_bad_window, voltage / rs, 0.0f, measured_voltage, 0.0f, 0.0f);
+    }
+    assert(one_bad_window.state == TO_RUNNING && one_bad_window.angle_idx == 1U);
+    assert(one_bad_window.rs_rejected_windows[0] == 1U);
+    assert(one_bad_window.rs_fit.n ==
+           2U * RL_RS_SWEEP_WINDOWS + 3U * RL_RS_HOLD_WINDOWS - 1U);
+    NEAR(one_bad_window.rs_meas[0], rs, 0.01f);
+
+    tTune_rl_ctx bad_alignment;
+    tune_rl_init(&bad_alignment, motor.rl.rl_ctx.cfg);
+    for (unsigned tick = 0; tick < 100000 && bad_alignment.state == TO_RUNNING; ++tick) {
+        float voltage = bad_alignment.cmd.duty * 24.0f * MATH_INSQRT3;
+        tune_rl_update(&bad_alignment, voltage / rs, 0.5f, voltage, 0.0f, 0.0f);
+    }
+    assert(bad_alignment.state == TO_RS_CROSS_CURRENT);
+    assert(bad_alignment.cmd.duty == 0.0f);
+
+    memset(mock.sample.current, 0, sizeof(mock.sample.current));
+    assert(motor_rl_start(&motor, 2.0f, limits));
+    motor_stop(&motor);
+    assert(motor.rl.state == MOTOR_RL_FAILED && motor.rl.result == CAL_ABORTED);
+    assert(!mock.enabled);
+
+    assert(motor_rl_start(&motor, 2.0f, limits));
+    mock.sample.vbus = 12.0f;
+    unsigned enables = mock.enables;
+    for (unsigned tick = 0; tick < 10; ++tick)
+        motor_tick(&motor);
+    assert(motor.rl.state == MOTOR_RL_FAILED && motor.rl.result == CAL_UNDERVOLTAGE);
+    assert(!mock.enabled && mock.enables == enables);
+}
+
 int main(void) {
     test_current_transforms();
     test_modulation_equivalence();
@@ -586,6 +703,7 @@ int main(void) {
     test_first_closed_loop_angle_and_modes();
     test_stop_interrupt();
     test_config_and_instance_isolation();
+    test_rl_runs_and_stops_in_motor_tick();
     puts("motor regression tests passed");
     return 0;
 }

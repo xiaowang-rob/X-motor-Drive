@@ -6,13 +6,13 @@
 #include "gate_drv.h"
 
 static tMotorCtrl motor;
+static bool motor_ready;
 static tProtectionManager pro_manager;
 static tParamService param;
 static tGateDrv gate_drv;
 static tEncManager enc_manager;
 static tComm comm;
 static tObsDataService obs_service;
-static tTune tune;
 
 static const tAppCmdServices cmd_services = {
     .comm = &comm,
@@ -21,11 +21,19 @@ static const tAppCmdServices cmd_services = {
     .param = &param,
     .protection = &pro_manager,
     .motor = &motor,
-    .tune = &tune,
+    .current_zero_ready = &gate_drv.sp.zero_ready,
+    .motor_ready = &motor_ready,
 };
 
 static void motor_read_sample(tMcSample *sample) {
-    gd_read_sample(&gate_drv, sample->current, &sample->vbus);
+    const bool calibrating = motor.rl.state == MOTOR_RL_RUNNING;
+    gd_read_sample(&gate_drv, sample->current, &sample->vbus, calibrating);
+    if (calibrating) {
+        sample->pwm_compare[0] = gate_drv.ticU;
+        sample->pwm_compare[1] = gate_drv.ticV;
+        sample->pwm_compare[2] = gate_drv.ticW;
+        sample->pwm_period = gate_drv.pwm_arr;
+    }
     sample->angle = enc_manager.theta_r;
 }
 
@@ -37,7 +45,7 @@ static void motor_set_pwm(const tPwm *pwm) {
     gd_output(&gate_drv, pwm->duty[0], pwm->duty[1], pwm->duty[2]);
 }
 
-static void motors_main_tick() {
+static void motors_main_tick(void) {
     motor_tick(&motor);
 }
 
@@ -64,8 +72,6 @@ const static tObsData obs_data = {
     .theta_mech = &motor.sensor.rotor.theta,
     .position = &motor.sensor.rotor.pos,
     .position_ref = &motor.motion.ref.pos,
-    .motor_state = (uint8_t *) &motor.mode,
-    .fault = (uint8_t *) &pro_manager.fault,
     .vbus = &gate_drv.Vbus,
     .driver_temp = &gate_drv.Temp,
 };
@@ -113,11 +119,10 @@ static void app_param_apply(void) {
     // 配置保护服务
     protection_config(&pro_manager, &param.value);
     // 配置电机控制总线
-    if (!comm_motor_start(&comm, &param.value))
-        protection_fault(&pro_manager, FAULT_BUSCOM_INIT);
+    bool bus_ready = comm_motor_start(&comm, &param.value);
     // 编码器初始化
-    if (!em_init(&enc_manager, &param.value))
-        protection_fault(&pro_manager, FAULT_ENCODER_INIT);
+    bool encoder_ready = em_init(&enc_manager, &param.value);
+    motor_ready = bus_ready && encoder_ready;
     // 电机算法初始化
     tMotorTiming motor_timing = {
         .dt = T_PWM,
@@ -138,5 +143,7 @@ void app_main_start(void) {
         gd_loop_task(&gate_drv);
         // 保护
         protection_loop_task(&pro_manager, &motor, &obs_data);
+        if (pro_manager.fault != FAULT_NONE && motor.rl.state == MOTOR_RL_RUNNING)
+            motor_rl_abort(&motor, CAL_PROTECTION);
     }
 }

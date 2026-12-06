@@ -46,7 +46,7 @@ python3 -m pip install -r xdr-tool/requirements.txt
 
 USB 帧：`A5 5A | id:u8 | len:u16 LE | data | CRC16 LE`。`len` 只计算数据，范围 0..4095；CRC16/CCITT-FALSE（poly `0x1021`、init `0xFFFF`）覆盖头部和数据。支持半帧、连续多帧、CRC/非法长度重新同步和半帧空闲超时。同步接收每次请求 64 字节，按帧内长度和 CRC 拆帧。发送时将编码后的整帧交给 USB。收发异常及手动断开会停止线程、释放 USB 接口并清空待发送队列。
 
-固件升级使用 TinyUSB DFU。设备进入 DFU 模式后可使用 dfu-util 下载固件。
+固件升级使用 TinyUSB DFU：设备进入 DFU/BL 模式后，在顶部状态栏点击固件栏选择固件文件，再点击“烧录”，上位机调用 `dfu-util -a 0 -D <固件>`（端口选中 BL 设备时追加 `-d VID:PID`），烧录过程输出写入日志页，状态栏日志终端显示最新操作结果。上位机需自行安装 dfu-util；状态栏同时显示固件版本（连接回包回填）与软件版本。
 
 ## 传输与业务
 

@@ -3,7 +3,7 @@
 import math
 import struct
 
-from protocol import CmdId, Didx, OBSDATA, PARAMETERS, Pidx, eMotorState
+from protocol import CmdId, Didx, FbId, OBSDATA, PARAMETERS, Pidx, eCalibrationResult, eMotorState
 
 STATUS_STREAM_IDS = (
     Didx.DATA_MOTOR_STATE,
@@ -201,9 +201,13 @@ def pack_heartbeat(status_values):
 
 
 def unpack_heartbeat(payload):
-    _length(payload, 6)
-    state, fault, vbus, driver_temp, motor_temp = struct.unpack("<BBHBB", payload)
-    return [state, fault, vbus / 256.0, driver_temp, motor_temp]
+    extended = len(payload) == 18
+    _length(payload, 18 if extended else 6)
+    state, fault, vbus, driver_temp, motor_temp = struct.unpack_from("<BBHBB", payload)
+    values = [state, fault, vbus / 256.0, driver_temp, motor_temp]
+    if extended:
+        values.extend(_finite(value) for value in struct.unpack_from("<fff", payload, 6))
+    return values
 
 
 def pack_data_stream(wave_channels=(), wave_values=()):
@@ -230,16 +234,52 @@ def unpack_data_stream(payload, channel_ids):
     return values
 
 
+CALIBRATION_FIELDS = {
+    CmdId.CMD_RL_TUNNING: ("tune_current",),
+    CmdId.CMD_PSIF_TUNNING: ("tune_vel",),
+    CmdId.CMD_MECH_TUNNING: ("tune_current", "tune_vel"),
+    CmdId.CMD_OBS_TUNNING: ("tune_current", "tune_vel"),
+    CmdId.CMD_PID_TUNNING: ("tune_current", "tune_vel"),
+    CmdId.CMD_MIT_TUNNING: ("tune_current", "tune_vel"),
+}
+
+CALIBRATION_FAILURES = {
+    eCalibrationResult.CAL_INVALID_REQUEST: "请求参数无效",
+    eCalibrationResult.CAL_BUSY: "电机或校准正忙",
+    eCalibrationResult.CAL_NOT_READY: "启动条件未满足",
+    eCalibrationResult.CAL_UNSUPPORTED: "当前固件尚未实现此校准",
+    eCalibrationResult.CAL_ABORTED: "已取消",
+    eCalibrationResult.CAL_LINK_TIMEOUT: "通讯心跳超时",
+    eCalibrationResult.CAL_TIMEOUT: "辨识超时",
+    eCalibrationResult.CAL_INVALID_DATA: "采样数据或辨识结果无效",
+    eCalibrationResult.CAL_NOISE: "采样噪声过大",
+    eCalibrationResult.CAL_IMBALANCE: "相电阻不平衡",
+    eCalibrationResult.CAL_UNDERVOLTAGE: "校准时母线电压过低",
+    eCalibrationResult.CAL_OVERVOLTAGE: "校准时母线电压过高",
+    eCalibrationResult.CAL_OVERCURRENT: "校准时过电流",
+    eCalibrationResult.CAL_PROTECTION: "校准被运行保护中止",
+    eCalibrationResult.CAL_APPLY_FAILED: "辨识结果应用失败",
+    eCalibrationResult.CAL_OVERTEMP: "校准时过温",
+    eCalibrationResult.CAL_RS_CROSS_CURRENT: "R 扫幅时横向电流过大",
+    eCalibrationResult.CAL_RS_FIT_RESIDUAL: "R 电压电流拟合残差过大",
+    eCalibrationResult.CAL_LS_WEAK_SIGNAL: "L 注入响应过小",
+}
+
+
+def unpack_calibration_feedback(payload):
+    """解析两字节校准回包，成功返回 None，失败返回原因。"""
+    if len(payload) != 2 or payload[0] not in (FbId.FB_EXECUTE, FbId.FB_FAILURE):
+        raise ValueError("校准回包格式无效")
+    success = payload[0] == FbId.FB_EXECUTE
+    result = payload[1]
+    if success != (result == eCalibrationResult.CAL_OK):
+        raise ValueError("校准执行状态与结果码不一致")
+    return None if success else CALIBRATION_FAILURES.get(result, f"未知原因（0x{result:02X}）")
+
+
 def pack_calibration(command, values):
     """校准输入直接放入命令 payload，不经过参数读写协议。"""
-    fields = {
-        CmdId.CMD_RL_TUNNING: ("tune_current",),
-        CmdId.CMD_PSIF_TUNNING: ("tune_vel",),
-        CmdId.CMD_MECH_TUNNING: ("tune_current", "tune_vel"),
-        CmdId.CMD_OBS_TUNNING: ("tune_current", "tune_vel"),
-        CmdId.CMD_PID_TUNNING: ("tune_current", "tune_vel"),
-        CmdId.CMD_MIT_TUNNING: ("tune_current", "tune_vel"),
-    }.get(command)
+    fields = CALIBRATION_FIELDS.get(command)
     if fields is None:
         raise ValueError("未知校准命令")
     buf = bytearray(4 * len(fields))

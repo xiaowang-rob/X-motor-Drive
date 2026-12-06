@@ -157,8 +157,9 @@ USB 服务测试启用了 AddressSanitizer 和 UBSan。若运行环境限制 Lea
     trap 'rm -rf -- "$motor_test_dir"' EXIT
     gcc -std=c11 -Wall -Wextra -Werror -DMATH_BACKEND=MATH_BACKEND_LIBM \
         -I BSP/math -I BSP/mcu -I MOTOR_DRIVE/abs -I MOTOR_DRIVE/protocol \
-        -I MOTOR_DRIVE/motor MOTOR_DRIVE/motor/tests/test_motor.c \
-        MOTOR_DRIVE/motor/mc_motor.c MOTOR_DRIVE/motor/{command,common,control,core,sensor}/*.c \
+        -I MOTOR_DRIVE/motor -I MOTOR_DRIVE/utils MOTOR_DRIVE/motor/tests/test_motor.c \
+        MOTOR_DRIVE/motor/mc_motor.c MOTOR_DRIVE/motor/{calibration,command,common,control,core,sensor}/*.c \
+        MOTOR_DRIVE/utils/tune_common.c \
         -lm -o "$motor_test_dir/test_motor" &&
     "$motor_test_dir/test_motor"
 )

@@ -5,7 +5,7 @@
 typedef enum
 {
     CMD_CONNECT = 0xF0, /* 设置连接状态并返回应用版本和支持的硬件版本范围 */
-    CMD_HEARTBEAT = 0xFB, /* 心跳请求；只回状态包，不与示波数据流耦合 */
+    CMD_HEARTBEAT = 0xFB, /* 心跳状态与示波独立；空请求返回基础字段，单字节 0x01 请求追加三个 f32（电流 A、占空比 0~1、额定电流 A） */
     CMD_CORE_NRST = 0xFD, /* 核心复位 */
     CMD_SYSTEM_RESET = 0xFC, /* 系统复位 */
     CMD_RL_TUNNING = 0xE1, /* RL校准 */
@@ -44,5 +44,29 @@ typedef enum
     FB_EXECUTE = 0x91, /* 执行成功 */
     FB_FAILURE = 0x9E, /* 执行失败 */
 } eFeedBack;
+
+typedef enum
+{
+    CAL_OK = 0x00, /* 成功 */
+    CAL_INVALID_REQUEST = 0x01, /* 请求参数无效 */
+    CAL_BUSY = 0x02, /* 电机或校准正忙 */
+    CAL_NOT_READY = 0x03, /* 校准启动条件未满足 */
+    CAL_UNSUPPORTED = 0x04, /* 校准尚未实现 */
+    CAL_ABORTED = 0x05, /* 校准已取消 */
+    CAL_LINK_TIMEOUT = 0x06, /* 校准连接超时 */
+    CAL_TIMEOUT = 0x07, /* 校准算法超时 */
+    CAL_INVALID_DATA = 0x08, /* 校准数据或辨识结果无效 */
+    CAL_NOISE = 0x09, /* 校准数据噪声过大 */
+    CAL_IMBALANCE = 0x0A, /* 相电阻不平衡 */
+    CAL_UNDERVOLTAGE = 0x0B, /* 校准时母线低电压 */
+    CAL_OVERVOLTAGE = 0x0C, /* 校准时母线过电压 */
+    CAL_OVERCURRENT = 0x0D, /* 校准时过电流 */
+    CAL_PROTECTION = 0x0E, /* 校准被运行保护中止 */
+    CAL_APPLY_FAILED = 0x0F, /* 校准结果应用失败 */
+    CAL_OVERTEMP = 0x10, /* 校准时过温 */
+    CAL_RS_CROSS_CURRENT = 0x11, /* R 扫幅横向电流超限 */
+    CAL_RS_FIT_RESIDUAL = 0x12, /* R 拟合残差过大 */
+    CAL_LS_WEAK_SIGNAL = 0x13, /* L 注入响应过小 */
+} eCalibrationResult;
 
 #endif

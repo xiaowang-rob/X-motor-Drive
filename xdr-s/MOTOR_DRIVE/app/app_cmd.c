@@ -5,6 +5,8 @@
 
 #include "app_main.h"
 #include "bsp_config.h"
+#include "bsp_critical.h"
+#include "bsp_math.h"
 #include "bsp_mcu.h"
 
 #include <string.h>
@@ -21,16 +23,23 @@
 //   全读  回 [start:u8][count:u8][raw...]；count=0 结束
 //   全写  [start:u8][count:u8][raw...] / 回 [status:u8]
 //
-// 数据流：订阅 [count:u8][id...]（count<=5，示波通道）；
-// CMD_HEARTBEAT 回 [count:u8][固定状态块][订阅值...]
+// 数据流：订阅 [count:u8][id...]（count<=3，示波通道）；
+// CMD_HEARTBEAT 回固定状态块，请求 0x01 时追加电流、占空比和额定电流。
 // ============================================================
 
 #define STREAM_MAX_CHANNELS 3U
+#define RL_FEEDBACK_TIMEOUT_MS 1000U
 
 static tCmdValue rx_cmd;
 
 static uint32_t _last_host_ping_ms = 0;
 static bool _host_connected = false;
+static bool _rl_pending;
+static ePort _rl_port;
+static uint32_t _rl_last_ping_ms;
+static uint32_t _rl_result_ms;
+static eCalibrationResult _rl_result;
+static bool _rl_result_ready;
 
 static uint8_t _stream_ids[STREAM_MAX_CHANNELS];
 static uint8_t _stream_count = 0;
@@ -43,21 +52,64 @@ static void _reply(const tAppCmdServices *services, ePort port, uint8_t cmd_id, 
     (void) comm_send_frame(services->comm, port, cmd_id, &code, 1U);
 }
 
-// ---------------- 状态心跳 / 示波数据流 ----------------
-static void _heartbeat_send(const tAppCmdServices *services, ePort port) {
-    uint8_t motor_sta, _fault;
-    float vbus, dtemp;
-    uint8_t send_len;
-    dm_data_get(services->obs, DATA_MOTOR_STATE, &motor_sta, &send_len);
-    dm_data_get(services->obs, DATA_FAULT, &_fault, &send_len);
-    dm_data_get(services->obs, DATA_VBUS, (uint8_t *) &vbus, &send_len);
-    dm_data_get(services->obs, DATA_DRIVER_TEMP, (uint8_t *) &dtemp, &send_len);
+static bool _calibration_reply(const tAppCmdServices *services, ePort port,
+                               uint8_t cmd_id, eCalibrationResult result) {
+    uint8_t payload[] = {result == CAL_OK ? FB_EXECUTE : FB_FAILURE, (uint8_t)result};
+    return comm_send_frame(services->comm, port, cmd_id, payload, sizeof(payload));
+}
 
-    uint8_t payload[UART_MAX_PKT_SIZE];
-    ENPACK_HEARTBEAT_RESPONSE(
-        send_len, payload, motor_sta, _fault, vbus, dtemp, 0.0f);
+// 心跳、单读和示波共用观测通道的取值规则。
+static void _observe(const tAppCmdServices *services, eObsData id,
+                     uint8_t *out, uint8_t *len) {
+    const tMotorCtrl *motor = services->motor;
+    switch (id) {
+        case DATA_MOTOR_STATE:
+            out[0] = (uint8_t)motor->mode;
+            *len = 1U;
+            break;
+        case DATA_FAULT:
+            out[0] = (uint8_t)services->protection->fault;
+            *len = 1U;
+            break;
+        case DATA_CURRENT:
+        case DATA_DUTY: {
+            uint32_t token = bsp_critical_enter();
+            tDq value = id == DATA_CURRENT ? motor->sensor.i_dq :
+                (motor->pwm.enabled ? motor->ctrl.duty : (tDq){0});
+            bsp_critical_exit(token);
+            payload_put_f32(out, MATH_SQRTF(MATH_NORM2(value.d, value.q)));
+            *len = 4U;
+            break;
+        }
+        default:
+            dm_data_get(services->obs, id, out, len);
+            break;
+    }
+}
 
-    (void) comm_send_frame(services->comm, port, CMD_HEARTBEAT, payload, send_len);
+static void _heartbeat_send(const tAppCmdServices *services, ePort port, bool extended) {
+    uint8_t motor_state, fault;
+    float vbus, temp;
+    uint8_t len;
+    _observe(services, DATA_MOTOR_STATE, &motor_state, &len);
+    _observe(services, DATA_FAULT, &fault, &len);
+    _observe(services, DATA_VBUS, (uint8_t *)&vbus, &len);
+    _observe(services, DATA_DRIVER_TEMP, (uint8_t *)&temp, &len);
+
+    uint8_t payload[18];
+    payload_heartbeat(payload, motor_state, fault, vbus, temp);
+    len = 6U;
+    if (extended) {
+        uint8_t field_len;
+        _observe(services, DATA_CURRENT, payload + len, &field_len);
+        len += field_len;
+        _observe(services, DATA_DUTY, payload + len, &field_len);
+        len += field_len;
+        payload_put_f32(payload + len, services->motor->param.motor_rated_current);
+        len += 4U;
+    }
+
+    (void)comm_send_frame(services->comm, port, CMD_HEARTBEAT, payload, len);
 }
 
 static void _data_stream_send(const tAppCmdServices *services, ePort port) {
@@ -68,7 +120,7 @@ static void _data_stream_send(const tAppCmdServices *services, ePort port) {
         uint8_t tmp[8];
         uint8_t n = 0U;
 
-        dm_data_get(services->obs, (eObsData) _stream_ids[i], tmp, &n);
+        _observe(services, (eObsData) _stream_ids[i], tmp, &n);
 
         if ((uint16_t) pos + n > UART_MAX_PKT_SIZE)
             break;
@@ -79,9 +131,9 @@ static void _data_stream_send(const tAppCmdServices *services, ePort port) {
 }
 
 // 控制配置
-static void _config_ctrl(const tAppCmdServices *services, const uint8_t *data, uint8_t len) {
+static void _config_ctrl(const tAppCmdServices *services, ePort port, const uint8_t *data, uint8_t len) {
     if (len == 0U || len != (data[0] == MOTOR_MIT_MODE ? 8U : 2U)) {
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+        _reply(services, port, CMD_CTRL_CONFIG, false);
         return;
     }
     tCmdCfg cfg = {0};
@@ -103,17 +155,17 @@ static void _config_ctrl(const tAppCmdServices *services, const uint8_t *data, u
             DEPACK_CTRL_CONFIG_MIT_REQUEST(data, cfg.config.mit.kp, cfg.config.mit.kd);
             break;
         default:
-            protection_fault(services->protection, FAULT_INVALID_INPUT);
+            _reply(services, port, CMD_CTRL_CONFIG, false);
             return;
     }
-    if (!motor_cmd_cfg(services->motor, &cfg))
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+    if (!*services->motor_ready || !motor_cmd_cfg(services->motor, &cfg))
+        _reply(services, port, CMD_CTRL_CONFIG, false);
 }
 
 // ---------------- 控制目标 ----------------
-static void _target_openloop(const tAppCmdServices *services, const uint8_t *data, uint8_t len) {
+static void _target_openloop(const tAppCmdServices *services, ePort port, const uint8_t *data, uint8_t len) {
     if (len != 6U) {
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+        _reply(services, port, CMD_OPENLOOP_CTRL, false);
         return;
     }
     rx_cmd.mode = MOTOR_OPENLOOP;
@@ -121,36 +173,36 @@ static void _target_openloop(const tAppCmdServices *services, const uint8_t *dat
     DEPACK_OPENLOOP_CTRL_REQUEST(
         payload_size, data, rx_cmd.value.openloop.duty, rx_cmd.value.openloop.value);
     if (payload_size != len || !motor_cmd_set(services->motor, &rx_cmd))
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+        _reply(services, port, CMD_OPENLOOP_CTRL, false);
 }
 
-static void _target_current(const tAppCmdServices *services, const uint8_t *data, uint8_t len) {
+static void _target_current(const tAppCmdServices *services, ePort port, const uint8_t *data, uint8_t len) {
     if (len != 4U) {
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+        _reply(services, port, CMD_CUR_TAU_CTRL, false);
         return;
     }
     rx_cmd.mode = MOTOR_CURRENT_MODE;
     uint8_t payload_size;
     DEPACK_CUR_TAU_CTRL_REQUEST(payload_size, data, rx_cmd.value.current);
     if (payload_size != len || !motor_cmd_set(services->motor, &rx_cmd))
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+        _reply(services, port, CMD_CUR_TAU_CTRL, false);
 }
 
-static void _target_pid_vel(const tAppCmdServices *services, const uint8_t *data, uint8_t len) {
+static void _target_pid_vel(const tAppCmdServices *services, ePort port, const uint8_t *data, uint8_t len) {
     if (len != 4U) {
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+        _reply(services, port, CMD_PID_VEL_CTRL, false);
         return;
     }
     rx_cmd.mode = MOTOR_SPEED_MODE;
     uint8_t payload_size;
     DEPACK_PID_VEL_CTRL_REQUEST(payload_size, data, rx_cmd.value.vel);
     if (payload_size != len || !motor_cmd_set(services->motor, &rx_cmd))
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+        _reply(services, port, CMD_PID_VEL_CTRL, false);
 }
 
-static void _target_pid_pos(const tAppCmdServices *services, const uint8_t *data, uint8_t len) {
+static void _target_pid_pos(const tAppCmdServices *services, ePort port, const uint8_t *data, uint8_t len) {
     if (len != 4U) {
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+        _reply(services, port, CMD_PID_POS_CTRL, false);
         return;
     }
     rx_cmd.mode = MOTOR_POSITION_MODE;
@@ -158,12 +210,12 @@ static void _target_pid_pos(const tAppCmdServices *services, const uint8_t *data
     DEPACK_PID_POS_CTRL_REQUEST(payload_size, data, rx_cmd.value.position.pos);
 
     if (payload_size != len || !motor_cmd_set(services->motor, &rx_cmd))
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+        _reply(services, port, CMD_PID_POS_CTRL, false);
 }
 
-static void _target_mit_ctrl(const tAppCmdServices *services, const uint8_t *data, uint8_t len) {
+static void _target_mit_ctrl(const tAppCmdServices *services, ePort port, const uint8_t *data, uint8_t len) {
     if (len != 8U) {
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+        _reply(services, port, CMD_MIT_CTRL, false);
         return;
     }
     rx_cmd.mode = MOTOR_MIT_MODE;
@@ -176,7 +228,7 @@ static void _target_mit_ctrl(const tAppCmdServices *services, const uint8_t *dat
                             rx_cmd.value.mit.tau_ff);
 
     if (payload_size != len || !motor_cmd_set(services->motor, &rx_cmd))
-        protection_fault(services->protection, FAULT_INVALID_INPUT);
+        _reply(services, port, CMD_MIT_CTRL, false);
 }
 
 // ---------------- 命令分发 ----------------
@@ -205,8 +257,11 @@ static void _process_bus_command(const tAppCmdServices *services, ePort port, ui
             }
             {
                 uint8_t n = 0U;
-                dm_data_get(services->obs, (eObsData) data[0], response, &n);
-                (void) comm_send_frame(services->comm, port, cmd_id, response, n);
+                _observe(services, (eObsData) data[0], response, &n);
+                if (n)
+                    (void) comm_send_frame(services->comm, port, cmd_id, response, n);
+                else
+                    _reply(services, port, cmd_id, false);
             }
             break;
 
@@ -215,7 +270,7 @@ static void _process_bus_command(const tAppCmdServices *services, ePort port, ui
             _reply(services, port, cmd_id, true);
             break;
         case CMD_CORE_NRST:
-            motor_stop(services->motor);
+            protection_reset(services->protection, services->motor);
             _reply(services, port, cmd_id, true);
             break;
         case CMD_SYSTEM_RESET:
@@ -229,26 +284,26 @@ static void _process_bus_command(const tAppCmdServices *services, ePort port, ui
             _reply(services, port, cmd_id, false);
             break;
         case CMD_CTRL_CONFIG:
-            _config_ctrl(services, data, len);
+            _config_ctrl(services, port, data, len);
             break;
         case CMD_OPENLOOP_CTRL:
-            _target_openloop(services, data, len);
+            _target_openloop(services, port, data, len);
             break;
         case CMD_CUR_TAU_CTRL:
-            _target_current(services, data, len);
+            _target_current(services, port, data, len);
             break;
         case CMD_PID_VEL_CTRL:
-            _target_pid_vel(services, data, len);
+            _target_pid_vel(services, port, data, len);
             break;
         case CMD_PID_POS_CTRL:
-            _target_pid_pos(services, data, len);
+            _target_pid_pos(services, port, data, len);
             break;
         case CMD_MIT_CTRL:
-            _target_mit_ctrl(services, data, len);
+            _target_mit_ctrl(services, port, data, len);
             break;
 
         default:
-            protection_fault(services->protection, FAULT_INVALID_INPUT);
+            _reply(services, port, cmd_id, false);
             break;
     }
 }
@@ -277,14 +332,22 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
 
         case CMD_HEARTBEAT:
             _last_host_ping_ms = bsp_time_ms();
-            _heartbeat_send(services, port);
+            if (_rl_pending && port == _rl_port)
+                _rl_last_ping_ms = _last_host_ping_ms;
+            _heartbeat_send(services, port, len == 1U && data[0] == 1U);
             break;
 
         case CMD_DATA_STREAM_SET:
             if (len < 1U || data[0] > STREAM_MAX_CHANNELS ||
-                (uint8_t) (len - 1U) < data[0]) {
+                (uint8_t) (len - 1U) != data[0]) {
                 _reply(services, port, cmd_id, false);
                 break;
+            }
+            for (uint8_t i = 0U; i < data[0]; ++i) {
+                if (data[1U + i] == 0U || data[1U + i] >= DATA_NUM) {
+                    _reply(services, port, cmd_id, false);
+                    return;
+                }
             }
             _stream_count = data[0];
             for (uint8_t i = 0U; i < _stream_count; i++)
@@ -323,11 +386,9 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
 
         case CMD_PARAM_SAVE:
             _reply(services, port, cmd_id, param_save(services->param));
-            _reply(services, port, cmd_id, true);
             break;
         case CMD_PARAM_RELOAD:
             _reply(services, port, cmd_id, param_reset(services->param));
-            _reply(services, port, cmd_id, true);
             break;
 
         case CMD_DATA_ASK:
@@ -337,8 +398,11 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             }
             {
                 uint8_t n = 0U;
-                dm_data_get(services->obs, (eObsData) data[0], response, &n);
-                (void) comm_send_frame(services->comm, port, cmd_id, response, n);
+                _observe(services, (eObsData) data[0], response, &n);
+                if (n)
+                    (void) comm_send_frame(services->comm, port, cmd_id, response, n);
+                else
+                    _reply(services, port, cmd_id, false);
             }
             break;
 
@@ -347,6 +411,7 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             break;
         case CMD_CORE_NRST:
             protection_reset(services->protection, services->motor);
+            _reply(services, port, cmd_id, true);
             break;
         case CMD_SYSTEM_RESET:
             system_reset();
@@ -363,86 +428,59 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             // TODO：将驱动器信息编成文本发送
             break;
         case CMD_CTRL_CONFIG:
-            _config_ctrl(services, data, len);
+            _config_ctrl(services, port, data, len);
             break;
         case CMD_OPENLOOP_CTRL:
-            _target_openloop(services, data, len);
+            _target_openloop(services, port, data, len);
             break;
         case CMD_CUR_TAU_CTRL:
-            _target_current(services, data, len);
+            _target_current(services, port, data, len);
             break;
         case CMD_PID_VEL_CTRL:
-            _target_pid_vel(services, data, len);
+            _target_pid_vel(services, port, data, len);
             break;
         case CMD_PID_POS_CTRL:
-            _target_pid_pos(services, data, len);
+            _target_pid_pos(services, port, data, len);
             break;
         case CMD_MIT_CTRL:
-            _target_mit_ctrl(services, data, len);
+            _target_mit_ctrl(services, port, data, len);
             break;
 
         case CMD_RL_TUNNING: {
-            uint8_t payload_size;
-            float tune_current;
-            DEPACK_RL_TUNNING_REQUEST(payload_size, data, tune_current);
-            if (payload_size != len)
-                protection_fault(services->protection, FAULT_INVALID_INPUT);
-            else
-                tune_start(services->tune, TUNE_RL, tune_current, 0.0f);
+            const float current = len == 4U ? payload_f32(data) : 0.0f;
+            tMotorRlLimits limits = {
+                .min_voltage = services->protection->min_voltage,
+                .max_voltage = services->protection->max_voltage,
+                .max_current = services->protection->max_current,
+            };
+            tMotorCtrl *motor = services->motor;
+            if (!isfinite(current) || current <= 0.0f ||
+                current > motor->param.motor_rated_current || current > limits.max_current) {
+                _calibration_reply(services, port, cmd_id, CAL_INVALID_REQUEST);
+            } else if (motor->mode != MOTOR_IDLE) {
+                _calibration_reply(services, port, cmd_id, CAL_BUSY);
+            } else if (!*services->current_zero_ready ||
+                       services->protection->fault != FAULT_NONE ||
+                       !motor_rl_start(motor, current, limits)) {
+                _calibration_reply(services, port, cmd_id, CAL_NOT_READY);
+            } else {
+                _rl_port = port;
+                _rl_last_ping_ms = bsp_time_ms();
+                _rl_result_ready = false;
+                _rl_pending = true;
+            }
             break;
         }
-        case CMD_PSIF_TUNNING: {
-            uint8_t payload_size;
-            float tune_vel;
-            DEPACK_PSIF_TUNNING_REQUEST(payload_size, data, tune_vel);
-            if (payload_size != len)
-                protection_fault(services->protection, FAULT_INVALID_INPUT);
-            else
-                tune_start(services->tune, TUNE_Psif, 0.0f, tune_vel);
+        case CMD_PSIF_TUNNING:
+        case CMD_MECH_TUNNING:
+        case CMD_PID_TUNNING:
+        case CMD_MIT_TUNNING:
+        case CMD_OBS_TUNNING:
+            _calibration_reply(services, port, cmd_id, CAL_UNSUPPORTED);
             break;
-        }
-        case CMD_MECH_TUNNING: {
-            uint8_t payload_size;
-            float tune_cur, tune_vel;
-            DEPACK_MECH_TUNNING_REQUEST(payload_size, data, tune_cur, tune_vel);
-            if (payload_size != len)
-                protection_fault(services->protection, FAULT_INVALID_INPUT);
-            else
-                tune_start(services->tune, TUNE_MECH, tune_cur, tune_vel);
-            break;
-        }
-        case CMD_OBS_TUNNING: {
-            uint8_t payload_size;
-            float tune_cur, tune_vel;
-            DEPACK_OBS_TUNNING_REQUEST(payload_size, data, tune_cur, tune_vel);
-            if (payload_size != len)
-                protection_fault(services->protection, FAULT_INVALID_INPUT);
-            else
-                tune_start(services->tune, TUNE_OBS, tune_cur, tune_vel);
-            break;
-        }
-        case CMD_PID_TUNNING: {
-            uint8_t payload_size;
-            float tune_cur, tune_vel;
-            DEPACK_PID_TUNNING_REQUEST(payload_size, data, tune_cur, tune_vel);
-            if (payload_size != len)
-                protection_fault(services->protection, FAULT_INVALID_INPUT);
-            else
-                tune_start(services->tune, TUNE_PID, tune_cur, tune_vel);
-            break;
-        }
-        case CMD_MIT_TUNNING: {
-            uint8_t payload_size;
-            float tune_cur, tune_vel;
-            DEPACK_MIT_TUNNING_REQUEST(payload_size, data, tune_cur, tune_vel);
-            if (payload_size != len)
-                protection_fault(services->protection, FAULT_INVALID_INPUT);
-            else
-                tune_start(services->tune, TUNE_MIT, tune_cur, tune_vel);
-            break;
-        }
+
         default:
-            protection_fault(services->protection, FAULT_INVALID_INPUT);
+            _reply(services, port, cmd_id, false);
             break;
     }
 }
@@ -450,6 +488,32 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
 static void app_cmd_dispatch(const void *context, ePort port, uint8_t cmd_id,
                              const uint8_t *data, uint8_t len) {
     const tAppCmdServices *services = context;
+    if (cmd_id >= CMD_RL_TUNNING && cmd_id <= CMD_MIT_TUNNING &&
+        (_rl_pending || port == PORT_CAN)) {
+        _calibration_reply(services, port, cmd_id, port == PORT_CAN ? CAL_UNSUPPORTED : CAL_BUSY);
+        return;
+    }
+    if (_rl_pending) {
+        switch (cmd_id) {
+        case CMD_DISABLE:
+        case CMD_CORE_NRST:
+        case CMD_SYSTEM_RESET:
+            motor_rl_abort(services->motor, CAL_ABORTED);
+            break;
+        case CMD_CONNECT:
+            if (port == _rl_port && len && data[0] == 0U)
+                motor_rl_abort(services->motor, CAL_ABORTED);
+            break;
+        case CMD_HEARTBEAT:
+        case CMD_DATA_STREAM_SET:
+        case CMD_DATA_ASK:
+        case CMD_PARAM_READ:
+            break;
+        default:
+            _reply(services, port, cmd_id, false);
+            return;
+        }
+    }
     if (port == PORT_CAN)
         _process_bus_command(services, port, cmd_id, data, len);
     else
@@ -461,6 +525,27 @@ void app_cmd_loop_task(const tAppCmdServices *services) {
         protection_fault(services->protection, FAULT_BUSCOM_RUN);
 
     comm_loop_task(services->comm, app_cmd_dispatch, services);
+
+    if (_rl_pending) {
+        tMotorCtrl *motor = services->motor;
+        uint32_t now = bsp_time_ms();
+        if (!_rl_result_ready) {
+            if (now - _rl_last_ping_ms >= RL_FEEDBACK_TIMEOUT_MS)
+                motor_rl_abort(motor, CAL_LINK_TIMEOUT);
+            if (motor->rl.state != MOTOR_RL_RUNNING) {
+                _rl_result = motor->rl.result;
+                if (motor->rl.state == MOTOR_RL_DONE &&
+                    !motor_rl_apply(motor, &services->param->value))
+                    _rl_result = CAL_APPLY_FAILED;
+                _rl_result_ready = true;
+                _rl_result_ms = now;
+            }
+        }
+        if (_rl_result_ready &&
+            (now - _rl_result_ms >= RL_FEEDBACK_TIMEOUT_MS ||
+             _calibration_reply(services, _rl_port, CMD_RL_TUNNING, _rl_result)))
+            _rl_pending = false;
+    }
 
     if (_host_connected && _last_host_ping_ms > 0U &&
         bsp_time_ms() - _last_host_ping_ms > 1000U) {

@@ -1,7 +1,7 @@
 """实时波形控件：固定容量 numpy 缓冲 + 定时批量刷新。
 
-写入路径是 1kHz 的数据流热路径，因此每次只写一个槽位、不做全量拷贝；
-绘制路径按 33ms 批量刷新，只把有变化的通道整理成快照后交给 pyqtgraph。
+写入路径是 1kHz 的数据流热路径，因此按批次写入环形缓冲、不做全量拷贝；
+绘制路径按 16ms 批量刷新，只把有变化的通道整理成快照后交给 pyqtgraph。
 """
 
 import logging
@@ -85,17 +85,17 @@ class WaveformWidget(QWidget):
                 color=self.channel_colors[index],
                 border=pg.mkPen(80, 80, 80, 200),
                 fill=pg.mkBrush(35, 35, 38, 220),
-                anchor=(0.5, 0.5),
+                anchor=(1.0, 0.5),
             )
             label.setFont(label_font)
             label.setZValue(10)
             self.plot_widget.addItem(label)
             self.value_labels.append(label)
 
-        # ── 批量更新定时器（33ms ≈ 30fps，替代逐点更新） ──
-        self._batch_timer = QTimer()
+        # ── 批量更新定时器（16ms ≈ 60fps，替代逐点更新） ──
+        self._batch_timer = QTimer(self)
         self._batch_timer.timeout.connect(self._batch_update_plot)
-        self._batch_timer.start(33)
+        self._batch_timer.start(16)
 
         # ── 自动缩放定时器（200ms，与刷新解耦） ──
         self.auto_scale_timer = QTimer()
@@ -138,14 +138,14 @@ class WaveformWidget(QWidget):
         layout = QVBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)
 
-        self.plot_widget = pg.PlotWidget(background="#39373F")
-        self.plot_widget.setLabel("left", "Y轴", color="#ffffff", size="10pt")
-        self.plot_widget.setLabel("bottom", "X轴", color="#ffffff", size="10pt")
-        self.plot_widget.getAxis("left").setTextPen("#aaaaaa")
-        self.plot_widget.getAxis("bottom").setTextPen("#aaaaaa")
-        self.plot_widget.getAxis("left").setPen("#777777")
-        self.plot_widget.getAxis("bottom").setPen("#777777")
-        self.plot_widget.showGrid(x=True, y=True, alpha=0.3)
+        self.plot_widget = pg.PlotWidget(background="#151c27")
+        self.plot_widget.setLabel("left", "幅值", color="#a5b4c8", size="10pt")
+        self.plot_widget.setLabel("bottom", "采样点", color="#a5b4c8", size="10pt")
+        self.plot_widget.getAxis("left").setTextPen("#a5b4c8")
+        self.plot_widget.getAxis("bottom").setTextPen("#a5b4c8")
+        self.plot_widget.getAxis("left").setPen("#516176")
+        self.plot_widget.getAxis("bottom").setPen("#516176")
+        self.plot_widget.showGrid(x=True, y=True, alpha=0.16)
 
         layout.addWidget(self.plot_widget)
         self.setLayout(layout)
@@ -239,17 +239,6 @@ class WaveformWidget(QWidget):
             self.plot_widget.setXRange(total_points - span, total_points, padding=0)
 
     # ---------- 数据写入 ----------
-    def _append_value(self, row, value):
-        """写入单个采样点；缓冲满后按环形覆盖最旧数据。"""
-        count = self._counts[row]
-        if count < self.max_points:
-            self.wave_data[row][count] = value
-            self._counts[row] = count + 1
-            return
-        head = self._heads[row]
-        self.wave_data[row][head] = value
-        self._heads[row] = (head + 1) % self.max_points
-
     def align_row(self, row):
         """把该通道对齐到当前最长通道的时间轴，空缺段用 NaN 占位。
 
@@ -275,6 +264,8 @@ class WaveformWidget(QWidget):
 
         必须返回独立数组：环形写入会覆盖底层缓冲，视图会让已绘制数据错位。
         """
+        if not 0 <= row < CHANNEL_COUNT:
+            return None
         count = self._counts[row]
         if count == 0:
             return None
@@ -294,15 +285,20 @@ class WaveformWidget(QWidget):
         if not rows:
             return
 
-        if isinstance(data, (list, tuple, np.ndarray)):
-            values = data
-        else:
-            values = (data,)
-
-        for value in values:
-            value = float(value)
-            for row in rows:
-                self._append_value(row, value)
+        values = np.atleast_1d(np.asarray(data, dtype=np.float64))[-self.max_points:]
+        size = len(values)
+        if not size:
+            return
+        for row in rows:
+            count = self._counts[row]
+            head = self._heads[row]
+            start = head if count == self.max_points else count
+            first = min(size, self.max_points - start)
+            self.wave_data[row][start:start + first] = values[:first]
+            self.wave_data[row][:size - first] = values[first:]
+            self._counts[row] = min(count + size, self.max_points)
+            if self._counts[row] == self.max_points:
+                self._heads[row] = (start + size) % self.max_points
 
         # 标记该通道有更新（批量定时器会统一刷新）
         self._dirty_channels.update(rows)
@@ -329,12 +325,12 @@ class WaveformWidget(QWidget):
             last_x = int(valid[-1])
             last_y = float(y_data[last_x])
             self.value_labels[row].setText(f"{last_y:.3f}")
-            self.value_labels[row].setPos(last_x + 8, last_y)
+            self.value_labels[row].setPos(last_x - 8, last_y)
             self.value_labels[row].setVisible(True)
 
     def _batch_update_plot(self):
-        """批量刷新：仅更新有数据变化的通道（由定时器触发，约30fps）"""
-        if not self.is_running or not self._dirty_channels:
+        """批量刷新：仅更新有数据变化的通道（由定时器触发，约60fps）"""
+        if not self.isVisible() or not self.is_running or not self._dirty_channels:
             return
         rows = list(self._dirty_channels)
         self._dirty_channels.clear()

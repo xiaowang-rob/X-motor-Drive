@@ -4,7 +4,7 @@ from pathlib import Path
 import struct
 
 from PyQt5.QtWidgets import QDialog
-from PyQt5.QtCore import QObject, QTimer
+from PyQt5.QtCore import QObject, QTimer, QProcess
 from qfluentwidgets import FluentIcon as FIF, MessageBox
 
 from protocol import (
@@ -35,6 +35,9 @@ STATUS_CHANNELS = (
 # 终端只保留重要 info 与下位机主动上报的日志。
 QUIET_COMMANDS = frozenset((CmdId.CMD_DATA_STREAM, CmdId.CMD_HEARTBEAT))
 
+# dfu-util 烧录超时保护：超时后终止进程，避免烧录按钮永久锁死。
+FLASH_TIMEOUT_MS = 120_000
+
 
 class DeviceService(QObject):
     def __init__(self, window):
@@ -44,8 +47,7 @@ class DeviceService(QObject):
         self.terminal = window.terminal_page
         self.config_page = window.config_page
         self.control_page = window.control_page
-        self.iap_page = window.download_page
-        self.pages = (self.config_page, self.control_page, self.iap_page)
+        self.pages = (self.config_page, self.control_page)
 
         self.serial = SerialService(self)
         self.config_store = ConfigStore(CONFIG_DIR)
@@ -54,15 +56,27 @@ class DeviceService(QObject):
         self._wave_map = {}
         self._stream_channels = []
         self._rows_by_channel = {}
+        self._stream_pending = None
+        self._stream_active_layout = ()
         self._position_limit_target = None
         self._position_limit_timer = QTimer(self)
         self._position_limit_timer.setSingleShot(True)
         self._position_limit_timer.timeout.connect(self._position_limit_timed_out)
 
+        self._stream_timer = QTimer(self)
+        self._stream_timer.setInterval(16)
+        self._stream_timer.timeout.connect(self._drain_stream)
+        self._stream_reply_timer = QTimer(self)
+        self._stream_reply_timer.setSingleShot(True)
+        self._stream_reply_timer.timeout.connect(self._stream_subscription_timed_out)
+        self._flash_process = None
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setSingleShot(True)
+        self._flash_timer.timeout.connect(self._flash_timed_out)
         self._wire()
         self._refresh_configs(initial=True)
         self._enable_controls()
-        self._host("上位机就绪：连接后就可以开始苦比的调试了")
+        self._host("上位机就绪")
 
     def _enable_controls(self):
         """UI 操作始终可用；未连接时业务层记录并忽略，避免按钮全灰。"""
@@ -87,6 +101,9 @@ class DeviceService(QObject):
         self.status.connect_but.clicked.connect(self._toggle_connection)
         self.status.action_requested.connect(self._handle_status_action)
         self.status.com_port.currentIndexChanged.connect(self._sync_connect_button)
+        self.status.firmware_file.file_selected.connect(
+            lambda path: self._host(f"已选择固件：{path}")
+        )
 
         self.serial.ports_changed.connect(self._on_ports_changed)
         self.serial.connected.connect(self._on_connected)
@@ -154,18 +171,7 @@ class DeviceService(QObject):
         self.status.connect_but.setEnabled(True)
         self._enable_controls()
         self._set_subscription()
-        self.iap_page.set_device_info({"设备型号": self._device_model(entry)})
         self._host(f"已连接：{entry.get('display', entry.get('device'))}")
-        self.iap_page.append_driver_log(f"已连接：{entry.get('display', '')}")
-
-    @staticmethod
-    def _device_model(entry):
-        """型号取自枚举条目：'XDr-S APP' / 'XDr-S BL' 去掉工作模式后缀。"""
-        name = str(entry.get("type") or "")
-        for suffix in (" APP", " BL"):
-            if name.endswith(suffix):
-                return name[: -len(suffix)]
-        return name
 
     def _on_disconnected(self, reason):
         self._connected = False
@@ -174,6 +180,13 @@ class DeviceService(QObject):
         self._wave_map = {}
         self._stream_channels = []
         self._rows_by_channel = {}
+        self._stream_pending = None
+        self._stream_active_layout = ()
+        self._stream_timer.stop()
+        self._stream_reply_timer.stop()
+        self.control_page.reset_stream()
+        self._clear_status()
+        self.status.set_firmware_version("—")
         self.status.connect_but.setIcon(FIF.LINK)
         self.status.connect_but.setToolTip("连接设备")
         self.status.connect_but.setAccessibleName("连接设备")
@@ -181,7 +194,6 @@ class DeviceService(QObject):
         self._enable_controls()
         self._sync_connect_button()
         self._host(f"已断开：{reason}")
-        self.iap_page.append_driver_log(f"已断开：{reason}")
 
     # ---------- 接收 ----------
     def _on_frame(self, cmd_id, payload):
@@ -191,12 +203,14 @@ class DeviceService(QObject):
                 f"RX {name} ({cmd_id:#04x}) len={len(payload)} {payload.hex(' ')}"
             )
         try:
+            if cmd_id == CmdId.CMD_DATA_STREAM:
+                return
             if cmd_id == CmdId.CMD_HEARTBEAT:
                 self._handle_heartbeat(payload)
                 return
 
-            if cmd_id == CmdId.CMD_DATA_STREAM:
-                self._handle_data_stream(payload)
+            if cmd_id == CmdId.CMD_DATA_STREAM_SET:
+                self._finish_subscription(payload)
                 return
 
             if cmd_id == CmdId.CMD_DATA_ASK and self._position_limit_target is not None:
@@ -214,7 +228,6 @@ class DeviceService(QObject):
                 CmdId.CMD_PARAM_WRITE,
                 CmdId.CMD_PARAM_SAVE,
                 CmdId.CMD_PARAM_RELOAD,
-                CmdId.CMD_DATA_STREAM_SET,
             ):
                 if payload:
                     self._host(
@@ -222,20 +235,33 @@ class DeviceService(QObject):
                     )
                 return
 
+            if cmd_id in codec.CALIBRATION_FIELDS:
+                failure = codec.unpack_calibration_feedback(payload)
+                if failure is not None:
+                    self._host(f"{name} 失败：{failure}")
+                elif cmd_id == CmdId.CMD_RL_TUNNING:
+                    self._host("RL 校准完成，结果已应用，可核对后保存")
+                    for parameter in (
+                        Pidx.PARAM_MOTOR_RS, Pidx.PARAM_MOTOR_LD, Pidx.PARAM_MOTOR_LQ,
+                        Pidx.PARAM_CLBW_COEF, Pidx.PARAM_DCLBW, Pidx.PARAM_QCLBW,
+                        Pidx.PARAM_DCLKP, Pidx.PARAM_DCLKI, Pidx.PARAM_QCLKP,
+                        Pidx.PARAM_QCLKI, Pidx.PARAM_CFALPHA,
+                    ):
+                        self._read_parameter(parameter)
+                else:
+                    self._host(f"{name} 成功")
+                return
+
             if cmd_id == CmdId.CMD_ASK_DEVICE_MESSAGE:
                 text = self._decode_text(payload)
                 if text:
-                    self.iap_page.append_driver_log(f"{name}: {text}")
-                    self.iap_page.set_device_info({"设备型号": text})
+                    self._host(f"{name}: {text}")
                 return
 
             if cmd_id == CmdId.CMD_CONNECT:
                 app, hw_min, hw_max = codec.unpack_connect_versions(payload)
-                self.iap_page.set_device_info({
-                    "Application 版本": app,
-                    "最低支持硬件版本": hw_min,
-                    "最高支持硬件版本": hw_max,
-                })
+                self.status.set_firmware_version(app)
+                self._host(f"固件版本 {app}，支持硬件版本 {hw_min} ~ {hw_max}")
                 return
 
             if payload and payload[0] in (FbId.FB_EXECUTE, FbId.FB_FAILURE):
@@ -256,19 +282,32 @@ class DeviceService(QObject):
         status_values = codec.unpack_heartbeat(payload)
         for channel_id, value in zip(STATUS_CHANNELS, status_values):
             self._update_observed(channel_id, value)
+        self.status.set_motor_output(*status_values[5:])
 
-    def _handle_data_stream(self, payload):
-        """示波数据流独立于心跳，按订阅顺序喂给波形。"""
-        if not self._stream_channels:
-            # 停止采样后固件可能还有一帧在路上，此时没有解码上下文。
+    def _drain_stream(self):
+        if self._stream_pending is not None:
             return
-        values = codec.unpack_data_stream(payload, self._stream_channels)
-        for index, channel_id in enumerate(self._stream_channels):
-            if index >= len(values):
-                break
-            rows = self._rows_by_channel.get(channel_id)
-            if rows:
-                self.control_page.add_wave_data(rows, values[index])
+        frames, dropped = self.serial.take_stream_frames()
+        if not frames or not self._stream_channels:
+            return
+        columns = [[] for _ in self._stream_channels]
+        malformed = 0
+        for payload in frames:
+            try:
+                values = codec.unpack_data_stream(payload, self._stream_channels)
+                if len(values) != len(columns):
+                    malformed += 1
+                    continue
+            except (TypeError, ValueError, struct.error):
+                malformed += 1
+                continue
+            for column, value in zip(columns, values):
+                column.append(value)
+        for channel, values in zip(self._stream_channels, columns):
+            if values:
+                self.control_page.add_wave_batch(self._rows_by_channel[channel], values)
+        if dropped or malformed:
+            self.control_page.record_stream_loss(dropped + malformed)
 
     def _update_observed(self, channel_id, value):
         if channel_id == Didx.DATA_MOTOR_STATE:
@@ -535,26 +574,48 @@ class DeviceService(QObject):
         )
 
     def _set_subscription(self):
-        channels = []
-        for channel_id in self._wave_map.values():
-            if channel_id not in channels:
-                channels.append(channel_id)
-        channels = channels[: codec.MAX_STREAM_CHANNELS]
+        desired = tuple(self._wave_map.items())
+        if not self._connected or self._stream_pending is not None or desired == self._stream_active_layout:
+            return
+        channels = tuple(dict.fromkeys(channel for _, channel in desired))[:codec.MAX_STREAM_CHANNELS]
+        if not self._send_payload(CmdId.CMD_DATA_STREAM_SET,
+                                  codec.pack_stream_set(channels),
+                                  f"订阅示波数据流 {len(channels)} 通道"):
+            return
+        self._stream_pending = (desired, channels)
+        self._stream_timer.stop()
+        self._stream_reply_timer.start(1000)
+        self.control_page.set_stream_status("等待设备确认")
+
+    def _stream_subscription_timed_out(self):
+        self.control_page.set_stream_status("订阅超时")
+        self._host("示波订阅超时，重新连接后可重试")
+
+    def _finish_subscription(self, payload):
+        if self._stream_pending is None:
+            return
+        self._stream_reply_timer.stop()
+        layout, channels = self._stream_pending
+        self._stream_pending = None
+        if payload != bytes((FbId.FB_EXECUTE,)):
+            self._host("设备拒绝示波订阅")
+            self.control_page.set_stream_status("订阅未生效")
+            self._stream_active_layout = None
+            self._stream_channels = []
+            return
+        self._stream_active_layout = layout
         self._stream_channels = channels
-        self._rows_by_channel = {}
-        for row, channel_id in self._wave_map.items():
-            self._rows_by_channel.setdefault(channel_id, []).append(row)
         self._rows_by_channel = {
-            channel_id: rows
-            for channel_id, rows in self._rows_by_channel.items()
-            if channel_id in channels
+            channel: [row for row, selected in layout if selected == channel]
+            for channel in channels
         }
-        if self._connected:
-            self._send_payload(
-                CmdId.CMD_DATA_STREAM_SET,
-                codec.pack_stream_set(channels),
-                f"订阅示波数据流 {len(channels)} 通道",
-            )
+        if tuple(self._wave_map.items()) != layout:
+            self._set_subscription()
+        elif channels:
+            self.control_page.set_stream_status("采样中")
+            self._stream_timer.start()
+        else:
+            self.control_page.set_stream_status("已暂停")
 
     # ---------- 本地配置 ----------
     def _refresh_configs(self, initial=False):
@@ -638,13 +699,97 @@ class DeviceService(QObject):
         elif action == "core_reset":
             self._send_empty(CmdId.CMD_CORE_NRST, "核心复位")
             self._clear_status()
+        elif action == "flash_firmware":
+            self._flash_firmware()
+
+    # ---------- 固件烧录 ----------
+    def _flash_firmware(self):
+        """调用 dfu-util 烧录所选固件；设备需先进入 DFU/BL 模式。"""
+        if self._flash_process is not None:
+            self._host("烧录进行中，请等待完成")
+            return
+        path = self.status.firmware_file.firmware_path
+        if not path:
+            self._host("请先点击固件栏选择固件文件")
+            return
+        if not Path(path).is_file():
+            self._host(f"固件文件不存在：{path}")
+            return
+        args = ["-a", "0", "-D", path]
+        target = "自动搜索 DFU 设备"
+        entry = self.status.com_port.currentData()
+        if (
+            isinstance(entry, dict)
+            and entry.get("transport") == "usb"
+            and str(entry.get("type", "")).endswith(" BL")
+        ):
+            target = f"{entry['vid']:04x}:{entry['pid']:04x}"
+            args = ["-d", target, *args]
+        process = QProcess(self)
+        process.setProgram("dfu-util")
+        process.setArguments(args)
+        process.setProcessChannelMode(QProcess.MergedChannels)
+        process.readyReadStandardOutput.connect(
+            lambda p=process: self._read_flash_output(p)
+        )
+        process.finished.connect(
+            lambda code, status, p=process: self._flash_finished(p, code, status)
+        )
+        process.errorOccurred.connect(
+            lambda error, p=process: self._flash_error(p, error)
+        )
+        self._flash_process = process
+        self._flash_timer.start(FLASH_TIMEOUT_MS)
+        self.status.flash_but.setEnabled(False)
+        self._host(f"开始烧录 {Path(path).name}（{target}）")
+        process.start()
+
+    def _read_flash_output(self, process):
+        if process is not self._flash_process:
+            return
+        data = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        for line in data.splitlines():
+            if line.strip():
+                self.terminal.append_log(line, source="烧录")
+
+    def _flash_error(self, process, error):
+        if process is not self._flash_process:
+            return
+        if error == QProcess.FailedToStart:
+            self._host("dfu-util 启动失败，请确认已安装并加入 PATH")
+            self._finish_flash(process)
+
+    def _flash_finished(self, process, code, exit_status):
+        if process is not self._flash_process:
+            return
+        if exit_status == QProcess.NormalExit and code == 0:
+            self._host("烧录完成")
+        else:
+            self._host(f"烧录失败（退出码 {code}）")
+        self._finish_flash(process)
+
+    def _flash_timed_out(self):
+        process = self._flash_process
+        if process is None:
+            return
+        self._host("烧录超时，已终止 dfu-util")
+        process.kill()
+        self._finish_flash(process)
+
+    def _finish_flash(self, process):
+        if process is not self._flash_process:
+            return
+        self._flash_timer.stop()
+        self._flash_process = None
+        process.deleteLater()
+        self.status.flash_but.setEnabled(bool(self.status.firmware_file.firmware_path))
 
     def _clear_status(self):
+        self.status.set_motor_output()
         self.status.update_status(
             {
                 "voltage": "—",
                 "temperature": "—",
-                "motor_temperature": "—",
                 "state": "—",
                 "error": "—",
             }

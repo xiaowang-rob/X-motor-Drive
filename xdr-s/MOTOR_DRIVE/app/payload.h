@@ -48,6 +48,12 @@ static inline void payload_put_u32(uint8_t *p, uint32_t value) {
     p[3] = (uint8_t)(value >> 24);
 }
 
+static inline void payload_put_f32(uint8_t *out, float value) {
+    uint32_t raw;
+    memcpy(&raw, &value, sizeof(raw));
+    payload_put_u32(out, raw);
+}
+
 static inline double payload_pow2(int exponent) {
     double factor = 1.0;
     for (int i = 0; i < exponent; ++i)
@@ -69,20 +75,26 @@ static inline int payload_i4(uint8_t nibble) {
     } while (0)
 
 /* 心跳：[state:u8][fault:u8][vbus:u16 / 2^8][driver_temp:u8][motor_temp:u8] */
-#define ENPACK_HEARTBEAT_RESPONSE(                                             \
-    _out_length, _packet, _state, _fault, _vbus, _driver_temp, _motor_temp)    \
-    do {                                                                       \
-        uint8_t *_payload_out = (_packet);                                     \
-        double _payload_voltage = (double)(_vbus) * 256.0 + 0.5;               \
-        uint16_t _payload_vbus = (uint16_t)_payload_voltage;                   \
-        _payload_out[0] = (uint8_t)(_state);                                   \
-        _payload_out[1] = (uint8_t)(_fault);                                   \
-        _payload_out[2] = (uint8_t)_payload_vbus;                              \
-        _payload_out[3] = (uint8_t)(_payload_vbus >> 8);                       \
-        _payload_out[4] = (uint8_t)((_driver_temp) + 0.5f);                    \
-        _payload_out[5] = (uint8_t)((_motor_temp) + 0.5f);                     \
-        (_out_length) = 6;                                                     \
-    } while (0)
+// 饱和后再转换，避免负温度、异常采样和 NaN 触发越界转换。
+static inline uint16_t payload_status_unsigned(float value, float scale, uint16_t limit) {
+    const float scaled = value * scale;
+    if (!(scaled > 0.0f))
+        return 0U;
+    if (scaled >= (float)limit)
+        return limit;
+    return (uint16_t)(scaled + 0.5f);
+}
+
+static inline void payload_heartbeat(uint8_t *out, uint8_t state, uint8_t fault,
+                                     float vbus, float driver_temp) {
+    const uint16_t voltage = payload_status_unsigned(vbus, 256.0f, UINT16_MAX);
+    out[0] = state;
+    out[1] = fault;
+    out[2] = (uint8_t)voltage;
+    out[3] = (uint8_t)(voltage >> 8);
+    out[4] = (uint8_t)payload_status_unsigned(driver_temp, 1.0f, UINT8_MAX);
+    out[5] = 0U; // 保留历史电机温度位
+}
 
 #define CONNECT_RESPONSE_SIZE 12U
 
