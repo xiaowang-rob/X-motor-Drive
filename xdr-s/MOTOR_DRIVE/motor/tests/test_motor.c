@@ -579,7 +579,7 @@ static void test_rl_runs_and_stops_in_motor_tick(void) {
         .min_voltage = 14.0f, .max_voltage = 34.0f, .max_current = 8.0f,
     };
     mock.sample.pwm_period = 4249;
-    assert(motor_rl_start(&motor, 2.0f, limits));
+    assert(motor_rl_sweep_start(&motor, 2.0f, limits));
     tCmdValue command = {.mode = MOTOR_OPENLOOP};
     assert(!motor_cmd_set(&motor, &command));
 
@@ -673,18 +673,120 @@ static void test_rl_runs_and_stops_in_motor_tick(void) {
     assert(bad_alignment.cmd.duty == 0.0f);
 
     memset(mock.sample.current, 0, sizeof(mock.sample.current));
-    assert(motor_rl_start(&motor, 2.0f, limits));
+    assert(motor_rl_sweep_start(&motor, 2.0f, limits));
     motor_stop(&motor);
     assert(motor.rl.state == MOTOR_RL_FAILED && motor.rl.result == CAL_ABORTED);
     assert(!mock.enabled);
 
-    assert(motor_rl_start(&motor, 2.0f, limits));
+    assert(motor_rl_sweep_start(&motor, 2.0f, limits));
     mock.sample.vbus = 12.0f;
     unsigned enables = mock.enables;
     for (unsigned tick = 0; tick < 10; ++tick)
         motor_tick(&motor);
     assert(motor.rl.state == MOTOR_RL_FAILED && motor.rl.result == CAL_UNDERVOLTAGE);
     assert(!mock.enabled && mock.enables == enables);
+}
+
+static void run_spectral_rl(tMotorCtrl *motor, tMock *mock, float rs, float inductance) {
+    const float decay = expf(-rs * motor->timing.dt / inductance);
+    for (unsigned tick = 0; tick < 300000 && motor->rl.state == MOTOR_RL_RUNNING; ++tick) {
+        if (mock->enabled) {
+            uint16_t *compare = mock->sample.pwm_compare;
+            for (unsigned phase = 0; phase < 3; ++phase)
+                compare[phase] = (uint16_t)(mock->written.duty[phase] * mock->sample.pwm_period + 0.5f);
+            const float average = (compare[0] + compare[1] + compare[2]) / 3.0f;
+            const float scale = mock->sample.vbus / mock->sample.pwm_period;
+            // 注入 R 段固定桥臂压降，验证双偏置差分能消掉其截距。
+            xmc_phase_t stage = motor->rl.spectral.phase;
+            float loss = 0.0f;
+            if (stage == XMC_R_SETTLE || stage == XMC_R_MEASURE)
+                loss = fminf(0.03f, fmaxf(0.0f, (compare[0] - average) * scale));
+            for (unsigned phase = 0; phase < 3; ++phase) {
+                const float v = (compare[phase] - average) * scale;
+                const float steady = (v - (phase == 0 ? loss : -0.5f * loss)) / rs;
+                mock->sample.current[phase] = decay * mock->sample.current[phase] + (1.0f - decay) * steady;
+            }
+        }
+        motor_tick(motor);
+    }
+}
+
+static void test_rl_diagnostic_is_read_only(void) {
+    tMotorCtrl motor;
+    tMock mock;
+    tParameter p = parameters();
+    const float rs = 0.05f, inductance = 120e-6f;
+    // 使用默认参数，Rs 初值是真实对象的十倍。
+    assert(p.motor_rs == 0.5f);
+    p.motor_rated_current = 10.0f;
+    fixture(&motor, &mock, p);
+    mock.sample.pwm_period = 4249;
+    const tMotorRlLimits limits = {
+        .min_voltage = 14.0f, .max_voltage = 34.0f, .max_current = 12.0f,
+    };
+    assert(motor_rl_diagnostic_start(&motor, 3.0f, limits));
+    run_spectral_rl(&motor, &mock, rs, inductance);
+    assert(motor.rl.state == MOTOR_RL_DONE && !mock.enabled);
+    const xmc_result_t *res = &motor.rl.spectral.res;
+    assert(res->r_valid && res->l0_valid && !res->axis_valid);
+    NEAR(res->Rs, rs, 0.005f);
+    NEAR(res->L0, inductance, 18e-6f);
+    assert(!motor_rl_apply(&motor, &p));
+    const xmc_debug_t *debug = &motor.rl.spectral.debug;
+    assert(debug->requested_limit_a == 3.0f && debug->last_stage == XMC_L1000);
+    assert(debug->r_low.evaluated && debug->r.evaluated &&
+           debug->l750.evaluated && debug->l1000.evaluated);
+    NEAR(debug->r_incremental_ohm, rs, 0.005f);
+    NEAR(debug->r_offset_v, 0.03f, 0.005f);
+    assert(debug->r_delta_i_a > 0.15f);
+    assert(debug->r.u_dc_v > 0.0f && debug->r.i_ac_peak_a > 0.1f);
+    assert(debug->r.samples > 0U && debug->r.i_alpha_min_a > 0.0f);
+    assert(debug->r.i_alpha_nonpositive_samples == 0U);
+    assert(debug->result.Rs == res->Rs && debug->result.L0 == res->L0);
+
+    assert(motor_rl_diagnostic_start(&motor, 1.0f, limits));
+    mock.sample.current[0] = 1.1f;
+    for (unsigned tick = 0; tick < 20 && motor.rl.state == MOTOR_RL_RUNNING; ++tick)
+        motor_tick(&motor);
+    assert(motor.rl.result == CAL_OVERCURRENT && !mock.enabled);
+    assert(motor.rl.diagnostic_overcurrent_phase == XMC_IDLE);
+    NEAR(motor.rl.diagnostic_peak, 1.1f, 1e-6f);
+    NEAR(debug->peak_phase_a, 1.1f, 1e-6f);
+
+    assert(motor_rl_diagnostic_start(&motor, 6.0f, limits));
+    const float l_voltage = motor.rl.spectral.v_l;
+    const float l_voltage2 = motor.rl.spectral.v_l2;
+    motor_stop(&motor);
+    assert(motor_rl_diagnostic_start(&motor, 10.0f, limits));
+    assert(debug->requested_limit_a == 10.0f && debug->l_reference_limit_a == 6.0f);
+    assert(motor.rl.spectral.v_l == l_voltage && motor.rl.spectral.v_l2 == l_voltage2);
+    motor_stop(&motor);
+}
+
+static void test_rl_applies_spectral_results(void) {
+    tMotorCtrl motor;
+    tMock mock;
+    tParameter p = parameters();
+    fixture(&motor, &mock, p);
+    mock.sample.pwm_period = 4249;
+    const tMotorRlLimits limits = {
+        .min_voltage = 14.0f, .max_voltage = 34.0f, .max_current = 8.0f,
+    };
+    assert(motor_rl_start(&motor, 3.0f, limits));
+    assert(motor.rl.diagnostic && motor.rl.apply_allowed);
+    assert(!motor_rl_apply(&motor, &p));
+    run_spectral_rl(&motor, &mock, 0.05f, 120e-6f);
+    assert(motor.rl.state == MOTOR_RL_DONE && !mock.enabled);
+    const xmc_result_t *result = &motor.rl.spectral.res;
+    assert(motor_rl_apply(&motor, &p));
+    assert(p.motor_rs == result->Rs && p.motor_ld == result->L0 && p.motor_lq == result->L0);
+    assert(motor.param.motor_rs == p.motor_rs && motor.param.dclkp == p.dclkp);
+    assert(p.dclkp > 0.0f && p.dclki > 0.0f);
+
+    assert(motor_rl_start(&motor, 3.0f, limits));
+    motor_stop(&motor);
+    assert(!motor_rl_apply(&motor, &p));
+    assert(motor.param.motor_rs == p.motor_rs);
 }
 
 int main(void) {
@@ -704,6 +806,8 @@ int main(void) {
     test_stop_interrupt();
     test_config_and_instance_isolation();
     test_rl_runs_and_stops_in_motor_tick();
+    test_rl_diagnostic_is_read_only();
+    test_rl_applies_spectral_results();
     puts("motor regression tests passed");
     return 0;
 }

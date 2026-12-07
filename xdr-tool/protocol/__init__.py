@@ -117,6 +117,7 @@ class CmdId:
     CMD_OBS_TUNNING = 228  # 观测器校准
     CMD_PID_TUNNING = 229  # PID参数校准
     CMD_MIT_TUNNING = 230  # MIT参数校准
+    CMD_RL_DIAGNOSTIC = 231  # RL 频域诊断，只返回结果，不应用参数
     CMD_PARAM_RELOAD = 196  # 参数重置；特殊 ID 见 parameter.yaml
     CMD_PARAM_WRITE = 197  # 参数写入；特殊 ID 见 parameter.yaml，特殊 ID 不携带 value
     CMD_PARAM_READ = 198  # 参数读取
@@ -168,6 +169,10 @@ class eCalibrationResult:
     CAL_RS_CROSS_CURRENT = 17  # R 扫幅横向电流超限
     CAL_RS_FIT_RESIDUAL = 18  # R 拟合残差过大
     CAL_LS_WEAK_SIGNAL = 19  # L 注入响应过小
+    CAL_SAMPLE_SYNC = 20  # 校准 ADC 与 PWM 对拍失败
+    CAL_ENCODER_SIGNAL = 21  # SPI 编码器数据失效
+    CAL_ENCODER_FIT = 22  # 编码器方向或零偏拟合失败
+    CAL_ENCODER_POLE_PAIRS = 23  # 编码器扫描极对数不匹配
 
 CalibrationResult = eCalibrationResult
 

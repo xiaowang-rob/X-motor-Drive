@@ -34,6 +34,9 @@ void gd_loop_task(tGateDrv *gd);
 // 对外接口
 void gd_poweron(tGateDrv *gd, bool on);
 void gd_pwmenable(tGateDrv *gd, bool en);
-void gd_output(tGateDrv *gd, float Du, float Dv, float Dw);
+// phase_current 为同一控制拍的 U/V/W 相电流，NULL 禁止死区补偿。
+void gd_output(tGateDrv *gd, float Du, float Dv, float Dw,
+               const float phase_current[3]);
 void gd_read_sample(const tGateDrv *gd, float is[3], float *vbus, bool fresh_current);
+void gd_read_completed_sample(const tGateDrv *gd, float is[3], float *vbus, uint8_t sector);
 #endif

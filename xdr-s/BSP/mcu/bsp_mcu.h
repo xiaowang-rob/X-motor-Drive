@@ -17,6 +17,8 @@ void bsp_time_init(void);
 uint32_t bsp_time_ms(void);
 
 uint32_t bsp_time_us(void);
+// 两次时间戳之间最多跨过一次 DWT 计数回绕。
+uint32_t bsp_elapsed_us(uint32_t newer, uint32_t older);
 
 // 忙等（让出 CPU 给中断）；仅主循环上下文可用
 void bsp_time_delay_ms(uint32_t ms);

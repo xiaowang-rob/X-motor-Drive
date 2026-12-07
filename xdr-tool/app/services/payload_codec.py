@@ -236,6 +236,7 @@ def unpack_data_stream(payload, channel_ids):
 
 CALIBRATION_FIELDS = {
     CmdId.CMD_RL_TUNNING: ("tune_current",),
+    CmdId.CMD_RL_DIAGNOSTIC: ("tune_current",),
     CmdId.CMD_PSIF_TUNNING: ("tune_vel",),
     CmdId.CMD_MECH_TUNNING: ("tune_current", "tune_vel"),
     CmdId.CMD_OBS_TUNNING: ("tune_current", "tune_vel"),
@@ -263,6 +264,10 @@ CALIBRATION_FAILURES = {
     eCalibrationResult.CAL_RS_CROSS_CURRENT: "R 扫幅时横向电流过大",
     eCalibrationResult.CAL_RS_FIT_RESIDUAL: "R 电压电流拟合残差过大",
     eCalibrationResult.CAL_LS_WEAK_SIGNAL: "L 注入响应过小",
+    eCalibrationResult.CAL_SAMPLE_SYNC: "三相 ADC 样本未按时完成，校准已停止",
+    eCalibrationResult.CAL_ENCODER_SIGNAL: "SPI 编码器数据失效或超时",
+    eCalibrationResult.CAL_ENCODER_FIT: "编码器方向或零偏拟合失败",
+    eCalibrationResult.CAL_ENCODER_POLE_PAIRS: "编码器扫描极对数不匹配",
 }
 
 
@@ -275,6 +280,15 @@ def unpack_calibration_feedback(payload):
     if success != (result == eCalibrationResult.CAL_OK):
         raise ValueError("校准执行状态与结果码不一致")
     return None if success else CALIBRATION_FAILURES.get(result, f"未知原因（0x{result:02X}）")
+
+
+def unpack_rl_diagnostic(payload):
+    """解析 RL 频域诊断的质量标志和 SI 单位结果。"""
+    _length(payload, 26)
+    failure = unpack_calibration_feedback(payload[:2])
+    flags, r_status, l_status, rs, l0, residual = struct.unpack_from("<BBBfff", payload, 2)
+    stage, peak, limit = struct.unpack_from("<Bff", payload, 17)
+    return failure, flags, r_status, l_status, rs, l0, residual, stage, peak, limit
 
 
 def pack_calibration(command, values):

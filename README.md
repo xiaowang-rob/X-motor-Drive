@@ -118,6 +118,10 @@ firmware/xfoc/
 - [ ] 验证初始化能够返回，周期入口可由宿主调用。
 - [ ] 后续以另一板卡或最小平台适配验证迁移边界；算法测试与硬件运行验证分别进行。
 
+## 当前进度
+
+[工程进度与待优化项](PROGRESS.md)记录当前实现、实机验证结果和后续验收。
+
 ## 当前工程验证基线
 
 旧版 xfoc 库化计划保留在上文。现行固件构建目录为 `xdr-s/`，上位机目录为 `xdr-tool/`。
@@ -157,9 +161,9 @@ USB 服务测试启用了 AddressSanitizer 和 UBSan。若运行环境限制 Lea
     trap 'rm -rf -- "$motor_test_dir"' EXIT
     gcc -std=c11 -Wall -Wextra -Werror -DMATH_BACKEND=MATH_BACKEND_LIBM \
         -I BSP/math -I BSP/mcu -I MOTOR_DRIVE/abs -I MOTOR_DRIVE/protocol \
-        -I MOTOR_DRIVE/motor -I MOTOR_DRIVE/utils MOTOR_DRIVE/motor/tests/test_motor.c \
+        -I MOTOR_DRIVE/motor -I MOTOR_DRIVE/utils -I ../Firmwaresim MOTOR_DRIVE/motor/tests/test_motor.c \
         MOTOR_DRIVE/motor/mc_motor.c MOTOR_DRIVE/motor/{calibration,command,common,control,core,sensor}/*.c \
-        MOTOR_DRIVE/utils/tune_common.c \
+        MOTOR_DRIVE/utils/tune_common.c ../Firmwaresim/xmotor_calib.c \
         -lm -o "$motor_test_dir/test_motor" &&
     "$motor_test_dir/test_motor"
 )

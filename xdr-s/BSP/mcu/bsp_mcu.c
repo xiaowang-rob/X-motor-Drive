@@ -23,6 +23,12 @@ uint32_t bsp_time_us(void) {
     return cyccnt / s_cycles_per_us;
 }
 
+uint32_t bsp_elapsed_us(uint32_t newer, uint32_t older) {
+    if (newer >= older)
+        return newer - older;
+    return (UINT32_MAX / s_cycles_per_us - older) + newer + 1U;
+}
+
 uint32_t bsp_time_ms(void) { return HAL_GetTick(); }
 
 void bsp_time_delay_ms(uint32_t ms) { HAL_Delay(ms); }

@@ -132,12 +132,14 @@ CALIBRATIONS = {
         with_inputs=True,
         actions=(
             (CmdId.CMD_RL_TUNNING, "RL校准"),
+            (CmdId.CMD_RL_DIAGNOSTIC, "RL频域诊断"),
             (CmdId.CMD_PSIF_TUNNING, "Psif校准"),
             (CmdId.CMD_MECH_TUNNING, "机械校准"),
         ),
         help_text=(
             "-------RL 校准-------\n"
-            "测量相电阻与dq电感。\n测量过程电机不会大范围动，会卡哒一下对齐，电流限制给额定电流的1/4即可\n"
+            "频域测量 Rs 与 L0，通过后应用电机参数和电流环增益。\n电流输入为相电流上限，请在电机与驱动器允许范围内设置。\n"
+            "-------RL 频域诊断-------\n测量 Rs 和 L0，结果仅显示，校准电流为硬上限。\n"
             "-------Psif 校准-------\n"
             "测量永磁体磁链。\n测量会跑pid速度模式，不能挂负载，不能有位置限制，其速度限制一般越大越好，一般可以给100rad/s\n"
             "-------机械 校准-------\n"
@@ -149,7 +151,10 @@ CALIBRATIONS = {
         scope="观测器校准",
         with_inputs=True,
         actions=((CmdId.CMD_OBS_TUNNING, "观测器校准"),),
-        help_text="观测器校准前请确认编码器或霍尔安装正确。",
+        help_text=(
+            "按设备当前配置校准观测器。外置 SPI 编码器校准时，电机将空载正反各转约一圈。"
+            "请填写相电流上限和机械转速上限（rad/s）。其他观测器返回未实现。"
+        ),
     ),
     "ctrl": CalibrationSpec(
         scope="PID校准",

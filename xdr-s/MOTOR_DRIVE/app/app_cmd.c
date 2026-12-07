@@ -34,12 +34,28 @@ static tCmdValue rx_cmd;
 
 static uint32_t _last_host_ping_ms = 0;
 static bool _host_connected = false;
-static bool _rl_pending;
-static ePort _rl_port;
-static uint32_t _rl_last_ping_ms;
-static uint32_t _rl_result_ms;
-static eCalibrationResult _rl_result;
-static bool _rl_result_ready;
+static bool _cal_pending;
+static ePort _cal_port;
+static uint8_t _cal_cmd;
+static uint32_t _cal_last_ping_ms;
+static uint32_t _cal_result_ms;
+static eCalibrationResult _cal_result;
+static bool _cal_result_ready;
+
+static void calibration_started(ePort port, uint8_t cmd_id) {
+    _cal_port = port;
+    _cal_cmd = cmd_id;
+    _cal_last_ping_ms = bsp_time_ms();
+    _cal_result_ready = false;
+    _cal_pending = true;
+}
+
+static void calibration_abort(tMotorCtrl *motor, eCalibrationResult result) {
+    if (_cal_cmd == CMD_OBS_TUNNING)
+        app_enc_cal_abort(result);
+    else
+        motor_rl_abort(motor, result);
+}
 
 static uint8_t _stream_ids[STREAM_MAX_CHANNELS];
 static uint8_t _stream_count = 0;
@@ -55,6 +71,29 @@ static void _reply(const tAppCmdServices *services, ePort port, uint8_t cmd_id, 
 static bool _calibration_reply(const tAppCmdServices *services, ePort port,
                                uint8_t cmd_id, eCalibrationResult result) {
     uint8_t payload[] = {result == CAL_OK ? FB_EXECUTE : FB_FAILURE, (uint8_t)result};
+    return comm_send_frame(services->comm, port, cmd_id, payload, sizeof(payload));
+}
+
+static bool _rl_reply(const tAppCmdServices *services, ePort port, uint8_t cmd_id,
+                      eCalibrationResult result, const xmc_result_t *measurement) {
+    if (cmd_id != CMD_RL_DIAGNOSTIC)
+        return _calibration_reply(services, port, cmd_id, result);
+
+    uint8_t payload[26] = {result == CAL_OK ? FB_EXECUTE : FB_FAILURE, (uint8_t)result};
+    if (measurement) {
+        payload[2] = 4U | (measurement->r_valid ? 1U : 0U) | (measurement->l0_valid ? 2U : 0U);
+        payload[3] = (uint8_t)measurement->r_status;
+        payload[4] = (uint8_t)measurement->status;
+        payload_put_f32(payload + 5U, measurement->Rs);
+        payload_put_f32(payload + 9U, measurement->L0);
+        payload_put_f32(payload + 13U, measurement->r_resid);
+    }
+    if (measurement || result == CAL_OVERCURRENT) {
+        const tMotorRl *rl = &services->motor->rl;
+        payload[17] = (uint8_t)rl->diagnostic_overcurrent_phase;
+        payload_put_f32(payload + 18U, rl->diagnostic_peak);
+        payload_put_f32(payload + 22U, rl->diagnostic_limit);
+    }
     return comm_send_frame(services->comm, port, cmd_id, payload, sizeof(payload));
 }
 
@@ -332,8 +371,8 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
 
         case CMD_HEARTBEAT:
             _last_host_ping_ms = bsp_time_ms();
-            if (_rl_pending && port == _rl_port)
-                _rl_last_ping_ms = _last_host_ping_ms;
+            if (_cal_pending && port == _cal_port)
+                _cal_last_ping_ms = _last_host_ping_ms;
             _heartbeat_send(services, port, len == 1U && data[0] == 1U);
             break;
 
@@ -446,7 +485,8 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             _target_mit_ctrl(services, port, data, len);
             break;
 
-        case CMD_RL_TUNNING: {
+        case CMD_RL_TUNNING:
+        case CMD_RL_DIAGNOSTIC: {
             const float current = len == 4U ? payload_f32(data) : 0.0f;
             tMotorRlLimits limits = {
                 .min_voltage = services->protection->min_voltage,
@@ -456,26 +496,33 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             tMotorCtrl *motor = services->motor;
             if (!isfinite(current) || current <= 0.0f ||
                 current > motor->param.motor_rated_current || current > limits.max_current) {
-                _calibration_reply(services, port, cmd_id, CAL_INVALID_REQUEST);
+                _rl_reply(services, port, cmd_id, CAL_INVALID_REQUEST, NULL);
             } else if (motor->mode != MOTOR_IDLE) {
-                _calibration_reply(services, port, cmd_id, CAL_BUSY);
+                _rl_reply(services, port, cmd_id, CAL_BUSY, NULL);
             } else if (!*services->current_zero_ready ||
                        services->protection->fault != FAULT_NONE ||
-                       !motor_rl_start(motor, current, limits)) {
-                _calibration_reply(services, port, cmd_id, CAL_NOT_READY);
+                       !(cmd_id == CMD_RL_DIAGNOSTIC
+                         ? motor_rl_diagnostic_start(motor, current, limits)
+                         : motor_rl_start(motor, current, limits))) {
+                _rl_reply(services, port, cmd_id, CAL_NOT_READY, NULL);
             } else {
-                _rl_port = port;
-                _rl_last_ping_ms = bsp_time_ms();
-                _rl_result_ready = false;
-                _rl_pending = true;
+                calibration_started(port, cmd_id);
             }
+            break;
+        }
+        case CMD_OBS_TUNNING: {
+            eCalibrationResult result = len == 8U ?
+                app_observer_cal_start(payload_f32(data), payload_f32(data + 4U)) : CAL_INVALID_REQUEST;
+            if (result == CAL_OK)
+                calibration_started(port, cmd_id);
+            else
+                _calibration_reply(services, port, cmd_id, result);
             break;
         }
         case CMD_PSIF_TUNNING:
         case CMD_MECH_TUNNING:
         case CMD_PID_TUNNING:
         case CMD_MIT_TUNNING:
-        case CMD_OBS_TUNNING:
             _calibration_reply(services, port, cmd_id, CAL_UNSUPPORTED);
             break;
 
@@ -488,21 +535,21 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
 static void app_cmd_dispatch(const void *context, ePort port, uint8_t cmd_id,
                              const uint8_t *data, uint8_t len) {
     const tAppCmdServices *services = context;
-    if (cmd_id >= CMD_RL_TUNNING && cmd_id <= CMD_MIT_TUNNING &&
-        (_rl_pending || port == PORT_CAN)) {
-        _calibration_reply(services, port, cmd_id, port == PORT_CAN ? CAL_UNSUPPORTED : CAL_BUSY);
+    if (cmd_id >= CMD_RL_TUNNING && cmd_id <= CMD_RL_DIAGNOSTIC &&
+        (_cal_pending || port == PORT_CAN)) {
+        _rl_reply(services, port, cmd_id, port == PORT_CAN ? CAL_UNSUPPORTED : CAL_BUSY, NULL);
         return;
     }
-    if (_rl_pending) {
+    if (_cal_pending) {
         switch (cmd_id) {
         case CMD_DISABLE:
         case CMD_CORE_NRST:
         case CMD_SYSTEM_RESET:
-            motor_rl_abort(services->motor, CAL_ABORTED);
+            calibration_abort(services->motor, CAL_ABORTED);
             break;
         case CMD_CONNECT:
-            if (port == _rl_port && len && data[0] == 0U)
-                motor_rl_abort(services->motor, CAL_ABORTED);
+            if (port == _cal_port && len && data[0] == 0U)
+                calibration_abort(services->motor, CAL_ABORTED);
             break;
         case CMD_HEARTBEAT:
         case CMD_DATA_STREAM_SET:
@@ -526,25 +573,38 @@ void app_cmd_loop_task(const tAppCmdServices *services) {
 
     comm_loop_task(services->comm, app_cmd_dispatch, services);
 
-    if (_rl_pending) {
+    if (_cal_pending) {
         tMotorCtrl *motor = services->motor;
         uint32_t now = bsp_time_ms();
-        if (!_rl_result_ready) {
-            if (now - _rl_last_ping_ms >= RL_FEEDBACK_TIMEOUT_MS)
-                motor_rl_abort(motor, CAL_LINK_TIMEOUT);
-            if (motor->rl.state != MOTOR_RL_RUNNING) {
-                _rl_result = motor->rl.result;
-                if (motor->rl.state == MOTOR_RL_DONE &&
-                    !motor_rl_apply(motor, &services->param->value))
-                    _rl_result = CAL_APPLY_FAILED;
-                _rl_result_ready = true;
-                _rl_result_ms = now;
+        if (!_cal_result_ready) {
+            if (now - _cal_last_ping_ms >= RL_FEEDBACK_TIMEOUT_MS)
+                calibration_abort(motor, CAL_LINK_TIMEOUT);
+            bool finished;
+            if (_cal_cmd == CMD_OBS_TUNNING) {
+                finished = app_enc_cal_finished(&_cal_result);
+                if (finished && _cal_result == CAL_OK && !app_enc_cal_apply())
+                    _cal_result = CAL_APPLY_FAILED;
+            } else {
+                finished = motor->rl.state != MOTOR_RL_RUNNING;
+                if (finished) {
+                    _cal_result = motor->rl.result;
+                    if (_cal_cmd == CMD_RL_TUNNING && motor->rl.state == MOTOR_RL_DONE &&
+                        !motor_rl_apply(motor, &services->param->value))
+                        _cal_result = CAL_APPLY_FAILED;
+                }
+            }
+            if (finished) {
+                _cal_result_ready = true;
+                _cal_result_ms = now;
             }
         }
-        if (_rl_result_ready &&
-            (now - _rl_result_ms >= RL_FEEDBACK_TIMEOUT_MS ||
-             _calibration_reply(services, _rl_port, CMD_RL_TUNNING, _rl_result)))
-            _rl_pending = false;
+        const xmc_t *spectral = &motor->rl.spectral;
+        const xmc_result_t *measurement = _cal_cmd == CMD_RL_DIAGNOSTIC &&
+            xmc_finished(spectral) ? &spectral->res : NULL;
+        if (_cal_result_ready &&
+            (now - _cal_result_ms >= RL_FEEDBACK_TIMEOUT_MS ||
+             _rl_reply(services, _cal_port, _cal_cmd, _cal_result, measurement)))
+            _cal_pending = false;
     }
 
     if (_host_connected && _last_host_ping_ms > 0U &&

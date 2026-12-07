@@ -188,8 +188,21 @@ void motor_tick(tMotorCtrl *m) {
                 sensor_set_electrical_angle(&m->sensor, angle);
         }
 
-        tDq duty = ctrl_step(&m->ctrl, motion_reference(&m->motion), m->sensor.i_dq);
-        mc_pwm_modulate(duty, m->sensor.sin, m->sensor.cos, pwm.duty);
+        if (m->rl.state == MOTOR_RL_RUNNING && m->rl.diagnostic) {
+            float ua, ub;
+            xmc_get_voltage(&m->rl.spectral, &ua, &ub);
+            ua *= m->rl.diagnostic_gain;
+            ub *= m->rl.diagnostic_gain;
+            // αβ 指令限幅在 0.2 Vbus 内，保留调制和过流余量。
+            float magnitude = hypotf(ua, ub);
+            float scale = MATH_SQRT3 /
+                fmaxf(m->vbus, 5.0f * magnitude);
+            m->ctrl.duty = (tDq){ua * scale, ub * scale};
+            mc_pwm_modulate(m->ctrl.duty, 0.0f, 1.0f, pwm.duty);
+        } else {
+            tDq duty = ctrl_step(&m->ctrl, motion_reference(&m->motion), m->sensor.i_dq);
+            mc_pwm_modulate(duty, m->sensor.sin, m->sensor.cos, pwm.duty);
+        }
     } else {
         sensor_current(&m->sensor, sample.current);
         if (mode == MOTOR_IDLE)

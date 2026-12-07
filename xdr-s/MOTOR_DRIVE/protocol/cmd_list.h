@@ -14,6 +14,7 @@ typedef enum
     CMD_OBS_TUNNING = 0xE4, /* 观测器校准 */
     CMD_PID_TUNNING = 0xE5, /* PID参数校准 */
     CMD_MIT_TUNNING = 0xE6, /* MIT参数校准 */
+    CMD_RL_DIAGNOSTIC = 0xE7, /* RL 频域诊断，只返回结果，不应用参数 */
     CMD_PARAM_RELOAD = 0xC4, /* 参数重置；特殊 ID 见 parameter.yaml */
     CMD_PARAM_WRITE = 0xC5, /* 参数写入；特殊 ID 见 parameter.yaml，特殊 ID 不携带 value */
     CMD_PARAM_READ = 0xC6, /* 参数读取 */
@@ -67,6 +68,10 @@ typedef enum
     CAL_RS_CROSS_CURRENT = 0x11, /* R 扫幅横向电流超限 */
     CAL_RS_FIT_RESIDUAL = 0x12, /* R 拟合残差过大 */
     CAL_LS_WEAK_SIGNAL = 0x13, /* L 注入响应过小 */
+    CAL_SAMPLE_SYNC = 0x14, /* 校准 ADC 与 PWM 对拍失败 */
+    CAL_ENCODER_SIGNAL = 0x15, /* SPI 编码器数据失效 */
+    CAL_ENCODER_FIT = 0x16, /* 编码器方向或零偏拟合失败 */
+    CAL_ENCODER_POLE_PAIRS = 0x17, /* 编码器扫描极对数不匹配 */
 } eCalibrationResult;
 
 #endif
