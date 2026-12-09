@@ -40,6 +40,9 @@
 #define VBUS_CH 0 // PB0 / ADC3_IN12，规则序列第 1 项
 #define TEMP_CH 1 // PB1 / ADC3_IN1，规则序列第 2 项
 
+// 消费一次 ADC1 三通道 DMA 完成标志。
+bool bsp_adc_take_current_frame(void);
+
 // 获取驱动句柄
 const tSampleDevHandle *Get_MCU_ADCHandle(void);
 // 驱动 ops

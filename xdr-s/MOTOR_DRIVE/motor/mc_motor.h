@@ -48,6 +48,9 @@ bool motor_cmd_set(tMotorCtrl *motor, const tCmdValue *cmd);
 void motor_stop(tMotorCtrl *motor);
 void motor_zero(tMotorCtrl *motor);
 bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
+// 保留三方向扫幅入口供对照验证。
+bool motor_rl_sweep_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
+bool motor_rl_diagnostic_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 void motor_rl_abort(tMotorCtrl *motor, eCalibrationResult result);
 bool motor_rl_apply(tMotorCtrl *motor, tParameter *param);
 /* 每 dt 调用一次，单一周期入口，不得并发/重入。 */

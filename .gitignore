@@ -33,3 +33,6 @@ docs/
 .reasonix/
 .agents/
 .codex/
+.vscode/
+.idea/
+

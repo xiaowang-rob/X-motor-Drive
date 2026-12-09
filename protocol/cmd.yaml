@@ -10,6 +10,7 @@ notes:
   - overflow 默认为 error；显式 saturate 时才执行饱和裁剪。
   - "request: [] 表示空请求，response: none 表示无回复，feedback 引用 enums.eFeedBack。"
   - 控制命令正常接收时无回包，拒绝时返回单字节 FB_FAILURE。
+  - RL 频域诊断 flags 位 0 为 Rs 有效，位 1 为 L0 有效，位 2 为测量已结束。
   - 校准回包 status 取 eFeedBack，result 取 eCalibrationResult；RL 接受后在终态回包。
   - CMD_DATA_STREAM 是设备主动上报；values 的类型和顺序来自订阅上下文。
 enums:
@@ -46,6 +47,10 @@ enums:
       - { id_name: CAL_RS_CROSS_CURRENT, id: 17, comment: R 扫幅横向电流超限 }
       - { id_name: CAL_RS_FIT_RESIDUAL, id: 18, comment: R 拟合残差过大 }
       - { id_name: CAL_LS_WEAK_SIGNAL, id: 19, comment: L 注入响应过小 }
+      - { id_name: CAL_SAMPLE_SYNC, id: 20, comment: 校准 ADC 与 PWM 对拍失败 }
+      - { id_name: CAL_ENCODER_SIGNAL, id: 21, comment: SPI 编码器数据失效 }
+      - { id_name: CAL_ENCODER_FIT, id: 22, comment: 编码器方向或零偏拟合失败 }
+      - { id_name: CAL_ENCODER_POLE_PAIRS, id: 23, comment: 编码器扫描极对数不匹配 }
 commands:
   - id_name: CMD_CONNECT
     id: "0xF0"
@@ -132,6 +137,23 @@ commands:
     response:
       - { name: status, type: FLD_U8, size: 1, offset: 0 }
       - { name: result, type: FLD_U8, size: 1, offset: 1 }
+  - id_name: CMD_RL_DIAGNOSTIC
+    id: "0xE7"
+    comment: RL 频域诊断，只返回结果，不应用参数
+    request:
+      - { name: tune_current, type: FLD_F32, size: 4, offset: 0 }
+    response:
+      - { name: status, type: FLD_U8, size: 1, offset: 0 }
+      - { name: result, type: FLD_U8, size: 1, offset: 1 }
+      - { name: flags, type: FLD_U8, size: 1, offset: 2 }
+      - { name: r_status, type: FLD_U8, size: 1, offset: 3 }
+      - { name: l_status, type: FLD_U8, size: 1, offset: 4 }
+      - { name: rs, type: FLD_F32, unit: Ω, size: 4, offset: 5 }
+      - { name: l0, type: FLD_F32, unit: H, size: 4, offset: 9 }
+      - { name: r_residual, type: FLD_F32, size: 4, offset: 13 }
+      - { name: overcurrent_stage, type: FLD_U8, size: 1, offset: 17 }
+      - { name: peak_phase_current, type: FLD_F32, unit: A, size: 4, offset: 18 }
+      - { name: current_limit, type: FLD_F32, unit: A, size: 4, offset: 22 }
   - id_name: CMD_PARAM_RELOAD
     id: "0xC4"
     comment: 参数重置；特殊 ID 见 parameter.yaml

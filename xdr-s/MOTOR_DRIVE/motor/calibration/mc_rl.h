@@ -3,6 +3,7 @@
 
 #include "tune_alg.h"
 #include "cmd_list.h"
+#include "xmotor_calib.h"
 
 typedef enum {
     MOTOR_RL_IDLE,
@@ -23,6 +24,14 @@ typedef struct {
     tMotorRlLimits limits;
     tTune_rl_ctx rl_ctx;
     float rl_vbus;
+    bool diagnostic;
+    bool apply_allowed;
+    float diagnostic_limit;
+    float diagnostic_gain, diagnostic_peak;
+    bool diagnostic_gain_locked;
+    xmc_phase_t diagnostic_overcurrent_phase;
+    xmc_cfg_t spectral_cfg;
+    xmc_t spectral;
 } tMotorRl;
 
 #endif

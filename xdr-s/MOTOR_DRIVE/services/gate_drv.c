@@ -1,6 +1,7 @@
 #include "gate_drv.h"
 
 #include "bsp_adc.h"
+#include "bsp_math.h"
 #include "bsp_pwm.h"
 
 
@@ -108,35 +109,44 @@ void gd_pwmenable(tGateDrv *gd, bool en) {
     pwm_enable(&gd->pd, en);
 }
 
-void gd_output(tGateDrv *gd, float Du, float Dv, float Dw) {
-    // TODO：添加死区补偿
-    /*
-    // 假设 duty_a, duty_b, duty_c 已由 SVPWM 生成，范围 [0.0, 1.0]
-// dead_time_norm = t_dead / T_pwm，例如 500ns / 50us = 0.01
-float dead_time_norm = 0.01f;
+#define GD_DEADTIME_COMP_S 150e-9f // 软件补偿试调值，独立于采样时序
+// 电流在 ±0.4 A 内线性过渡，避免相电流过零时补偿方向跳变。
+#define GD_DEADTIME_BLEND_A 0.4f
 
-float sign_a = (i_a > 0.0f) ? 1.0f : ((i_a < 0.0f) ? -1.0f : 0.0f);
-float sign_b = (i_b > 0.0f) ? 1.0f : ((i_b < 0.0f) ? -1.0f : 0.0f);
-float sign_c = (i_c > 0.0f) ? 1.0f : ((i_c < 0.0f) ? -1.0f : 0.0f);
+static inline float gd_deadtime_ticks(float current, float deadtime_ticks) {
+    if (!isfinite(current))
+        return 0.0f;
+    return deadtime_ticks *
+           MATH_CLAMP(current / GD_DEADTIME_BLEND_A, -1.0f, 1.0f);
+}
 
-duty_a += sign_a * dead_time_norm;
-duty_b += sign_b * dead_time_norm;
-duty_c += sign_c * dead_time_norm;
-
-// 在写入比较寄存器前必须限幅
-duty_a = clampf(duty_a, 0.0f, 1.0f);
-duty_b = clampf(duty_b, 0.0f, 1.0f);
-duty_c = clampf(duty_c, 0.0f, 1.0f);
-*/
-    gd->ticU = (uint16_t) (Du * (float) gd->pwm_arr + 0.5f);
-    gd->ticV = (uint16_t) (Dv * (float) gd->pwm_arr + 0.5f);
-    gd->ticW = (uint16_t) (Dw * (float) gd->pwm_arr + 0.5f);
+void gd_output(tGateDrv *gd, float Du, float Dv, float Dw,
+               const float phase_current[3]) {
+    const float period = (float)gd->pwm_arr;
+    float ticks_u = Du * period;
+    float ticks_v = Dv * period;
+    float ticks_w = Dw * period;
+    const bool zero_command = Du == Dv && Dv == Dw;
+    // 零指令保持三相比较值相同，避免余流经补偿产生新的线电压。
+    // 上一拍是零扇区时也跳过，其采样符号与有源扇区不同。
+    if (!zero_command && phase_current && gd->enable && gd->sector != 0U) {
+        const float deadtime = GD_DEADTIME_COMP_S * PWM_FREQ * period;
+        // 相电流从桥臂流向电机为正，此时补回高侧丢失的导通时间。
+        ticks_u += gd_deadtime_ticks(phase_current[0], deadtime);
+        ticks_v += gd_deadtime_ticks(phase_current[1], deadtime);
+        ticks_w += gd_deadtime_ticks(phase_current[2], deadtime);
+    }
+    gd->ticU = (uint16_t)(MATH_CLAMP(ticks_u, 0.0f, period) + 0.5f);
+    gd->ticV = (uint16_t)(MATH_CLAMP(ticks_v, 0.0f, period) + 0.5f);
+    gd->ticW = (uint16_t)(MATH_CLAMP(ticks_w, 0.0f, period) + 0.5f);
     pwm_set_compare(
         &gd->pd, gd->ticU, gd->ticV, gd->ticW);
     gd->sector = pwm_sector(gd->ticU, gd->ticV, gd->ticW);
 }
 
-void gd_read_sample(const tGateDrv *gd, float is[3], float *vbus, bool fresh_current) {
+static void gd_read_sector_sample(const tGateDrv *gd, float is[3],
+                                  bool fresh_current, uint8_t sector) {
+    (void)sector; // 双分流配置使用固定通道。
     float corrected[3];
     const float *current = gd->sp.cur;
     if (fresh_current &&
@@ -147,23 +157,23 @@ void gd_read_sample(const tGateDrv *gd, float is[3], float *vbus, bool fresh_cur
     }
 
 #if GD_CURRENT_SAMPLING == GD_SAMPLE_ABC
-    if (gd->sector == 1 || gd->sector == 6) {
+    if (sector == 1 || sector == 6) {
         // 最短相=W
         is[0] = current[1] + current[2];
         is[1] = -current[1];
         is[2] = -current[2];
-    } else if (gd->sector == 2 || gd->sector == 3) {
+    } else if (sector == 2 || sector == 3) {
         // 最短相=U
         is[0] = -current[0];
         is[1] = current[0] + current[2];
         is[2] = -current[2];
-    } else if (gd->sector == 4 || gd->sector == 5) {
+    } else if (sector == 4 || sector == 5) {
         // 最短相=V
         is[0] = -current[0];
         is[1] = -current[1];
         is[2] = current[0] + current[1];
     } else {
-        // gd->sector 0/7: 零矢量
+        // sector 0/7: 零矢量
         is[0] = current[0];
         is[1] = current[1];
         is[2] = current[2];
@@ -183,5 +193,15 @@ void gd_read_sample(const tGateDrv *gd, float is[3], float *vbus, bool fresh_cur
 #else
 #error "Invalid GD_CURRENT_SAMPLING"
 #endif
+}
+
+void gd_read_sample(const tGateDrv *gd, float is[3], float *vbus, bool fresh_current) {
+    gd_read_sector_sample(gd, is, fresh_current, gd->sector);
     *vbus = gd->Vbus;
+}
+
+void gd_read_completed_sample(const tGateDrv *gd, float is[3], float *vbus, uint8_t sector) {
+    gd_read_sector_sample(gd, is, true, sector);
+    *vbus = gd->Vbus;
+    (void)gd->sp.handle->ops->get_vt(gd->sp.handle->dev, vbus, NULL);
 }

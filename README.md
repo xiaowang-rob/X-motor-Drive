@@ -9,10 +9,10 @@ XDr-S 电机驱动器工程，包含 STM32G474 固件、Python 上位机、共�
 | 固件 | [固件协作与构建规则](xdr-s/AGENTS.md) · [CubeMX 工程](xdr-s/XDr-S.ioc) | CMake 将板级支持、电机控制、服务和应用链接为 `XDr-S.elf` |
 | 上位机 | [上位机说明](xdr-tool/README.md) | 从仓库根目录运行 `python xdr-tool/start.py` |
 | 协议 | [YAML 与生成器](protocol/) · [USB Vendor Bulk 和 DFU](xdr-s/BSP/usb/README.md) | 共享元数据由生成器维护，payload 编解码在两端维护 |
-| 配套仿真 | [XMotor-Sim](motor-sim/XMotor-Sim/README.md) | PMSM、逆变器与采样、参数辨识和编码器标定实验，独立于固件构建 |
+| 配套仿真 | `motor-sim/XMotor-Sim/README.md` | PMSM、逆变器与采样、参数辨识和编码器标定实验，独立于固件构建 |
 | 第三方库 | [TinyUSB](third_party/tinyusb/) | 固件 BSP 直接通过 CMake 引用 |
 
-构建、回归和实板步骤见[工程验证](#工程验证)。仿真目录目前在此工作副本中，尚未纳入 Git。其他工作副本需要取得该目录后才能使用仿真入口。
+构建、回归和实板步骤见[工程验证](#工程验证)。配套仿真目录 `motor-sim/` 需单独取得，当前工作副本未包含该目录。
 
 ## Obsidian 项目知识
 
@@ -25,6 +25,10 @@ Vault 项目目录为 `Engineering-Knowledge/03_Projects/FOC驱动器-XDr/`。�
 | 上位机设计.md | 提供功能和交互设计。现行上位机使用 PyQt5，运行和测试入口见[上位机说明](xdr-tool/README.md) |
 | FOC驱动器-测试记录.md | 提供板卡测试记录和模板。仓库的主机及固件基线见下文，实板结果须以具体板卡和固件的实测记录确认 |
 
+
+## 当前进度
+
+[工程进度与待优化项](PROGRESS.md)记录当前实现、实机验证结果和后续验收。
 
 ## 工程验证
 
@@ -56,7 +60,7 @@ PYTHONPATH=xdr-tool python3 -B -m unittest discover -s xdr-tool -p test_usb_tran
 USB 服务测试启用了 AddressSanitizer 和 UBSan。若运行环境限制 LeakSanitizer，
 可在服务测试命令前加 `LSAN_OPTIONS=detect_leaks=0`。
 
-电机控制主机回归使用 LIBM 后端。在 Bash 中由仓库根目录运行：
+电机控制主机回归使用 LIBM 后端。固件构建和此回归均需要仓库根目录下的 `Firmwaresim/xmotor_calib.c` 及配套头文件。当前工作副本缺少该目录，需补齐依赖后执行。在 Bash 中由仓库根目录运行：
 
 ```bash
 (
@@ -65,9 +69,9 @@ USB 服务测试启用了 AddressSanitizer 和 UBSan。若运行环境限制 Lea
     trap 'rm -rf -- "$motor_test_dir"' EXIT
     gcc -std=c11 -Wall -Wextra -Werror -DMATH_BACKEND=MATH_BACKEND_LIBM \
         -I BSP/math -I BSP/mcu -I MOTOR_DRIVE/abs -I MOTOR_DRIVE/protocol \
-        -I MOTOR_DRIVE/motor -I MOTOR_DRIVE/utils MOTOR_DRIVE/motor/tests/test_motor.c \
+        -I MOTOR_DRIVE/motor -I MOTOR_DRIVE/utils -I ../Firmwaresim MOTOR_DRIVE/motor/tests/test_motor.c \
         MOTOR_DRIVE/motor/mc_motor.c MOTOR_DRIVE/motor/{calibration,command,common,control,core,sensor}/*.c \
-        MOTOR_DRIVE/utils/tune_common.c \
+        MOTOR_DRIVE/utils/tune_common.c ../Firmwaresim/xmotor_calib.c \
         -lm -o "$motor_test_dir/test_motor" &&
     "$motor_test_dir/test_motor"
 )

@@ -84,6 +84,19 @@ class ProtocolTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             codec.pack_mit_ctrl(0, velocity_exp=9)
 
+    def test_rl_diagnostic_result_keeps_partial_measurement(self):
+        packet = struct.pack("<BBBBBfffBff", FbId.FB_FAILURE, eCalibrationResult.CAL_INVALID_DATA,
+                             6, 4, 7, 0.048, 120e-6, 0.42, 0, 1.25, 4.0)
+        failure, flags, r_status, l_status, rs, l0, residual, stage, peak, limit = codec.unpack_rl_diagnostic(packet)
+        self.assertEqual((stage, peak, limit), (0, 1.25, 4.0))
+        self.assertIsNotNone(failure)
+        self.assertEqual((flags, r_status, l_status), (6, 4, 7))
+        self.assertAlmostEqual(rs, 0.048)
+        self.assertAlmostEqual(l0, 120e-6)
+        self.assertAlmostEqual(residual, 0.42)
+        self.assertEqual(codec.pack_calibration(CmdId.CMD_RL_DIAGNOSTIC, {"tune_current": 2.0}),
+                         struct.pack("<f", 2.0))
+
     def test_calibration_bytes(self):
         values = {"tune_current": 1.0, "tune_vel": -2.0}
         self.assertEqual(codec.pack_calibration(CmdId.CMD_RL_TUNNING,

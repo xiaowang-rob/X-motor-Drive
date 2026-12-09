@@ -60,6 +60,41 @@ USB 帧：`A5 5A | id:u8 | len:u16 LE | data | CRC16 LE`。`len` 只计算数据
 - 示波订阅：`CMD_DATA_STREAM_SET [count][id...]`，最多 3 路；`CMD_DATA_STREAM` 的值类型和顺序由订阅上下文决定。
 - MIT：位置为 `i24/2^18`；速度、力矩的配置指数为正数 6/8，线上写入负指数。
 
+## 无头调试闭环（debug_cli）
+
+`debug_cli.py` 提供不依赖 Qt 的脚本化调试通道，供自动化/Agent 闭环使用：
+常驻守护进程独占 USB Vendor 接口，每 200ms 发心跳保活（固件 1s 无心跳停
+数据流），缓存回包与示波帧，掉线或复位后自动重连；CLI 通过 Unix socket
+（默认 `/tmp/xdr-debug-<uid>.sock`）发 JSON 请求，跨进程随发随用。
+
+**与 GUI 互斥**：同一时刻只能有一个进程 claim 接口 0。用 debug_cli 前先
+断开 GUI 连接；反之亦然。守护进程日志在 `/tmp/xdr-debug-daemon-<uid>.log`。
+
+```bash
+# 仓库根目录，使用 .venv 解释器（需 pyusb，见上文依赖）
+.venv/bin/python xdr-tool/debug_cli.py scan                 # 枚举设备
+.venv/bin/python xdr-tool/debug_cli.py status               # 自动拉起守护进程并连接
+.venv/bin/python xdr-tool/debug_cli.py param get motor_rs   # 读参数（field 名/PARAM_* 名/id）
+.venv/bin/python xdr-tool/debug_cli.py param get all
+.venv/bin/python xdr-tool/debug_cli.py param set qclkp 0.5 --apply
+.venv/bin/python xdr-tool/debug_cli.py ask vbus             # 单次观测
+.venv/bin/python xdr-tool/debug_cli.py stream current_q current_d_ref duty \
+    --seconds 2 --csv /tmp/wave.csv                         # 示波采集 1kHz 写 CSV
+.venv/bin/python xdr-tool/debug_cli.py log                  # 最近非示波回包
+.venv/bin/python xdr-tool/debug_cli.py stop                 # 断开并退出守护进程
+```
+
+驱动电机的命令（`ctrl`/`target`/`calib`/`zero`）与 GUI 语义一致：控制类
+命令固件**成功时静默、失败才回包**，CLI 发送后不等待 ACK，用心跳状态核对
+结果；`disable`、`param`、`ask`、`stream` 等观测类命令等待回包。守护进程
+启动与观测不改变电机输出。`reset system` 后设备重枚举，守护进程自动重连。
+
+离线回归（仿真固件应答，无需硬件与 Qt）：
+
+```bash
+python3 -B -m unittest discover -s xdr-tool -p test_debug_cli.py -v
+```
+
 ## 测试
 
 协议测试不依赖 Qt：

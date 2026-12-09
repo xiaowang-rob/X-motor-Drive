@@ -235,12 +235,31 @@ class DeviceService(QObject):
                     )
                 return
 
+            if cmd_id == CmdId.CMD_RL_DIAGNOSTIC:
+                (failure, flags, r_status, l_status, rs, l0, resid, stage, peak,
+                 limit) = codec.unpack_rl_diagnostic(payload)
+                if flags & 4:
+                    r_failure = {2: "交流电流不足", 3: "两半窗不一致", 4: "电阻或残差超限"}
+                    r_quality = "有效" if flags & 1 else r_failure.get(r_status, f"未通过（{r_status}）")
+                    l_quality = "有效" if flags & 2 else f"未通过（{l_status}）"
+                    self._host(
+                        f"RL 频域诊断  上限={limit:g} A，Rs={rs * 1000:.2f} mΩ / {r_quality}，"
+                        f"L0={l0 * 1e6:.1f} µH / {l_quality}，R 残差={resid:.1%}，峰值={peak:.2f} A"
+                    )
+                elif failure:
+                    if peak > 0:
+                        stages = ("激励前", "R 建立", "R 测量", "L 等待", "L 750 Hz", "L 1000 Hz")
+                        stage_name = stages[stage] if stage < len(stages) else str(stage)
+                        failure += f"，阶段 {stage_name}，相电流 {peak:.2f} A，上限 {limit:g} A"
+                    self._host(f"RL 频域诊断失败：{failure}")
+                return
+
             if cmd_id in codec.CALIBRATION_FIELDS:
                 failure = codec.unpack_calibration_feedback(payload)
                 if failure is not None:
                     self._host(f"{name} 失败：{failure}")
                 elif cmd_id == CmdId.CMD_RL_TUNNING:
-                    self._host("RL 校准完成，结果已应用，可核对后保存")
+                    self._host("RL 校准完成，Rs、等效电感和电流环增益已应用，可核对后保存")
                     for parameter in (
                         Pidx.PARAM_MOTOR_RS, Pidx.PARAM_MOTOR_LD, Pidx.PARAM_MOTOR_LQ,
                         Pidx.PARAM_CLBW_COEF, Pidx.PARAM_DCLBW, Pidx.PARAM_QCLBW,
@@ -248,6 +267,10 @@ class DeviceService(QObject):
                         Pidx.PARAM_QCLKI, Pidx.PARAM_CFALPHA,
                     ):
                         self._read_parameter(parameter)
+                elif cmd_id == CmdId.CMD_OBS_TUNNING:
+                    self._host("SPI 编码器校准完成，方向和零偏已应用，可核对后保存")
+                    self._read_parameter(Pidx.PARAM_THETA_OFFSET)
+                    self._read_parameter(Pidx.PARAM_POSITIVE_DIR)
                 else:
                     self._host(f"{name} 成功")
                 return

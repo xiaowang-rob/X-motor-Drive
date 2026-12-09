@@ -107,6 +107,13 @@ static void sample_point(void *dev, uint32_t tick) {
     CUR_SET_SP(tick);
 }
 
+bool bsp_adc_take_current_frame(void) {
+    if (!LL_DMA_IsActiveFlag_TC1(CUR_ADC_DMA))
+        return false;
+    LL_DMA_ClearFlag_TC1(CUR_ADC_DMA);
+    return true;
+}
+
 static bool sample_current(void *dev, float raw[3]) {
     tMcuAdcDev *adc = (tMcuAdcDev *)dev;
     raw[0] = (adc->cur_adc_buf[CURRENT_U_CH] & 0xfffU) * current_scale;

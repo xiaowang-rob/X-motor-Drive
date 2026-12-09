@@ -14,16 +14,38 @@
 #define LS_ALIGN_MS 100.0f      // 对齐持续时间
 #define LS_RANGE_MIN 20e-6f     // 电感合理下限(H)
 #define LS_RANGE_MAX 300e-6f    // 电感合理上限 (H)
+#define RL_DIAG_L_REFERENCE_A 6.0f  // 频域 L 沿用原 6 A 诊断工况
 #define LS_AVG_CYCLES 5         // 平均滤波次数
 
-bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits) {
-    tMotorRl *tune = &motor->rl;
-    if (motor->mode != MOTOR_IDLE || !isfinite(current) ||
-        current <= 0.0f || current > motor->param.motor_rated_current ||
-        !(current <= limits.max_current && limits.min_voltage > 0.0f &&
-          limits.max_voltage > limits.min_voltage))
-        return false;
+static bool rl_can_start(const tMotorCtrl *motor, float current, tMotorRlLimits limits) {
+    return motor->mode == MOTOR_IDLE && isfinite(current) &&
+        current > 0.0f && current <= motor->param.motor_rated_current &&
+        current <= limits.max_current && limits.min_voltage > 0.0f &&
+        limits.max_voltage > limits.min_voltage;
+}
 
+static bool rl_activate(tMotorCtrl *motor, tMotorRlLimits limits,
+                        bool diagnostic, bool apply_allowed) {
+    tMotorRl *tune = &motor->rl;
+    const tCmdCfg config = {.mode = MOTOR_OPENLOOP};
+    uint32_t token = bsp_critical_enter();
+    bool accepted = motor_cmd_cfg(motor, &config);
+    if (accepted) {
+        motor->sensor.current_alpha = 1.0f;
+        tune->result = CAL_OK;
+        tune->limits = limits;
+        tune->diagnostic = diagnostic;
+        tune->apply_allowed = apply_allowed;
+        tune->state = MOTOR_RL_RUNNING;
+    }
+    bsp_critical_exit(token);
+    return accepted;
+}
+
+bool motor_rl_sweep_start(tMotorCtrl *motor, float current, tMotorRlLimits limits) {
+    if (!rl_can_start(motor, current, limits))
+        return false;
+    tMotorRl *tune = &motor->rl;
     float ts = motor->timing.dt;
     float samples = 1.0f / (LS_INJECT_FREQ_HZ * ts);
     uint16_t n = (uint16_t) fminf(65535.0f, fmaxf(8.0f, samples + 0.5f));
@@ -51,17 +73,52 @@ bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits) {
     if (tune->rl_ctx.state != TO_RUNNING)
         return false;
 
-    const tCmdCfg config = {.mode = MOTOR_OPENLOOP};
-    uint32_t token = bsp_critical_enter();
-    bool accepted = motor_cmd_cfg(motor, &config);
-    if (accepted) {
-        motor->sensor.current_alpha = 1.0f;
-        tune->result = CAL_OK;
-        tune->limits = limits;
-        tune->state = MOTOR_RL_RUNNING;
-    }
-    bsp_critical_exit(token);
-    return accepted;
+    return rl_activate(motor, limits, false, true);
+}
+
+static bool rl_spectral_start(tMotorCtrl *motor, float current, tMotorRlLimits limits,
+                              bool apply_allowed) {
+    if (!rl_can_start(motor, current, limits))
+        return false;
+
+    tMotorRl *tune = &motor->rl;
+    xmc_cfg_t *cfg = &tune->spectral_cfg;
+    xmc_default_config(cfg);
+    cfg->fs = 1.0f / motor->timing.dt;
+    cfg->i_cal = 0.55f * current;
+    const float l_reference_limit = fminf(current, RL_DIAG_L_REFERENCE_A);
+    cfg->i_cal_l = 0.55f * l_reference_limit;
+    cfg->rs_est = tune_positive(motor->param.motor_rs) ? motor->param.motor_rs : 0.05f;
+    float l = 0.5f * (motor->param.motor_ld + motor->param.motor_lq);
+    cfg->l_est = tune_positive(l) ? l : 120e-6f;
+    // 选离散频率，在 20 kHz 下两半窗都包含整周期。
+    float suggested = cfg->rs_est / (10.0f * MATH_2PI * cfg->l_est);
+    cfg->f_r = suggested >= 7.5f ? 10.0f : (suggested >= 3.5f ? 5.0f : 2.0f);
+    cfg->n_r_cycles = 4.0f;
+    cfg->r_two_levels = true;
+    cfg->r_bias_fraction = 0.80f;
+    cfg->r_ac_min = 0.10f;
+    cfg->t_settle = 0.75f;
+    cfg->t_l_settle = 0.12f;
+    cfg->t_max = 15.0f;
+    if (xmc_init(&tune->spectral, cfg) != XMC_OK)
+        return false;
+    xmc_start(&tune->spectral);
+    tune->diagnostic_limit = current;
+    tune->spectral.debug.requested_limit_a = current;
+    tune->spectral.debug.l_reference_limit_a = l_reference_limit;
+    tune->diagnostic_gain = tune->diagnostic_peak = 0.0f;
+    tune->diagnostic_gain_locked = false;
+    tune->diagnostic_overcurrent_phase = XMC_IDLE;
+    return rl_activate(motor, limits, true, apply_allowed);
+}
+
+bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits) {
+    return rl_spectral_start(motor, current, limits, true);
+}
+
+bool motor_rl_diagnostic_start(tMotorCtrl *motor, float current, tMotorRlLimits limits) {
+    return rl_spectral_start(motor, current, limits, false);
 }
 
 void motor_rl_abort(tMotorCtrl *motor, eCalibrationResult result) {
@@ -83,11 +140,23 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         motor_rl_abort(motor, CAL_OVERVOLTAGE);
         return false;
     }
+    float phase_peak = 0.0f;
+    const float limit = tune->diagnostic ? tune->diagnostic_limit : tune->limits.max_current;
     for (unsigned i = 0; i < 3; ++i) {
-        if (!(fabsf(motor->sensor.is[i]) <= tune->limits.max_current)) {
+        float current = fabsf(motor->sensor.is[i]);
+        if (!(current <= limit)) {
+            if (tune->diagnostic) {
+                tune->diagnostic_peak = current;
+                tune->diagnostic_overcurrent_phase = tune->spectral.tick == 0 ?
+                    XMC_IDLE : tune->spectral.phase;
+                tune->spectral.debug.last_stage = tune->diagnostic_overcurrent_phase;
+                tune->spectral.debug.peak_phase_a = current;
+                tune->spectral.debug.vbus_v = motor->vbus;
+            }
             motor_rl_abort(motor, CAL_OVERCURRENT);
             return false;
         }
+        phase_peak = fmaxf(phase_peak, current);
     }
     if (!motor->pwm.enabled)
         return true;
@@ -108,6 +177,58 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
     }
     float ua = (uv + uw) / 3.0f;
     float ub = vw * MATH_INSQRT3;
+    if (tune->diagnostic) {
+        const float *i = motor->sensor.is;
+        xmc_t *spectral = &tune->spectral;
+        xmc_phase_t previous = spectral->phase;
+        tune->diagnostic_peak = fmaxf(tune->diagnostic_peak, phase_peak);
+        // 先在硬上限以下按实测电流锁住增益。回退可以在采样窗内继续，
+        // 解调始终使用实际 PWM 重构的电压。
+        float soft_limit = 0.68f * limit;
+        if (previous == XMC_L750 || previous == XMC_L1000)
+            soft_limit = 0.68f * spectral->debug.l_reference_limit_a;
+        else if (!spectral->r_high)
+            soft_limit = 0.38f * limit;
+        if (phase_peak > soft_limit) {
+            tune->diagnostic_gain *= 0.98f;
+            tune->diagnostic_gain_locked = true;
+        } else if (!tune->diagnostic_gain_locked) {
+            tune->diagnostic_gain = fminf(1.0f, tune->diagnostic_gain + motor->timing.dt / 0.10f);
+        }
+        xmc_sample_ab(spectral, (2.0f * i[0] - i[1] - i[2]) / 3.0f,
+                      (i[1] - i[2]) * MATH_INSQRT3, ua, ub);
+        // 窗口算完才解矩阵；本拍负责切换激励，避免主循环抢占累计器。
+        if (spectral->n >= spectral->n_end) {
+            spectral->debug.last_stage = previous;
+            spectral->debug.peak_phase_a = tune->diagnostic_peak;
+            spectral->debug.vbus_v = motor->vbus;
+            if (previous == XMC_R_MEASURE) {
+                xmc_debug_r_t *debug = spectral->r_high ? &spectral->debug.r : &spectral->debug.r_low;
+                debug->gain = tune->diagnostic_gain;
+            } else if (previous == XMC_L750)
+                spectral->debug.l750.gain = tune->diagnostic_gain;
+            else if (previous == XMC_L1000)
+                spectral->debug.l1000.gain = tune->diagnostic_gain;
+            xmc_poll(spectral);
+        }
+        if (previous != spectral->phase && spectral->phase != XMC_R_MEASURE) {
+            // 低偏置切到高偏置时延续实际励磁，避免转子在两次测量间松开。
+            tune->diagnostic_gain = spectral->phase == XMC_R_SETTLE && spectral->r_keep_bias ?
+                fminf(1.0f, tune->diagnostic_gain * spectral->r_handoff_gain) : 0.0f;
+            tune->diagnostic_gain_locked = false;
+        }
+        if (xmc_finished(spectral)) {
+            const xmc_result_t *res = &spectral->res;
+            bool valid = res->r_valid && res->l0_valid;
+            tune->rl_vbus = motor->vbus;
+            motor_stop(motor);
+            tune->state = valid ? MOTOR_RL_DONE : MOTOR_RL_FAILED;
+            tune->result = valid ? CAL_OK :
+                (res->status == XMC_TIMEOUT ? CAL_TIMEOUT : CAL_INVALID_DATA);
+            return false;
+        }
+        return true;
+    }
     float sin = motor->sensor.sin, cos = motor->sensor.cos;
     eTuneOneState state = tune_rl_update(&tune->rl_ctx,
                                        motor->sensor.i_dq.d,
@@ -143,16 +264,28 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
 
 bool motor_rl_apply(tMotorCtrl *motor, tParameter *param) {
     const tMotorRl *tune = &motor->rl;
-    if (tune->state != MOTOR_RL_DONE)
+    if (tune->state != MOTOR_RL_DONE || !tune->apply_allowed)
         return false;
 
     tParameter candidate = *param;
     tParameter *p = &candidate;
     float Vbus = tune->rl_vbus;
     float pwm_hz = 1.0f / motor->timing.dt;
-    p->motor_rs = tune->rl_ctx.out.rs;
-    p->motor_ld = tune->rl_ctx.out.ldq[0];
-    p->motor_lq = tune->rl_ctx.out.ldq[1];
+    if (tune->diagnostic) {
+        const xmc_result_t *result = &tune->spectral.res;
+        if (!result->r_valid || !result->l0_valid)
+            return false;
+        p->motor_rs = result->Rs;
+        // 主轴身份尚未独立标定，d/q 电流环使用已验证的等效电感。
+        p->motor_ld = p->motor_lq = result->L0;
+    } else {
+        p->motor_rs = tune->rl_ctx.out.rs;
+        p->motor_ld = tune->rl_ctx.out.ldq[0];
+        p->motor_lq = tune->rl_ctx.out.ldq[1];
+    }
+    if (!tune_positive(Vbus) || !tune_positive(p->motor_rs) ||
+        !tune_positive(p->motor_ld) || !tune_positive(p->motor_lq))
+        return false;
 
     // 内环参数经验公式  电流环带宽系数重新整定之后默认为0.5
     // 服务后面的校准过程

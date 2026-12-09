@@ -22,7 +22,7 @@ from qfluentwidgets import (
 from app.ui_components import preview_button, SurfaceCard, style_console_line
 
 # 上位机软件版本；固件版本由 CMD_CONNECT 回包回填。
-TOOL_VERSION = "0.2.0"
+TOOL_VERSION = "0.1.0"
 
 
 class FirmwareFileEdit(LineEdit):
