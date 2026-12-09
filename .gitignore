@@ -36,3 +36,6 @@ docs/
 .vscode/
 .idea/
 
+# 仿真文件
+motor-sim/
+
