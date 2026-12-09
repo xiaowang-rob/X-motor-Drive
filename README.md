@@ -1,14 +1,93 @@
 # X-motor-Drive
 
+XDr-S 电机驱动器工程，包含 STM32G474 固件、Python 上位机、共享协议和 MATLAB/Simulink 配套仿真。
+
 ## 工程入口
 
-- [xdr-s](xdr-s/AGENTS.md) 包含 STM32G474 固件。CubeMX 工程为 `xdr-s/XDr-S.ioc`，
-  CMake 将板级支持、电机控制、业务服务和应用层链接为 `XDr-S.elf`。
-- [xdr-tool](xdr-tool/README.md) 包含 Python 上位机，从 `xdr-tool/start.py` 启动。
-- `protocol/` 保存两端共用的 YAML 元数据和生成器。USB 线格式与 DFU 接入说明见
-  [固件 USB 文档](xdr-s/BSP/usb/README.md)。
+| 模块 | 入口 | 说明 |
+|---|---|---|
+| 固件 | [固件协作与构建规则](xdr-s/AGENTS.md) · [CubeMX 工程](xdr-s/XDr-S.ioc) | CMake 将板级支持、电机控制、服务和应用链接为 `XDr-S.elf` |
+| 上位机 | [上位机说明](xdr-tool/README.md) | 从仓库根目录运行 `python xdr-tool/start.py` |
+| 协议 | [YAML 与生成器](protocol/) · [USB Vendor Bulk 和 DFU](xdr-s/BSP/usb/README.md) | 共享元数据由生成器维护，payload 编解码在两端维护 |
+| 配套仿真 | [XMotor-Sim](motor-sim/XMotor-Sim/README.md) | PMSM、逆变器与采样、参数辨识和编码器标定实验，独立于固件构建 |
+| 第三方库 | [TinyUSB](third_party/tinyusb/) | 固件 BSP 直接通过 CMake 引用 |
 
-构建、回归命令及当前结果见[验证基线](#当前工程验证基线)。
+构建、回归和实板步骤见[工程验证](#工程验证)。仿真目录目前在此工作副本中，尚未纳入 Git。其他工作副本需要取得该目录后才能使用仿真入口。
+
+## Obsidian 项目知识
+
+Vault 项目目录为 `Engineering-Knowledge/03_Projects/FOC驱动器-XDr/`。按以下文件名在 Obsidian 中定位。
+
+| 页面 | 对照当前工程 |
+|---|---|
+| FOC驱动器项目主页.md | 提供项目目标、硬件选型与版本规划。页中的固件框架和上位机 MVP 待办早于当前仓库中的固件与上位机实现。SMO/HFI 源码目前保存在[参考目录](xdr-s/MOTOR_DRIVE/motor/sensor/observer/reference/README.md)，未加入现行构建 |
+| 通信协议设计.md | 提供 CAN、USART 和 USB 的设计背景。当前 USB 帧、端点和升级行为以[固件 USB 文档](xdr-s/BSP/usb/README.md)和两端实现为准 |
+| 上位机设计.md | 提供功能和交互设计。现行上位机使用 PyQt5，运行和测试入口见[上位机说明](xdr-tool/README.md) |
+| FOC驱动器-测试记录.md | 提供板卡测试记录和模板。仓库的主机及固件基线见下文，实板结果须以具体板卡和固件的实测记录确认 |
+
+
+## 工程验证
+
+现行固件构建目录为 `xdr-s/`，上位机目录为 `xdr-tool/`。以下历史结果记录于 2026-12-01。
+
+### 固件构建
+
+需要 CMake 3.22+、Ninja 和 Arm GNU 工具链。在仓库根目录运行：
+
+```bash
+(cd xdr-s && cmake --preset Debug && cmake --build --preset Debug)
+(cd xdr-s && cmake --preset Release && cmake --build --preset Release)
+```
+
+产物位于 `xdr-s/build/Debug/XDr-S.elf` 和 `xdr-s/build/Release/XDr-S.elf`。
+
+### 主机回归
+
+需要 Python 3、PyYAML 和主机 GCC。由仓库根目录依次运行：
+
+```bash
+python3 -B protocol/gen_protocol.py --check
+python3 -B -m unittest discover -s protocol -p 'test_*.py'
+python3 -B -m unittest discover -s xdr-s/MOTOR_DRIVE/services/tests
+PYTHONPATH=xdr-tool python3 -B -m unittest discover -s xdr-tool -p test_protocol.py
+PYTHONPATH=xdr-tool python3 -B -m unittest discover -s xdr-tool -p test_usb_transport.py
+```
+
+USB 服务测试启用了 AddressSanitizer 和 UBSan。若运行环境限制 LeakSanitizer，
+可在服务测试命令前加 `LSAN_OPTIONS=detect_leaks=0`。
+
+电机控制主机回归使用 LIBM 后端。在 Bash 中由仓库根目录运行：
+
+```bash
+(
+    cd xdr-s || exit 1
+    motor_test_dir=$(mktemp -d) || exit 1
+    trap 'rm -rf -- "$motor_test_dir"' EXIT
+    gcc -std=c11 -Wall -Wextra -Werror -DMATH_BACKEND=MATH_BACKEND_LIBM \
+        -I BSP/math -I BSP/mcu -I MOTOR_DRIVE/abs -I MOTOR_DRIVE/protocol \
+        -I MOTOR_DRIVE/motor -I MOTOR_DRIVE/utils MOTOR_DRIVE/motor/tests/test_motor.c \
+        MOTOR_DRIVE/motor/mc_motor.c MOTOR_DRIVE/motor/{calibration,command,common,control,core,sensor}/*.c \
+        MOTOR_DRIVE/utils/tune_common.c \
+        -lm -o "$motor_test_dir/test_motor" &&
+    "$motor_test_dir/test_motor"
+)
+```
+
+### 真机通信验收
+
+使用本次构建的固件和同一工作树的上位机。保持电机输出禁用，通过 USB 连接，
+依次确认枚举与连接、持续心跳、参数单读、观测订阅及断开重连。记录固件构建预设、
+板卡版本和实际结果。
+
+### 2026-12-01 基线结果
+
+- Debug 和 Release 均成功生成 ELF。链接器报告 Flash 占用分别为 99,336 B 和 41,824 B。
+- 协议生成同步检查和 7 项生成器测试通过。上位机协议 8 项、USB 传输 11 项通过。
+- 电机控制主机回归通过。存储和 USB 服务测试通过，存储覆盖追加、重载、旧对齐填充、
+  写入失败和恢复默认值。整区擦除期间掉电恢复、任意数据末尾的 `0xFF` 与擦除态区分仍待处理。
+- 上位机全量离屏回归共 59 项，49 项通过。其余 10 项集中在 UI，涉及旧枚举和升级页
+  接口、波形通道索引及订阅、参数默认值和显示单位。
+- 当前执行环境未暴露 USB 设备，真机通信验收待完成。
 
 ## xfoc 库化计划（历史记录）
 
@@ -117,66 +196,3 @@ firmware/xfoc/
 - [ ] 将重复中断定义等板级构建问题与库化问题分别处理，不通过屏蔽错误验证库化结果。
 - [ ] 验证初始化能够返回，周期入口可由宿主调用。
 - [ ] 后续以另一板卡或最小平台适配验证迁移边界；算法测试与硬件运行验证分别进行。
-
-## 当前工程验证基线
-
-旧版 xfoc 库化计划保留在上文。现行固件构建目录为 `xdr-s/`，上位机目录为 `xdr-tool/`。
-
-### 固件构建
-
-需要 CMake 3.22+、Ninja 和 Arm GNU 工具链。在仓库根目录运行：
-
-```bash
-(cd xdr-s && cmake --preset Debug && cmake --build --preset Debug)
-(cd xdr-s && cmake --preset Release && cmake --build --preset Release)
-```
-
-产物位于 `xdr-s/build/Debug/XDr-S.elf` 和 `xdr-s/build/Release/XDr-S.elf`。
-
-### 主机回归
-
-需要 Python 3、PyYAML 和主机 GCC。由仓库根目录依次运行：
-
-```bash
-python3 -B protocol/gen_protocol.py --check
-python3 -B -m unittest discover -s protocol -p 'test_*.py'
-python3 -B -m unittest discover -s xdr-s/MOTOR_DRIVE/services/tests
-PYTHONPATH=xdr-tool python3 -B -m unittest discover -s xdr-tool -p test_protocol.py
-PYTHONPATH=xdr-tool python3 -B -m unittest discover -s xdr-tool -p test_usb_transport.py
-```
-
-USB 服务测试启用了 AddressSanitizer 和 UBSan。若运行环境限制 LeakSanitizer，
-可在服务测试命令前加 `LSAN_OPTIONS=detect_leaks=0`。
-
-电机控制主机回归使用 LIBM 后端。在 Bash 中由仓库根目录运行：
-
-```bash
-(
-    cd xdr-s || exit 1
-    motor_test_dir=$(mktemp -d) || exit 1
-    trap 'rm -rf -- "$motor_test_dir"' EXIT
-    gcc -std=c11 -Wall -Wextra -Werror -DMATH_BACKEND=MATH_BACKEND_LIBM \
-        -I BSP/math -I BSP/mcu -I MOTOR_DRIVE/abs -I MOTOR_DRIVE/protocol \
-        -I MOTOR_DRIVE/motor -I MOTOR_DRIVE/utils MOTOR_DRIVE/motor/tests/test_motor.c \
-        MOTOR_DRIVE/motor/mc_motor.c MOTOR_DRIVE/motor/{calibration,command,common,control,core,sensor}/*.c \
-        MOTOR_DRIVE/utils/tune_common.c \
-        -lm -o "$motor_test_dir/test_motor" &&
-    "$motor_test_dir/test_motor"
-)
-```
-
-### 真机通信验收
-
-使用本次构建的固件和同一工作树的上位机。保持电机输出禁用，通过 USB 连接，
-依次确认枚举与连接、持续心跳、参数单读、观测订阅及断开重连。记录固件构建预设、
-板卡版本和实际结果。
-
-### 2026-12-01 基线结果
-
-- Debug 和 Release 均成功生成 ELF。链接器报告 Flash 占用分别为 99,336 B 和 41,824 B。
-- 协议生成同步检查和 7 项生成器测试通过。上位机协议 8 项、USB 传输 11 项通过。
-- 电机控制主机回归通过。存储和 USB 服务测试通过，存储覆盖追加、重载、旧对齐填充、
-  写入失败和恢复默认值。整区擦除期间掉电恢复、任意数据末尾的 `0xFF` 与擦除态区分仍待处理。
-- 上位机全量离屏回归共 59 项，49 项通过。其余 10 项集中在 UI，涉及旧枚举和升级页
-  接口、波形通道索引及订阅、参数默认值和显示单位。
-- 当前执行环境未暴露 USB 设备，真机通信验收待完成。

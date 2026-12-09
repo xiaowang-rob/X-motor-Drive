@@ -2,6 +2,10 @@
 
 `start.py` 启动 UI；`app/services/device_service.py` 负责设备会话、参数和波形，串口与 USB 传输由 `app/services/serial_service.py` 统一调度。所有 payload 为小端二进制，由上下位机各自手工维护编解码。
 
+## 启动
+
+在仓库根目录运行 `python xdr-tool/start.py`。界面依赖 PyQt5、PyQt-Fluent-Widgets、pyqtgraph 和 NumPy。`requirements.txt` 列出协议生成及 USB 枚举所需的 Python 依赖。USB 模式还需要下文所述的系统后端。
+
 ## 协议生成与维护
 
 ```bash

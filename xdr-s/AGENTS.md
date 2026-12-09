@@ -1,5 +1,7 @@
 # Repository Guidelines
 
+For repository navigation, the companion simulation, and Vault references, see the [repository README](../README.md).
+
 ## Project Structure
 
 - `Core/Src/` and `Core/Inc/` contain the STM32G474 firmware entry point, interrupt handlers, and peripheral setup. Open `XDr-S.ioc` in STM32CubeMX to change pin or peripheral configuration. Keep manual edits to generated code inside the `USER CODE` blocks so they survive regeneration.
