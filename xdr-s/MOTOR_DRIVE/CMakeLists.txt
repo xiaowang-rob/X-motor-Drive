@@ -16,12 +16,12 @@ target_link_libraries(motor_interfaces INTERFACE protocol)
 # 约定不进入构建。
 # ---------------------------------------------------------------------------
 add_library(motor_drive STATIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../Firmwaresim/xmotor_calib.c"
         motor/mc_motor.c
         motor/calibration/mc_mechanical.c
         motor/calibration/mc_psif.c
         motor/calibration/mc_rl.c
         motor/calibration/tune_alg.c
+        motor/calibration/xmotor_calib.c
         motor/command/mc_command.c
         motor/common/mit.c
         motor/common/pid.c
@@ -37,7 +37,7 @@ add_library(motor_drive STATIC
 )
 
 target_include_directories(motor_drive PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../Firmwaresim"
+        "${CMAKE_CURRENT_SOURCE_DIR}/motor/calibration"
         "${CMAKE_CURRENT_SOURCE_DIR}/motor"
         "${CMAKE_CURRENT_SOURCE_DIR}/utils"
 )

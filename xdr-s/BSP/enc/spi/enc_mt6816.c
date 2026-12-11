@@ -94,8 +94,15 @@ static void mt6816_callback(tBspEncSpiResult result, void *context) {
     }
 
     uint8_t low = (uint8_t)(inst->rx & 0xFFU);
-    uint16_t raw = (uint16_t)(((uint16_t)inst->high << 6) |
-                              (((uint16_t)low & 0xFCU) >> 2));
+    const uint16_t frame = ((uint16_t)inst->high << 8) | low;
+    // Bit 1 reports insufficient magnetic field. Bit 0 completes even parity.
+    if ((low & 0x02U) != 0U || __builtin_parity((unsigned)frame) != 0) {
+        inst->error_count++;
+        inst->latest_valid = false;
+        inst->phase = MT6816_PHASE_IDLE;
+        return;
+    }
+    const uint16_t raw = frame >> 2;
     tEncSample sample = {
         .ts_us = bsp_time_us(),
         .angle_rad = (float)raw * (MATH_2PI / (float)MT6816_RESOLUTION),

@@ -197,3 +197,11 @@ fields:
       default: 0.0,
     }
 
+  - {
+      field: theta_elec_ref,
+      name: 开环指令电角度,
+      id_name: DATA_THETA_ELEC_REF,
+      unit: rad,
+      val_type: FLD_F32,
+      default: 0.0,
+    }

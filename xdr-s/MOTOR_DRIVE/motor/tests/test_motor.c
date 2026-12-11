@@ -763,6 +763,31 @@ static void test_rl_diagnostic_is_read_only(void) {
     motor_stop(&motor);
 }
 
+static void test_rl_searches_above_low_impedance_prior(void) {
+    tMotorCtrl motor;
+    tMock mock;
+    tParameter p = parameters();
+    p.motor_rs = 0.01f;
+    p.motor_ld = p.motor_lq = 12e-6f;
+    p.motor_rated_current = 10.0f;
+    fixture(&motor, &mock, p);
+    mock.sample.pwm_period = 4249;
+    const tMotorRlLimits limits = {
+        .min_voltage = 14.0f, .max_voltage = 34.0f, .max_current = 12.0f,
+    };
+    assert(motor_rl_diagnostic_start(&motor, 3.0f, limits));
+    run_spectral_rl(&motor, &mock, 0.05f, 120e-6f);
+    const xmc_debug_t *debug = &motor.rl.spectral.debug;
+    assert(debug->r_low.gain > 1.0f && debug->r.gain > 1.0f);
+    assert(debug->l750.gain > 1.0f && debug->l1000.gain > 1.0f);
+    assert(motor.rl.spectral.res.l0_valid);
+    NEAR(motor.rl.spectral.res.L0, 120e-6f, 18e-6f);
+    assert(debug->r.i_dc_a > debug->r_low.i_dc_a);
+    assert(motor.rl.diagnostic_peak <= 3.0f && !mock.enabled);
+    assert(motor.rl.spectral.res.r_valid);
+    NEAR(motor.rl.spectral.res.Rs, 0.05f, 0.005f);
+}
+
 static void test_rl_applies_spectral_results(void) {
     tMotorCtrl motor;
     tMock mock;
@@ -807,6 +832,7 @@ int main(void) {
     test_config_and_instance_isolation();
     test_rl_runs_and_stops_in_motor_tick();
     test_rl_diagnostic_is_read_only();
+    test_rl_searches_above_low_impedance_prior();
     test_rl_applies_spectral_results();
     puts("motor regression tests passed");
     return 0;

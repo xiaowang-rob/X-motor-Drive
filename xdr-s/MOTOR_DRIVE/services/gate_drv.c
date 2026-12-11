@@ -109,7 +109,7 @@ void gd_pwmenable(tGateDrv *gd, bool en) {
     pwm_enable(&gd->pd, en);
 }
 
-#define GD_DEADTIME_COMP_S 150e-9f // 软件补偿试调值，独立于采样时序
+#define GD_DEADTIME_COMP_S 100e-9f // 软件补偿试调值，独立于采样时序
 // 电流在 ±0.4 A 内线性过渡，避免相电流过零时补偿方向跳变。
 #define GD_DEADTIME_BLEND_A 0.4f
 

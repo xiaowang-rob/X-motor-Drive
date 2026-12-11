@@ -91,11 +91,9 @@ void comm_loop_task(tComm *comm, tCommFrameHandler on_frame,
                  uart_frame.data_len);
     }
 
-    uint8_t usb_data[COMM_USB_PAYLOAD_SIZE];
-
     tUsb_Frame usb_frame = {
-        .data = usb_data,
-        .capacity = sizeof(usb_data),
+        .data = comm->usb_payload,
+        .capacity = sizeof(comm->usb_payload),
     };
 
     while (usb_process_frame(&comm->usb, &usb_frame)) {

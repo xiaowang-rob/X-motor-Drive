@@ -11,36 +11,36 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
                     const tCmdCfg *cfg) {
     *c = (tCtrl){.mode = cfg->mode, .imax = p->motor_rated_current,
                  .q_limit = p->motor_rated_current, .velocity_limit = p->velocity_limit};
+    c->medium_dt = t->dt * t->medium_div;
     if (cfg->mode == MOTOR_OPENLOOP)
         return;
 
-    float medium_dt = t->dt * t->medium_div;
     pi_init(&c->id, p->dclkp, p->dclki, t->dt, -1.0f, 1.0f);
     pi_init(&c->iq, p->qclkp, p->qclki, t->dt, -1.0f, 1.0f);
 
     switch (cfg->mode) {
     case MOTOR_POSITION_MODE: {
         c->cascade_position = p->pos_pidmode == POS_PID_PVC;
-        float dt = c->cascade_position ? medium_dt * MC_PVC_DIV : medium_dt;
+        float dt = c->cascade_position ? c->medium_dt * MC_PVC_DIV : c->medium_dt;
         float limit = c->cascade_position ? c->velocity_limit : c->imax;
         pid_init(&c->pos, p->plkp, p->plki, p->plkd, p->plalpha, dt, -limit, limit);
         if (c->cascade_position)
-            pi_init(&c->vel, p->vlkp, p->vlki, medium_dt, -c->imax, c->imax);
+            pi_init(&c->vel, p->vlkp, p->vlki, c->medium_dt, -c->imax, c->imax);
         break;
     }
     case MOTOR_SPEED_MODE:
-        pi_init(&c->vel, p->vlkp, p->vlki, medium_dt, -c->imax, c->imax);
+        pi_init(&c->vel, p->vlkp, p->vlki, c->medium_dt, -c->imax, c->imax);
         c->fw_enable = cfg->config.fw_enable;
         if (c->fw_enable) {
             c->fw_duty_threshold = p->fw_duty_threshold;
             float fw_current_max = c->imax * p->fw_current_ratio;
-            pi_init(&c->fw, p->fwlkp, p->fwlki, medium_dt, -fw_current_max, 0.0f);
+            pi_init(&c->fw, p->fwlkp, p->fwlki, c->medium_dt, -fw_current_max, 0.0f);
         }
         break;
     case MOTOR_MIT_MODE:
         c->inv_kt = 1.0f / p->motor_ke;
         mit_init(&c->mit, MATH_CLAMP(cfg->config.mit.kp, 0.0f, p->mit_kpmax),
-                 MATH_CLAMP(cfg->config.mit.kd, 0.0f, p->mit_kdmax), p->mit_tmax, medium_dt, 0.05f);
+                 MATH_CLAMP(cfg->config.mit.kd, 0.0f, p->mit_kdmax), p->mit_tmax, c->medium_dt, 0.05f);
         break;
     default:
         break;

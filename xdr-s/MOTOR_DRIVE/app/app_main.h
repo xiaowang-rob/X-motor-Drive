@@ -7,7 +7,7 @@
 // 固件版本号
 #define FW_VERSION_MAJOR 0
 #define FW_VERSION_MINOR 1
-#define FW_VERSION_PATCH 0
+#define FW_VERSION_PATCH 1
 
 // 支持的硬件
 #define HW_BOARD_NAME "XDr-S"

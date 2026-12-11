@@ -26,6 +26,7 @@ typedef enum
     DATA_FAULT = 0x12, /* 故障 */
     DATA_VBUS = 0x13, /* 母线电压 */
     DATA_DRIVER_TEMP = 0x14, /* 驱动温度 */
+    DATA_THETA_ELEC_REF = 0x15, /* 开环指令电角度 */
 } eObsData;
 
 typedef enum
@@ -75,9 +76,10 @@ typedef struct
     uint8_t *fault;
     float *vbus;
     float *driver_temp;
+    float *theta_elec_ref;
 } tObsData;
 
-#define DATA_NUM 0x15
+#define DATA_NUM 0x16
 
 #define DATA_FIELDS(X) \
     X(DATA_CURRENT_U, current_u, FLD_F32) \
@@ -99,5 +101,6 @@ typedef struct
     X(DATA_MOTOR_STATE, motor_state, FLD_U8) \
     X(DATA_FAULT, fault, FLD_U8) \
     X(DATA_VBUS, vbus, FLD_F32) \
-    X(DATA_DRIVER_TEMP, driver_temp, FLD_F32)
+    X(DATA_DRIVER_TEMP, driver_temp, FLD_F32) \
+    X(DATA_THETA_ELEC_REF, theta_elec_ref, FLD_F32)
 #endif

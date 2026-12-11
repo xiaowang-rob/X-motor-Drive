@@ -15,6 +15,10 @@
 #define LS_RANGE_MIN 20e-6f     // 电感合理下限(H)
 #define LS_RANGE_MAX 300e-6f    // 电感合理上限 (H)
 #define RL_DIAG_L_REFERENCE_A 6.0f  // 频域 L 沿用原 6 A 诊断工况
+#define RL_L_SEARCH_WINDOW_S 0.25f
+#define RL_L_SETTLE_TAIL_S 0.05f
+#define RL_L_VOLTAGE_SLEW_V_PER_S 15.0f
+#define RL_L_VOLTAGE_MAX_BUS_FRACTION 0.10f
 #define LS_AVG_CYCLES 5         // 平均滤波次数
 
 static bool rl_can_start(const tMotorCtrl *motor, float current, tMotorRlLimits limits) {
@@ -99,7 +103,7 @@ static bool rl_spectral_start(tMotorCtrl *motor, float current, tMotorRlLimits l
     cfg->r_bias_fraction = 0.80f;
     cfg->r_ac_min = 0.10f;
     cfg->t_settle = 0.75f;
-    cfg->t_l_settle = 0.12f;
+    cfg->t_l_settle = RL_L_SEARCH_WINDOW_S;
     cfg->t_max = 15.0f;
     if (xmc_init(&tune->spectral, cfg) != XMC_OK)
         return false;
@@ -184,16 +188,37 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         tune->diagnostic_peak = fmaxf(tune->diagnostic_peak, phase_peak);
         // 先在硬上限以下按实测电流锁住增益。回退可以在采样窗内继续，
         // 解调始终使用实际 PWM 重构的电压。
-        float soft_limit = 0.68f * limit;
-        if (previous == XMC_L750 || previous == XMC_L1000)
-            soft_limit = 0.68f * spectral->debug.l_reference_limit_a;
-        else if (!spectral->r_high)
-            soft_limit = 0.38f * limit;
-        if (phase_peak > soft_limit) {
-            tune->diagnostic_gain *= 0.98f;
-            tune->diagnostic_gain_locked = true;
-        } else if (!tune->diagnostic_gain_locked) {
-            tune->diagnostic_gain = fminf(1.0f, tune->diagnostic_gain + motor->timing.dt / 0.10f);
+        const bool resistance = previous == XMC_R_SETTLE || previous == XMC_R_MEASURE;
+        if (resistance) {
+            const float target = limit * (spectral->r_high ? 0.80f : 0.44f);
+            // 搜索结束后留出 150 ms 沉降，采样窗内不再抬升激励。
+            const uint32_t settle_tail = (uint32_t)(0.15f / motor->timing.dt);
+            if (phase_peak > target) {
+                tune->diagnostic_gain *= 0.998f;
+                tune->diagnostic_gain_locked = true;
+            } else if (previous == XMC_R_SETTLE && !tune->diagnostic_gain_locked &&
+                       spectral->n + settle_tail < spectral->n_end) {
+                // 以实际电流决定何时停止升压，旧 Rs 仅用于标定增益尺度。
+                const float reference = fmaxf(spectral->v_r, 1e-6f);
+                const float gain_cap = 0.10f * motor->vbus / reference;
+                tune->diagnostic_gain = fminf(gain_cap,
+                    tune->diagnostic_gain + 3.0f * motor->timing.dt / reference);
+            }
+        } else if (previous == XMC_L750 || previous == XMC_L1000) {
+            const float soft_limit = 0.68f * spectral->debug.l_reference_limit_a;
+            const uint32_t settle_tail = (uint32_t)(RL_L_SETTLE_TAIL_S / motor->timing.dt);
+            if (phase_peak > soft_limit) {
+                tune->diagnostic_gain *= 0.98f;
+                tune->diagnostic_gain_locked = true;
+            } else if (!tune->diagnostic_gain_locked &&
+                       spectral->n + settle_tail < spectral->n_skip) {
+                // 按电压斜率搜索，允许超过先验计算出的幅值。
+                const float reference = fmaxf(1e-6f,
+                    previous == XMC_L750 ? spectral->v_l : spectral->v_l2);
+                const float gain_cap = RL_L_VOLTAGE_MAX_BUS_FRACTION * motor->vbus / reference;
+                tune->diagnostic_gain = fminf(gain_cap, tune->diagnostic_gain +
+                    RL_L_VOLTAGE_SLEW_V_PER_S * motor->timing.dt / reference);
+            }
         }
         xmc_sample_ab(spectral, (2.0f * i[0] - i[1] - i[2]) / 3.0f,
                       (i[1] - i[2]) * MATH_INSQRT3, ua, ub);
@@ -214,7 +239,7 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         if (previous != spectral->phase && spectral->phase != XMC_R_MEASURE) {
             // 低偏置切到高偏置时延续实际励磁，避免转子在两次测量间松开。
             tune->diagnostic_gain = spectral->phase == XMC_R_SETTLE && spectral->r_keep_bias ?
-                fminf(1.0f, tune->diagnostic_gain * spectral->r_handoff_gain) : 0.0f;
+                tune->diagnostic_gain * spectral->r_handoff_gain : 0.0f;
             tune->diagnostic_gain_locked = false;
         }
         if (xmc_finished(spectral)) {

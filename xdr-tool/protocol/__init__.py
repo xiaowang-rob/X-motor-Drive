@@ -103,8 +103,9 @@ class Didx:
     DATA_FAULT = 18  # 故障
     DATA_VBUS = 19  # 母线电压
     DATA_DRIVER_TEMP = 20  # 驱动温度
-    NUM_OF_DATA = 21  # DATA总数
-DATA_NUM = 21
+    DATA_THETA_ELEC_REF = 21  # 开环指令电角度
+    NUM_OF_DATA = 22  # DATA总数
+DATA_NUM = 22
 
 class CmdId:
     CMD_CONNECT = 240  # 设置连接状态并返回应用版本和支持的硬件版本范围
@@ -362,6 +363,7 @@ OBSDATA = {
     18: ProtocolField(18, 'DATA_FAULT', 'fault', '故障', '', 'FLD_U8', 0, [('NONE', 0), ('电机堵转', 9), ('过电压', 11), ('低电压', 12), ('过电流', 13), ('过温', 14), ('超速', 15), ('位置超限', 16), ('总线通讯异常', 17), ('观测器运行异常', 18)]),
     19: ProtocolField(19, 'DATA_VBUS', 'vbus', '母线电压', 'V', 'FLD_F32', 0.0, None),
     20: ProtocolField(20, 'DATA_DRIVER_TEMP', 'driver_temp', '驱动温度', '°C', 'FLD_F32', 0.0, None),
+    21: ProtocolField(21, 'DATA_THETA_ELEC_REF', 'theta_elec_ref', '开环指令电角度', 'rad', 'FLD_F32', 0.0, None),
 }
 OBS_BY_NAME = {field.id_name: field for field in OBSDATA.values()}
 

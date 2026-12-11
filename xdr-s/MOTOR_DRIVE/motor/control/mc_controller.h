@@ -13,6 +13,7 @@ typedef struct {
     eMotorState mode;
     bool cascade_position, fw_enable;
     uint8_t pvc_remaining;
+    float medium_dt; /* 中频环共用步长 dt * medium_div */
     float imax, inv_kt, q_limit, velocity_limit;
     float fw_duty_threshold;
     float vref, qref;

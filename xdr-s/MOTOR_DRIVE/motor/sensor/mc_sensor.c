@@ -31,26 +31,32 @@ void sensor_angle(tMcSensor *s, float raw) {
         return;
     s->angle_raw = raw;
     /* 端口输入是单圈机械角 [0, 2pi)，不再重复归一化。 */
+    float angle = s->angle;
+    float vel = s->vel;
     if (!s->seeded) {
-        s->angle = s->angle_raw ;
+        angle = raw;
         s->seeded = true;
     } else {
         // 位置累加
-        float delta = raw - s->angle;
+        float delta = raw - angle;
+        int32_t turns = s->turns;
         if (delta < -MATH_PI)
-            ++s->turns;
+            ++turns;
         else if (delta > MATH_PI)
-            --s->turns;
+            --turns;
+        s->turns = turns;
         // pll
         float error = MATH_ANGLE_PI(delta);
-        s->vel += s->ki_dt * error;
-        s->angle = MATH_ANGLE_2PI(s->angle + s->vel * s->dt + s->kp_dt * error);
+        vel += s->ki_dt * error;
+        s->vel = vel;
+        angle = MATH_ANGLE_2PI(angle + vel * s->dt + s->kp_dt * error);
     }
-    s->rotor.theta = s->angle;
-    s->rotor.vel = s->vel;
+    s->angle = angle;
+    s->rotor.theta = angle;
+    s->rotor.vel = vel;
     s->rotor.pos = ((raw - s->zero) + (float) s->turns * MATH_2PI);
-    s->rotor.theta_e = MATH_ANGLE_2PI(s->angle * s->polepairs);
-    s->rotor.vel_e = s->rotor.vel * s->polepairs;
+    s->rotor.theta_e = MATH_ANGLE_2PI(angle * s->polepairs);
+    s->rotor.vel_e = vel * s->polepairs;
 }
 
 void sensor_current(tMcSensor *s, const float current[3]) {

@@ -31,6 +31,7 @@ typedef struct {
     uint8_t uart_frame[UART_MAX_PKT_SIZE + 4];
     uint8_t uart_tx[UART_MAX_PKT_SIZE + 5];
     uint8_t usb_rx[COMM_USB_RX_SLOTS * (COMM_USB_PAYLOAD_SIZE + 2U)];
+    uint8_t usb_payload[COMM_USB_PAYLOAD_SIZE]; /* 组帧缓冲，避免占用任务栈 */
 } tComm;
 
 /* 帧数据仅在回调执行期间有效。 */

@@ -29,6 +29,10 @@ typedef struct {
     tCtrl ctrl;
     tMcSensor sensor;
     tMotorRl rl;
+    struct {
+        tPI d, q;
+        float target, reference, ramp_step;
+    } enc_current;
     tPwm pwm;                     /* 实际提交到硬件的 PWM */
     uint16_t medium_slot;
     float vbus;

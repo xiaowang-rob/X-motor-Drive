@@ -447,6 +447,7 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
 
         case CMD_DISABLE:
             motor_stop(services->motor);
+            _reply(services, port, cmd_id, true);
             break;
         case CMD_CORE_NRST:
             protection_reset(services->protection, services->motor);

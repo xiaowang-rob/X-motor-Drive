@@ -60,7 +60,7 @@ PYTHONPATH=xdr-tool python3 -B -m unittest discover -s xdr-tool -p test_usb_tran
 USB 服务测试启用了 AddressSanitizer 和 UBSan。若运行环境限制 LeakSanitizer，
 可在服务测试命令前加 `LSAN_OPTIONS=detect_leaks=0`。
 
-电机控制主机回归使用 LIBM 后端。固件构建和此回归均需要仓库根目录下的 `Firmwaresim/xmotor_calib.c` 及配套头文件。当前工作副本缺少该目录，需补齐依赖后执行。在 Bash 中由仓库根目录运行：
+电机控制主机回归使用 LIBM 后端。R/L 辨识算法随固件源码放在 `MOTOR_DRIVE/motor/calibration/`，构建和回归无需额外目录。在 Bash 中由仓库根目录运行：
 
 ```bash
 (
@@ -69,9 +69,9 @@ USB 服务测试启用了 AddressSanitizer 和 UBSan。若运行环境限制 Lea
     trap 'rm -rf -- "$motor_test_dir"' EXIT
     gcc -std=c11 -Wall -Wextra -Werror -DMATH_BACKEND=MATH_BACKEND_LIBM \
         -I BSP/math -I BSP/mcu -I MOTOR_DRIVE/abs -I MOTOR_DRIVE/protocol \
-        -I MOTOR_DRIVE/motor -I MOTOR_DRIVE/utils -I ../Firmwaresim MOTOR_DRIVE/motor/tests/test_motor.c \
+        -I MOTOR_DRIVE/motor -I MOTOR_DRIVE/utils MOTOR_DRIVE/motor/tests/test_motor.c \
         MOTOR_DRIVE/motor/mc_motor.c MOTOR_DRIVE/motor/{calibration,command,common,control,core,sensor}/*.c \
-        MOTOR_DRIVE/utils/tune_common.c ../Firmwaresim/xmotor_calib.c \
+        MOTOR_DRIVE/utils/tune_common.c MOTOR_DRIVE/motor/calibration/xmotor_calib.c \
         -lm -o "$motor_test_dir/test_motor" &&
     "$motor_test_dir/test_motor"
 )

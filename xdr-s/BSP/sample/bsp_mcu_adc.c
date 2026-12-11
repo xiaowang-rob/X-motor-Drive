@@ -123,6 +123,11 @@ static bool sample_current(void *dev, float raw[3]) {
 }
 
 static bool sample_vt(void *dev, float *vbus, uint8_t *temp) {
+    // TC4 stays set after the first complete VBUS/NTC sequence.
+    // Before then, VBUS can be populated while NTC still contains zero.
+    if (!LL_DMA_IsActiveFlag_TC4(VT_ADC_DMA))
+        return false;
+
     tMcuAdcDev *adc = (tMcuAdcDev *)dev;
     float bus = adc->vt_adc_buf[VBUS_CH] * vbus_scale;
     if (vbus)

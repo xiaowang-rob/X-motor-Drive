@@ -67,6 +67,12 @@ static eCalibrationResult start_spi_calibration(float current, float velocity) {
     if (!sample.referenced || bsp_elapsed_us(bsp_time_us(), sample.ts_us) > ENC_CAL_MAX_SAMPLE_AGE_US)
         return CAL_ENCODER_SIGNAL;
 
+    const bool regulate_current = motor.param.enc_chip == ENC_MT6816;
+    const float rs = motor.param.motor_rs;
+    const float ld = motor.param.motor_ld, lq = motor.param.motor_lq;
+    if (regulate_current && (!tune_positive(rs) || !tune_positive(ld) || !tune_positive(lq)))
+        return CAL_NOT_READY;
+
     const float dt = T_PWM * ENC_CAL_DIV;
     const uint8_t pole_pairs = motor.param.motor_polepairs;
     const float speed = fminf(velocity, fminf(2.0f, 20.0f / pole_pairs));
@@ -91,6 +97,19 @@ static eCalibrationResult start_spi_calibration(float current, float velocity) {
     uint32_t token = bsp_critical_enter();
     bool started = motor_cmd_cfg(&motor, &openloop);
     if (started) {
+        if (regulate_current) {
+            // Voltage-form PI: Kp = L*wc, Ki = Rs*wc, with a 100 Hz initial target.
+            const float bandwidth = MATH_2PI * 100.0f;
+            const float pwm_dt = motor.timing.dt;
+            // Match the observed fixed-duty sweep excitation while retaining the hard limit.
+            const float target = 0.7080f * current;
+            pi_init(&motor.enc_current.d, ld * bandwidth, rs * bandwidth, pwm_dt, 0.0f, 0.0f);
+            pi_init(&motor.enc_current.q, lq * bandwidth, rs * bandwidth, pwm_dt, 0.0f, 0.0f);
+            motor.enc_current.reference = 0.0f;
+            motor.enc_current.ramp_step = target * pwm_dt / 0.10f;
+            motor.enc_current.target = target;
+            enc_manager.calibration.duty_locked = true;
+        }
         spi_cal.limit = current;
         spi_cal.raw_prev = spi_cal.position = sample.angle_rad;
         spi_cal.last_sample_us = sample.ts_us;
@@ -194,7 +213,15 @@ static void tick_spi_calibration(void) {
     spi_cal.raw_prev = sample.angle_rad;
 
     tEncCal_ctx *cal = &enc_manager.calibration;
+    const uint8_t previous_step = cal->step;
     eTuneOneState state = enc_cal_update(cal, spi_cal.position, motor.sensor.i_dq.d);
+    if (motor.enc_current.target > 0.0f && previous_step == 0U && cal->step == 1U &&
+        (!(fabsf(motor.sensor.i_dq.d - motor.enc_current.target) <=
+             0.20f * motor.enc_current.target) ||
+         !(fabsf(motor.sensor.i_dq.q) <= 0.20f * motor.enc_current.target))) {
+        app_enc_cal_abort(CAL_INVALID_DATA);
+        return;
+    }
     if (state != TO_RUNNING) {
         eCalibrationResult result = CAL_ENCODER_FIT;
         if (state == TO_DONE)
@@ -316,6 +343,7 @@ const static tObsData obs_data = {
     .velocity = &motor.sensor.rotor.vel,
     .velocity_ref = &motor.ctrl.vref,
     .theta_elec = &motor.sensor.rotor.theta_e,
+    .theta_elec_ref = &motor.motion.ref.theta_e,
     .theta_mech = &motor.sensor.rotor.theta,
     .position = &motor.sensor.rotor.pos,
     .position_ref = &motor.motion.ref.pos,
