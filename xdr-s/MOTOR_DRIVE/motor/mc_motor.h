@@ -56,6 +56,7 @@ bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 bool motor_rl_sweep_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 bool motor_rl_diagnostic_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 void motor_rl_abort(tMotorCtrl *motor, eCalibrationResult result);
+bool motor_current_tune(tParameter *param, float vbus, float pwm_hz);
 bool motor_rl_apply(tMotorCtrl *motor, tParameter *param);
 /* 每 dt 调用一次，单一周期入口，不得并发/重入。 */
 void motor_tick(tMotorCtrl *motor);

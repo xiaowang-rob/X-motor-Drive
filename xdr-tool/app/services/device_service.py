@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import struct
+from time import monotonic
 
 from PyQt5.QtWidgets import QDialog
 from PyQt5.QtCore import QObject, QTimer, QProcess
@@ -69,6 +70,10 @@ class DeviceService(QObject):
         self._stream_reply_timer = QTimer(self)
         self._stream_reply_timer.setSingleShot(True)
         self._stream_reply_timer.timeout.connect(self._stream_subscription_timed_out)
+        self._psif_deadline = 0.0
+        self._psif_timer = QTimer(self)
+        self._psif_timer.setInterval(100)
+        self._psif_timer.timeout.connect(self._poll_psif)
         self._flash_process = None
         self._flash_timer = QTimer(self)
         self._flash_timer.setSingleShot(True)
@@ -174,6 +179,7 @@ class DeviceService(QObject):
         self._host(f"已连接：{entry.get('display', entry.get('device'))}")
 
     def _on_disconnected(self, reason):
+        self._psif_timer.stop()
         self._connected = False
         self._position_limit_timer.stop()
         self._position_limit_target = None
@@ -252,6 +258,10 @@ class DeviceService(QObject):
                         stage_name = stages[stage] if stage < len(stages) else str(stage)
                         failure += f"，阶段 {stage_name}，相电流 {peak:.2f} A，上限 {limit:g} A"
                     self._host(f"RL 频域诊断失败：{failure}")
+                return
+
+            if cmd_id == CmdId.CMD_PSIF_TUNNING and payload[1:2] == b"\xb6":
+                self._receive_psif(payload)
                 return
 
             if cmd_id in codec.CALIBRATION_FIELDS:
@@ -403,8 +413,15 @@ class DeviceService(QObject):
         meta = PARAMETERS.get(protocol_id)
         if not meta:
             return
+        if protocol_id == Pidx.PARAM_CLBW_COEF and not 0 < value <= 1:
+            self._host("电流环带宽系数必须大于 0 且不超过 1")
+            return
         if self._send_parameter_write(meta, value):
             self._apply_parameters()
+            if protocol_id == Pidx.PARAM_CLBW_COEF:
+                for parameter in (Pidx.PARAM_CLBW_COEF, Pidx.PARAM_DCLKP, Pidx.PARAM_DCLKI,
+                                  Pidx.PARAM_QCLKP, Pidx.PARAM_QCLKI, Pidx.PARAM_CFALPHA):
+                    self._read_parameter(parameter)
 
     def _apply_parameters(self):
         self._send_payload(
@@ -468,6 +485,9 @@ class DeviceService(QObject):
             self._load_config("default", announce=True)
         elif action == "calibrate":
             command = payload.get("command")
+            if command in ("psif_start", "psif_status", "psif_stop"):
+                self._psif_action(command)
+                return
             try:
                 data = codec.pack_calibration(command, payload.get("values") or {})
             except (KeyError, TypeError, ValueError, OverflowError, struct.error) as error:
@@ -479,6 +499,62 @@ class DeviceService(QObject):
             )
         elif action == "calibration_invalid":
             self._host(f"校准输入无效：{payload.get('error')}")
+
+    def _psif_action(self, action):
+        if not self._connected or not self.serial.is_usb:
+            self._host("ψf 诊断需要连接 XDr-S USB 实验固件")
+            return
+        if action == "psif_start" and self._psif_timer.isActive():
+            return
+        request = {
+            "psif_start": b"\xb6\x02\x01",
+            "psif_status": b"\xb6\x00",
+            "psif_stop": b"\xb6\x03",
+        }[action]
+        if action == "psif_stop":
+            self._psif_timer.stop()
+        if self._send_payload(CmdId.CMD_PSIF_TUNNING, request, "ψf 诊断"):
+            if action == "psif_start":
+                self._psif_deadline = monotonic() + 0.35
+                self._psif_timer.start()
+
+    def _poll_psif(self):
+        if monotonic() >= self._psif_deadline:
+            self._psif_action("psif_stop")
+            self._host("ψf 状态超时，已请求停止")
+        elif not self.serial.send(CmdId.CMD_PSIF_TUNNING, b"\xb6\x00"):
+            self._psif_action("psif_stop")
+
+    def _receive_psif(self, payload):
+        ack, _, result, mode, state, stage, windows, reason, *values = struct.unpack(
+            "<8B10f", payload
+        )
+        psi, request, speed, frames, missed, peak, vdc, id_fb, iq_fb, _ = values
+        if ack != FbId.FB_EXECUTE:
+            self._psif_timer.stop()
+            self._host(f"ψf 请求被拒绝（校准状态 {result}）")
+            return
+        if mode:
+            self._psif_deadline = monotonic() + 0.35
+            self._host(
+                f"ψf 测量 {stage + 1}/4，窗口 {windows}，"
+                f"ωe {speed:.1f} rad/s，iq {iq_fb:.2f}/{request:.2f} A"
+            )
+            return
+        self._psif_timer.stop()
+        states = ("已释放", "候选", "配置无效", "保护停机", "反馈无效",
+                  "测量超时", "拟合失败", "已中止")
+        reasons = ("", "相电流超限", "母线电压超限", "超速", "母线数据过期", "配对帧缺失")
+        status = states[state] if state < len(states) else str(state)
+        detail = reasons[reason] if reason < len(reasons) else str(reason)
+        if state == 1:
+            detail = f"{psi:.6g} Wb（未写入）"
+        message = (
+            f"ψf {status} {detail}，峰值 {peak:.2f} A，母线 {vdc:.2f} V，"
+            f"id {id_fb:.2f} A，采样 {frames:.0f}，缺帧 {missed:.0f}"
+        )
+        self._host(message)
+        self._terminal(message)
 
     def _handle_control_action(self, action, payload):
         if action == "send_target":
@@ -541,7 +617,7 @@ class DeviceService(QObject):
             return codec.pack_ctrl_config(
                 mode, self.control_page.current_torque_kind.currentData()
             )
-        if mode in (eMotorState.MOTOR_PID_SPEED, eMotorState.MOTOR_PID_POSITION):
+        if mode in (eMotorState.MOTOR_SPEED_MODE, eMotorState.MOTOR_POSITION_MODE):
             return codec.pack_ctrl_config(mode, 0)
         return None
 

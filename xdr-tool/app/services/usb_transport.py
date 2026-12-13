@@ -2,7 +2,7 @@
 import binascii
 import time
 
-from app.services.usb_discovery import USB_DEVICES
+from app.services.usb_discovery import USB_DEVICES, find_usb_devices
 
 try:
     import usb.core as usb_core
@@ -77,7 +77,7 @@ class UsbTransport:
 
     def open(self, entry):
         if usb_core is None or usb_util is None:
-            raise RuntimeError("未安装 PyUSB，请安装 software/requirements.txt 中的依赖")
+            raise RuntimeError("未安装 PyUSB，请安装 xdr-tool/requirements.txt 中的依赖")
         if (entry.get("vid"), entry.get("pid")) not in USB_DEVICES:
             raise ValueError("不是支持的 XDr USB 设备")
         if self._device is not None:
@@ -88,7 +88,7 @@ class UsbTransport:
                         f"{device.bus}:{device.address}")
             return identity == entry["device"]
 
-        device = usb_core.find(idVendor=entry["vid"], idProduct=entry["pid"],
+        device = find_usb_devices(usb_core, idVendor=entry["vid"], idProduct=entry["pid"],
                                custom_match=matches)
         if device is None:
             raise RuntimeError("USB 设备已离线，请重新扫描并选择设备")

@@ -4,7 +4,17 @@
 
 ## 启动
 
-在仓库根目录运行 `python xdr-tool/start.py`。界面依赖 PyQt5、PyQt-Fluent-Widgets、pyqtgraph 和 NumPy。`requirements.txt` 列出协议生成及 USB 枚举所需的 Python 依赖。USB 模式还需要下文所述的系统后端。
+在 Windows 的仓库根目录运行：
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r xdr-tool/requirements.txt
+.\.venv\Scripts\python.exe xdr-tool/start.py
+```
+
+使用 XDr-S USB 连接 PsifBench 实验固件后，在配置页电机校准区域选择「ψf 磁链诊断」。可先查询验证通信，再手动启动正转测量或停止。候选结果显示在界面和终端，固件不会自动写入磁链参数。
+
+电流环带宽系数默认 0.5。在电机释放且已有有效 RL 带宽时，单独写入新系数会用现有 d/q 带宽和当前母线电压重算四个 PI 增益与电流滤波系数。写入后可核对回读，需要掉电保留时再保存参数。
 
 ## 协议生成与维护
 

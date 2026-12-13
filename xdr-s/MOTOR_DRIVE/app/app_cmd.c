@@ -2,6 +2,9 @@
 
 #include "cmd_list.h"
 #include "payload.h"
+#if XDR_PSIF_REPLAY
+#include "calibration/mc_psif_replay.h"
+#endif
 
 #include "app_main.h"
 #include "bsp_config.h"
@@ -419,6 +422,17 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
                 _reply(services, port, cmd_id, false);
                 break;
             }
+            if (data[0] == PARAM_CLBW_COEF) {
+                if (len != 5U) {
+                    _reply(services, port, cmd_id, false);
+                    break;
+                }
+                const float coefficient = payload_f32(data + 1);
+                if (!(coefficient > 0.0f && coefficient <= 1.0f)) {
+                    _reply(services, port, cmd_id, false);
+                    break;
+                }
+            }
             param_set(services->param, (eParameter) data[0], (uint8_t *) &data[1]);
             _reply(services, port, cmd_id, true);
             break;
@@ -521,6 +535,74 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             break;
         }
         case CMD_PSIF_TUNNING:
+#if XDR_PSIF_BENCH
+            if (len >= 2U && data[0] == 0xB6U && port == PORT_USB) {
+                eCalibrationResult result = CAL_OK;
+                if (data[1] == 1U && len == 2U)
+                    result = app_psif_begin(true, 0);
+                else if (data[1] == 2U && len == 3U)
+                    result = app_psif_begin(false, data[2] == 255U ? -1 : (int)data[2]);
+                else if (data[1] == 3U && len == 2U)
+                    app_psif_stop();
+                else if (data[1] != 0U || len != 2U)
+                    result = CAL_INVALID_REQUEST;
+                tAppPsifStatus status;
+                app_psif_status(&status);
+                uint8_t payload[48] = {
+                    result == CAL_OK ? FB_EXECUTE : FB_FAILURE, 0xB6U,
+                    (uint8_t)result, status.mode, status.state, status.stage, status.windows
+                };
+                payload[7] = status.reason;
+                payload_put_f32(payload + 8, status.psi);
+                payload_put_f32(payload + 12, status.iq_request);
+                payload_put_f32(payload + 16, status.speed);
+                payload_put_f32(payload + 20, (float)status.frames);
+                payload_put_f32(payload + 24, (float)status.missed);
+                payload_put_f32(payload + 28, status.peak_current);
+                payload_put_f32(payload + 32, status.sample_vdc);
+                payload_put_f32(payload + 36, status.id_feedback);
+                payload_put_f32(payload + 40, status.iq_feedback);
+                payload_put_f32(payload + 44, status.start_angle);
+                (void)comm_send_frame(services->comm, port, cmd_id, payload, sizeof(payload));
+                break;
+            }
+#endif
+#if XDR_PSIF_REPLAY
+            if (len >= 2U && data[0] == 0xB5U) {
+                if (services->motor->mode != MOTOR_IDLE || services->motor->pwm.enabled) {
+                    _calibration_reply(services, port, cmd_id, CAL_INVALID_REQUEST);
+                    break;
+                }
+                static tPsifReplay replay;
+                bool ok = true;
+                if (data[1] == 0U && len == 3U)
+                    psif_replay_reset(&replay, data[2] == 255U ? -1 : (int)data[2]);
+                else if (data[1] == 1U && len == 19U)
+                    psif_replay_window(&replay, data[2], data[3],
+                        (uint16_t)data[4] | (uint16_t)data[5] << 8,
+                        (uint32_t)data[6] | (uint32_t)data[7] << 8 |
+                        (uint32_t)data[8] << 16 | (uint32_t)data[9] << 24,
+                        data[10] == 1U, payload_f32(data + 11U), payload_f32(data + 15U));
+                else if (data[1] == 2U && len == 2U)
+                    psif_replay_finish(&replay);
+                else if (data[1] != 3U || len != 2U)
+                    ok = false;
+                if (!ok) {
+                    _calibration_reply(services, port, cmd_id, CAL_INVALID_REQUEST);
+                    break;
+                }
+                uint8_t response[16] = {
+                    FB_EXECUTE, 0xB5U, (uint8_t)replay.status, replay.count
+                };
+                payload_put_f32(response + 4U, replay.psi_wb);
+                payload_put_f32(response + 8U, replay.intercept_v);
+                payload_put_f32(response + 12U, replay.mse_v2);
+                (void)comm_send_frame(services->comm, port, cmd_id, response, sizeof(response));
+                break;
+            }
+#endif
+            _calibration_reply(services, port, cmd_id, CAL_UNSUPPORTED);
+            break;
         case CMD_MECH_TUNNING:
         case CMD_PID_TUNNING:
         case CMD_MIT_TUNNING:
@@ -536,6 +618,17 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
 static void app_cmd_dispatch(const void *context, ePort port, uint8_t cmd_id,
                              const uint8_t *data, uint8_t len) {
     const tAppCmdServices *services = context;
+#if XDR_PSIF_BENCH
+    if (app_psif_busy()) {
+        if (cmd_id == CMD_DISABLE || cmd_id == CMD_CORE_NRST || cmd_id == CMD_SYSTEM_RESET)
+            app_psif_stop();
+        else if (cmd_id != CMD_HEARTBEAT && cmd_id != CMD_DATA_ASK &&
+                 !(cmd_id == CMD_PSIF_TUNNING && port == PORT_USB && len >= 2U && data[0] == 0xB6U)) {
+            _reply(services, port, cmd_id, false);
+            return;
+        }
+    }
+#endif
     if (cmd_id >= CMD_RL_TUNNING && cmd_id <= CMD_RL_DIAGNOSTIC &&
         (_cal_pending || port == PORT_CAN)) {
         _rl_reply(services, port, cmd_id, port == PORT_CAN ? CAL_UNSUPPORTED : CAL_BUSY, NULL);

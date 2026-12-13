@@ -42,6 +42,10 @@
 
 // 消费一次 ADC1 三通道 DMA 完成标志。
 bool bsp_adc_take_current_frame(void);
+#if XDR_PSIF_BENCH
+void bsp_adc_psif_vdc_irq(void);
+bool bsp_adc_psif_vdc(float *vdc, uint32_t *dwt);
+#endif
 
 // 获取驱动句柄
 const tSampleDevHandle *Get_MCU_ADCHandle(void);

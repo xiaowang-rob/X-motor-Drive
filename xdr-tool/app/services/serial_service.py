@@ -232,6 +232,10 @@ class SerialService(QObject):
         self._send_queue = Queue(maxsize=100)
 
     # ---------- 发送 ----------
+    @property
+    def is_usb(self):
+        return self._usb is not None
+
     def send(self, cmd_id, payload=b""):
         if not self.is_connected:
             self.error.emit("尚未连接设备")

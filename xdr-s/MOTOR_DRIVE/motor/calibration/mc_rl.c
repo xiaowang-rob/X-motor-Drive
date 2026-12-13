@@ -287,6 +287,30 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
     return true;
 }
 
+bool motor_current_tune(tParameter *p, float vbus, float pwm_hz) {
+    if (!tune_positive(vbus) || !tune_positive(pwm_hz) ||
+        !tune_positive(p->motor_rs) || !tune_positive(p->motor_ld) ||
+        !tune_positive(p->motor_lq) || !tune_positive(p->dclbw) ||
+        !tune_positive(p->qclbw) || !tune_positive(p->clbw_coef) ||
+        p->clbw_coef > 1.0f)
+        return false;
+
+    const float scale = p->clbw_coef * MATH_SQRT3 / vbus;
+    p->dclkp = scale * p->dclbw * p->motor_ld;
+    p->dclki = scale * p->dclbw * p->motor_rs;
+    p->qclkp = scale * p->qclbw * p->motor_lq;
+    p->qclki = scale * p->qclbw * p->motor_rs;
+
+    // Preserve the RL filter design at the default 0.5 setting.
+    const float relative_bw = p->clbw_coef / 0.5f;
+    const float open_hz = relative_bw * fminf(p->dclbw, p->qclbw) / MATH_2PI;
+    const float filter_hz = fminf(4.0f * open_hz, pwm_hz / 8.0f);
+    p->cfalpha = -expm1f(-MATH_2PI * filter_hz / pwm_hz);
+    return tune_positive(p->dclkp) && tune_positive(p->dclki) &&
+           tune_positive(p->qclkp) && tune_positive(p->qclki) &&
+           tune_positive(p->cfalpha);
+}
+
 bool motor_rl_apply(tMotorCtrl *motor, tParameter *param) {
     const tMotorRl *tune = &motor->rl;
     if (tune->state != MOTOR_RL_DONE || !tune->apply_allowed)
@@ -312,37 +336,11 @@ bool motor_rl_apply(tMotorCtrl *motor, tParameter *param) {
         !tune_positive(p->motor_ld) || !tune_positive(p->motor_lq))
         return false;
 
-    // 内环参数经验公式  电流环带宽系数重新整定之后默认为0.5
-    // 服务后面的校准过程
     p->clbw_coef = 0.5f;
-    float fn_d = 1 / (MATH_2PI * p->motor_ld / p->motor_rs);
-    p->dclbw = MATH_2PI * (2 * fn_d < pwm_hz / 10 ? 2 * fn_d : pwm_hz / 10);
-    p->dclkp = p->clbw_coef * p->dclbw * p->motor_ld * MATH_SQRT3 / Vbus;
-    p->dclki = p->clbw_coef * p->dclbw * p->motor_rs * MATH_SQRT3 / Vbus;
-
-    float fn_q = 1 / (MATH_2PI * p->motor_lq / p->motor_rs);
-    p->qclbw = MATH_2PI * (2 * fn_q < pwm_hz / 10 ? 2 * fn_q : pwm_hz / 10);
-    p->qclkp = p->clbw_coef * p->qclbw * p->motor_lq * MATH_SQRT3 / Vbus;
-    p->qclki = p->clbw_coef * p->qclbw * p->motor_rs * MATH_SQRT3 / Vbus;
-
-    // 取电流环开环截止频率 (Hz)
-    float f_c_open = fminf(p->dclbw, p->qclbw) / MATH_2PI;
-
-    // 设计滤波截止频率：取开环截止频率的 4倍
-    float f_filter = 4.0f * f_c_open;
-
-    // 上下限约束
-    float f_sw = pwm_hz; // 这里和电流环同频
-    float f_max = f_sw / 8.0f; // 最大允许滤波截止频率（保证滤除开关纹波）
-    float f_min = 2.0f * f_c_open; // 最小允许值（避免影响环路）
-
-    if (f_filter > f_max)
-        f_filter = f_max;
-    if (f_filter < f_min)
-        f_filter = fminf(f_min, f_max);
-
-    // 计算一阶低通滤波系数 alpha
-    p->cfalpha = 1.0f - expf(-MATH_2PI * f_filter / f_sw);
+    p->dclbw = fminf(2.0f * p->motor_rs / p->motor_ld, MATH_2PI * pwm_hz / 10.0f);
+    p->qclbw = fminf(2.0f * p->motor_rs / p->motor_lq, MATH_2PI * pwm_hz / 10.0f);
+    if (!motor_current_tune(p, Vbus, pwm_hz))
+        return false;
 
     if (!motor_config(motor, &candidate))
         return false;

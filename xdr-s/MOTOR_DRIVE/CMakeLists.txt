@@ -19,6 +19,9 @@ add_library(motor_drive STATIC
         motor/mc_motor.c
         motor/calibration/mc_mechanical.c
         motor/calibration/mc_psif.c
+        motor/calibration/mc_psif_sample.c
+        motor/calibration/mc_psif_live.c
+        motor/calibration/mc_psif_replay.c
         motor/calibration/mc_rl.c
         motor/calibration/tune_alg.c
         motor/calibration/xmotor_calib.c

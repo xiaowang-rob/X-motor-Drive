@@ -30,6 +30,39 @@ static const float current_scale = 3.3f * SENSE_CUR_GAIN / 4095.0f;
 #define VT_ADC_FULL_SCALE 4095.0f
 static const float vbus_scale = 3.3f * SENSE_VBUS_GAIN / VT_ADC_FULL_SCALE;
 
+#if XDR_PSIF_BENCH
+static volatile uint32_t psif_vt_dwt;
+static volatile uint16_t psif_vbus_raw, psif_temp_raw;
+static volatile bool psif_vt_valid;
+
+void bsp_adc_psif_vdc_irq(void) {
+    if (!LL_DMA_IsActiveFlag_TC4(VT_ADC_DMA))
+        return;
+    const uint16_t bus = mcu_adc.vt_adc_buf[VBUS_CH];
+    const uint16_t temp = mcu_adc.vt_adc_buf[TEMP_CH];
+    const uint32_t dwt = DWT->CYCCNT;
+    LL_DMA_ClearFlag_TC4(VT_ADC_DMA);
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    psif_vbus_raw = bus;
+    psif_temp_raw = temp;
+    psif_vt_dwt = dwt;
+    psif_vt_valid = !LL_ADC_IsActiveFlag_OVR(VT_ADC);
+    __set_PRIMASK(mask);
+}
+
+bool bsp_adc_psif_vdc(float *vdc, uint32_t *dwt) {
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    bool valid = psif_vt_valid;
+    uint16_t bus = psif_vbus_raw;
+    *dwt = psif_vt_dwt;
+    __set_PRIMASK(mask);
+    *vdc = vbus_scale * bus;
+    return valid;
+}
+#endif
+
 // 校准时必须 ADEN=0；ADC 内部稳压器已由 CubeMX 初始化并等待稳定。
 static bool adc_enable(ADC_TypeDef *adc) {
     if (LL_ADC_IsEnabled(adc))
@@ -64,6 +97,9 @@ static bool vt_open(volatile uint16_t *adc_buf) {
     LL_DMA_SetMemoryAddress(VT_ADC_DMA, VT_ADC_DMA_CH, (uint32_t)adc_buf);
     LL_DMA_SetDataLength(VT_ADC_DMA, VT_ADC_DMA_CH, VT_ADC_SEQ_LEN);
     LL_DMA_ClearFlag_GI4(VT_ADC_DMA);
+#if XDR_PSIF_BENCH
+    LL_DMA_EnableIT_TC(VT_ADC_DMA, VT_ADC_DMA_CH);
+#endif
     LL_DMA_EnableChannel(VT_ADC_DMA, VT_ADC_DMA_CH);
     LL_ADC_REG_StartConversion(VT_ADC);
     LL_TIM_EnableCounter(VT_ADC_TIM);
@@ -123,17 +159,27 @@ static bool sample_current(void *dev, float raw[3]) {
 }
 
 static bool sample_vt(void *dev, float *vbus, uint8_t *temp) {
+#if XDR_PSIF_BENCH
+    (void)dev;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    bool valid = psif_vt_valid;
+    uint16_t ntc = psif_temp_raw;
+    float bus = psif_vbus_raw * vbus_scale;
+    __set_PRIMASK(mask);
+    if (!valid)
+        return false;
+#else
     // TC4 stays set after the first complete VBUS/NTC sequence.
-    // Before then, VBUS can be populated while NTC still contains zero.
     if (!LL_DMA_IsActiveFlag_TC4(VT_ADC_DMA))
         return false;
-
     tMcuAdcDev *adc = (tMcuAdcDev *)dev;
     float bus = adc->vt_adc_buf[VBUS_CH] * vbus_scale;
+    const uint16_t ntc = adc->vt_adc_buf[TEMP_CH];
+#endif
     if (vbus)
         *vbus = bus;
     if (temp && bus >= 0.1f) {
-        const uint16_t ntc = adc->vt_adc_buf[TEMP_CH];
         // 查表前沿用 24 V 标定基准补偿，再压到 8 位索引。
         const float index = ntc * (255.0f / VT_ADC_FULL_SCALE) * (24.0f / bus);
         *temp = TEMP_TABLE[index < 255.0f ? (uint8_t)index : UINT8_MAX];

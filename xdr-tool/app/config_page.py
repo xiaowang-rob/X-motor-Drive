@@ -133,15 +133,12 @@ CALIBRATIONS = {
         actions=(
             (CmdId.CMD_RL_TUNNING, "RL校准"),
             (CmdId.CMD_RL_DIAGNOSTIC, "RL频域诊断"),
-            (CmdId.CMD_PSIF_TUNNING, "Psif校准"),
             (CmdId.CMD_MECH_TUNNING, "机械校准"),
         ),
         help_text=(
             "-------RL 校准-------\n"
             "频域测量 Rs 与 L0，通过后应用电机参数和电流环增益。\n电流输入为相电流上限，请在电机与驱动器允许范围内设置。\n"
             "-------RL 频域诊断-------\n测量 Rs 和 L0，结果仅显示，校准电流为硬上限。\n"
-            "-------Psif 校准-------\n"
-            "测量永磁体磁链。\n测量会跑pid速度模式，不能挂负载，不能有位置限制，其速度限制一般越大越好，一般可以给100rad/s\n"
             "-------机械 校准-------\n"
             "测量转动惯量J与阻尼B。\n测量会跑电流模式，挂负载测量，不能有位置限制，"
             "请按实际电机状态填写校准电流/速度后执行。"
@@ -310,6 +307,14 @@ class ConfigPage(TabbedPage):
         layout.addWidget(self.motor_scroll, 1)
         self.motor_calibration = CalibrationCard(CALIBRATIONS["motor"])
         layout.addWidget(self.motor_calibration)
+        self.psif_calibration = CalibrationCard(CalibrationSpec(
+            scope="ψf 磁链诊断（USB）",
+            actions=(("psif_start", "正转测量"), ("psif_status", "查询"),
+                     ("psif_stop", "停止")),
+            help_text="需要 PsifBench 实验固件。测量会驱动电机正转。"
+                      "请固定电机并确认轴端净空。结果仅显示，不写入参数。",
+        ))
+        layout.addWidget(self.psif_calibration)
 
     def _build_observer(self):
         layout = self.add_tab("observer", "观测器")

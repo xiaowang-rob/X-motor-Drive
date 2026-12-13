@@ -13,3 +13,8 @@ target_include_directories(app PUBLIC
 # 其余头文件由依赖目标传递：protocol 提供协议表，motor_drive 提供算法头，
 # motor_services 提供 services/abs/utils，bsp 提供板级驱动头。
 target_link_libraries(app PUBLIC protocol motor_drive motor_services bsp)
+
+option(XDR_PSIF_REPLAY "Expose the idle-only simulated Psif window replay endpoint" OFF)
+if(XDR_PSIF_REPLAY)
+    target_compile_definitions(app PRIVATE XDR_PSIF_REPLAY=1)
+endif()

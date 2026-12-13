@@ -8,6 +8,7 @@ firmware_out/
 Firmware/
 
 # Python
+.venv/
 __pycache__/
 *.pyc
 *.pyo
