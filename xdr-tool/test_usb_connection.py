@@ -9,25 +9,37 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from protocol import CmdId, UartFrame
+from protocol import CmdId, UartFrame, FbId, Didx
+from app.services import payload_codec as codec
+from queue import Empty
 from app.services.usb_transport import UsbFrameParser, USB_MAX_PAYLOAD, build_usb_packet
 
 
 def load_service():
     path = Path(__file__).parent / 'app/services/serial_service.py'
     tree = ast.parse(path.read_text(encoding='utf-8'))
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SerialService")
+    helpers = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node is not cls]
     cls.bases = []
     cls.body = [node for node in cls.body
                 if isinstance(node, ast.FunctionDef) and node.name != '__init__']
-    namespace = dict(threading=threading, time=time, Queue=Queue, Full=Full,
+    namespace = dict(struct=codec.struct, codec=codec, FbId=FbId, Empty=Empty, HEARTBEAT_INTERVAL_MS=200, threading=threading, time=time, Queue=Queue, Full=Full,
                      CmdId=CmdId, UsbFrameParser=UsbFrameParser,
                      USB_MAX_PAYLOAD=USB_MAX_PAYLOAD, build_usb_packet=build_usb_packet,
                      UsbTransport=Mock(), serial=None, MAX_PAYLOAD=128,
                      AUTO_CONNECT=False, HEARTBEAT_TIMEOUT_S=1.0)
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])),
+    exec(compile(ast.fix_missing_locations(ast.Module(body=helpers + [cls], type_ignores=[])),
                  str(path), 'exec'), namespace)
+    namespace["_CRC_TABLE"] = bytes(map(namespace["_crc_entry"], range(256)))
     service = namespace['SerialService']()
+    service._session = 0
+    service._busy = service._closing = False
+    service._transition = lambda action, *args: action(*args)
+    service._decoder = service._pending_decoder = None
+    service._last_heartbeat = time.monotonic()
+    service._ready = True
+    service._incoming = Mock()
+    service._incoming.emit.side_effect = service._deliver
     for name in ('connected', 'disconnected', 'frame_received', 'error', 'log', '_transport_failed', 'heartbeat_timer'):
         setattr(service, name, Mock())
     service.serial_port = service._usb = None
@@ -38,6 +50,7 @@ def load_service():
     service._stream_lock = threading.Lock()
     service._stream_frames = deque(maxlen=256)
     service._stream_dropped = 0
+    service._stream_errors = service._stream_overruns = service._stream_received = 0
     service._send_queue = Queue(maxsize=100)
     service._buffer = bytearray()
     service._usb_parser = UsbFrameParser()
@@ -71,9 +84,12 @@ class UsbConnectionTests(unittest.TestCase):
         self.transport.close.assert_called_once()
         self.assertIsNone(self.service._usb)
         self.assertFalse(self.service.is_connected)
-        self.service.heartbeat_timer.stop.assert_called_once()
+        self.assertFalse(self.service._ready)
 
     def test_stream_buffer_is_bounded_and_ack_separates_layouts(self):
+        self.service._decoder = Mock(missing=0)
+        self.service._decoder.decode.side_effect = lambda data: data
+        self.service._pending_decoder = self.service._decoder
         for i in range(260):
             self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, bytes((i % 256,)))
         self.service.frame_received.emit.assert_not_called()
@@ -83,9 +99,9 @@ class UsbConnectionTests(unittest.TestCase):
         self.assertEqual(frames[0], b"\x04")
 
         self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, b"old")
-        self.service._dispatch_frame(CmdId.CMD_DATA_STREAM_SET, b"ack")
+        self.service._dispatch_frame(CmdId.CMD_DATA_STREAM_SET, bytes([FbId.FB_EXECUTE]))
         self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, b"new")
-        self.service.frame_received.emit.assert_called_once_with(CmdId.CMD_DATA_STREAM_SET, b"ack")
+        self.service.frame_received.emit.assert_called_once_with(CmdId.CMD_DATA_STREAM_SET, bytes([FbId.FB_EXECUTE]))
         self.assertEqual(self.service.take_stream_frames(), ([b"new"], 0))
 
     def test_open_failure_cleans_up(self):
@@ -149,6 +165,41 @@ class UsbConnectionTests(unittest.TestCase):
         self.service.disconnect()
         serial.Serial.return_value.close.assert_called_once()
 
+
+    def test_handshake_session_and_heartbeat(self):
+        self.connect()
+        self.assertFalse(self.service.send(CmdId.CMD_CTRL_CONFIG, b"\x00\x00"))
+        self.assertTrue(self.service.confirm_handshake())
+        self.service._last_heartbeat = time.monotonic() - 5
+        self.service._dispatch_frame(CmdId.CMD_HEARTBEAT, b"bad")
+        self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, b"data")
+        session = self.service._session
+        self.service._check_timeout()
+        self.assertFalse(self.service.is_connected)
+        self.service._deliver(CmdId.CMD_CONNECT, bytes(12), session)
+        self.service.frame_received.emit.assert_not_called()
+
+    def test_disable_preempts_saturated_queue(self):
+        self.connect()
+        self.service.confirm_handshake()
+        for _ in range(99):
+            self.assertTrue(self.service.send(CmdId.CMD_PID_POS_CTRL, bytes(4)))
+        self.assertFalse(self.service.send(CmdId.CMD_PID_POS_CTRL, bytes(4)))
+        self.assertTrue(self.service.send(CmdId.CMD_DISABLE))
+        self.assertEqual(self.service._send_queue.get_nowait(), (CmdId.CMD_DISABLE, b""))
+        self.assertTrue(self.service._send_queue.empty())
+
+    def test_timed_stream_wrap_and_gap(self):
+        self.connect()
+        self.service.confirm_handshake()
+        channels = (Didx.DATA_POSITION,)
+        self.assertTrue(self.service.send(CmdId.CMD_DATA_STREAM_SET, codec.pack_stream_set(channels) + b"\xa1"))
+        self.service._dispatch_frame(CmdId.CMD_DATA_STREAM_SET, bytes([FbId.FB_EXECUTE]))
+        body = codec.pack_data_stream(channels, [1.25])
+        for seq in (0xffffffff, 0, 3):
+            self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, body + codec.struct.pack("<II", seq, seq))
+        self.assertEqual(self.service.take_stream_frames(), ([(1.25,)] * 3, 2))
+        self.assertEqual(self.service._decoder.tick_ms, 3)
 
 if __name__ == '__main__':
     unittest.main()

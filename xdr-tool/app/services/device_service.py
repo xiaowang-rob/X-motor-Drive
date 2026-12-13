@@ -53,6 +53,15 @@ class DeviceService(QObject):
         self.serial = SerialService(self)
         self.config_store = ConfigStore(CONFIG_DIR)
         self._connected = False
+        self._timed_stream = True
+        self._handshake = QTimer(self)
+        self._handshake.setSingleShot(True)
+        self._handshake.timeout.connect(lambda: self.serial.request_close("握手超时"))
+        self._write_steps = []
+        self._write_locked = False
+        self._write_timer = QTimer(self)
+        self._write_timer.setSingleShot(True)
+        self._write_timer.timeout.connect(lambda: self._abort_write("参数响应超时"))
         self._cmd_names = self._build_cmd_names()
         self._wave_map = {}
         self._stream_channels = []
@@ -64,6 +73,7 @@ class DeviceService(QObject):
         self._position_limit_timer.setSingleShot(True)
         self._position_limit_timer.timeout.connect(self._position_limit_timed_out)
 
+        self._rate_start = (monotonic(), 0)
         self._stream_timer = QTimer(self)
         self._stream_timer.setInterval(16)
         self._stream_timer.timeout.connect(self._drain_stream)
@@ -111,6 +121,7 @@ class DeviceService(QObject):
         )
 
         self.serial.ports_changed.connect(self._on_ports_changed)
+        self.serial.busy_changed.connect(self._transition_changed)
         self.serial.connected.connect(self._on_connected)
         self.serial.disconnected.connect(self._on_disconnected)
         self.serial.frame_received.connect(self._on_frame)
@@ -155,30 +166,38 @@ class DeviceService(QObject):
         data = self.status.com_port.currentData()
         self.status.connect_but.setEnabled(isinstance(data, dict))
 
+    def _transition_changed(self, busy):
+        if busy:
+            self.status.connect_but.setEnabled(False)
+        else:
+            self._sync_connect_button()
+
     def _toggle_connection(self):
-        if self._connected:
-            self.serial.disconnect("手动断开")
+        if self.serial.is_connected:
+            self.serial.request_close("手动断开")
             return
         entry = self.status.com_port.currentData()
         if not isinstance(entry, dict):
             self._host("请选择可用设备")
             return
-        if not self.serial.connect_to(entry):
-            if entry.get("transport") != "usb":
-                self._host("连接失败，请检查串口权限或设备状态")
+        self.serial.request_open(entry)
 
     def _on_connected(self, entry):
-        self._connected = True
+        self._handshake.start(1500)
+        self._timed_stream = True
         self.status.connect_but.setIcon(FIF.CLOSE)
         self.status.connect_but.setToolTip("断开设备")
         self.status.connect_but.setAccessibleName("断开设备")
         self.status.com_port.setEnabled(False)
         self.status.connect_but.setEnabled(True)
         self._enable_controls()
-        self._set_subscription()
-        self._host(f"已连接：{entry.get('display', entry.get('device'))}")
+        self._host(f"正在握手：{entry.get('display', entry.get('device'))}")
 
     def _on_disconnected(self, reason):
+        self._handshake.stop()
+        self._write_timer.stop()
+        self._write_steps.clear()
+        self._write_locked = False
         self._psif_timer.stop()
         self._connected = False
         self._position_limit_timer.stop()
@@ -222,6 +241,12 @@ class DeviceService(QObject):
             if cmd_id == CmdId.CMD_DATA_ASK and self._position_limit_target is not None:
                 self._receive_position_limit(payload)
                 return
+
+            if self._write_steps and cmd_id == self._write_steps[-1][0]:
+                expected = self._write_steps[-1][2]
+                if cmd_id != CmdId.CMD_PARAM_READ or payload[:1] == expected[:1]:
+                    self._advance_write(payload)
+                    return
 
             if cmd_id == CmdId.CMD_PARAM_READ:
                 if len(payload) >= 2:
@@ -293,6 +318,14 @@ class DeviceService(QObject):
 
             if cmd_id == CmdId.CMD_CONNECT:
                 app, hw_min, hw_max = codec.unpack_connect_versions(payload)
+                if self._handshake.isActive():
+                    versions = struct.unpack("<III", payload)
+                    if max(versions) > 0xFFFFFF or versions[1] > versions[2]:
+                        self.serial.request_close("握手版本范围无效")
+                        return
+                    self._handshake.stop()
+                    self._connected = self.serial.confirm_handshake()
+                    self._set_subscription()
                 self.status.set_firmware_version(app)
                 self._host(f"固件版本 {app}，支持硬件版本 {hw_min} ~ {hw_max}")
                 return
@@ -311,7 +344,7 @@ class DeviceService(QObject):
         return payload.rstrip(b"\x00\xff").decode("utf-8", errors="ignore").strip()
 
     def _handle_heartbeat(self, payload):
-        """心跳只更新状态；连接状态由串口层收到任意回包判断。"""
+        """传输层独立检查心跳，界面只更新状态。"""
         status_values = codec.unpack_heartbeat(payload)
         for channel_id, value in zip(STATUS_CHANNELS, status_values):
             self._update_observed(channel_id, value)
@@ -321,26 +354,21 @@ class DeviceService(QObject):
         if self._stream_pending is not None:
             return
         frames, dropped = self.serial.take_stream_frames()
+        now = monotonic()
+        since, initial = self._rate_start
+        if now - since >= 0.5:
+            received, overruns, errors, seq, tick = self.serial.stream_stats()
+            rate = (received - initial) / (now - since)
+            self._rate_start = (now, received)
+            self.control_page.stream_status.setToolTip(
+                f"有效接收 {rate:.1f} 帧/秒\n本次连接缓存溢出 {overruns}，解码异常 {errors}"
+                + (f"\n设备序号 {seq}，调度时刻 {tick} ms" if seq is not None else ""))
+        if dropped:
+            self.control_page.record_stream_loss(dropped)
         if not frames or not self._stream_channels:
             return
-        columns = [[] for _ in self._stream_channels]
-        malformed = 0
-        for payload in frames:
-            try:
-                values = codec.unpack_data_stream(payload, self._stream_channels)
-                if len(values) != len(columns):
-                    malformed += 1
-                    continue
-            except (TypeError, ValueError, struct.error):
-                malformed += 1
-                continue
-            for column, value in zip(columns, values):
-                column.append(value)
-        for channel, values in zip(self._stream_channels, columns):
-            if values:
-                self.control_page.add_wave_batch(self._rows_by_channel[channel], values)
-        if dropped or malformed:
-            self.control_page.record_stream_loss(dropped + malformed)
+        for channel, values in zip(self._stream_channels, zip(*frames)):
+            self.control_page.add_wave_batch(self._rows_by_channel[channel], values)
 
     def _update_observed(self, channel_id, value):
         if channel_id == Didx.DATA_MOTOR_STATE:
@@ -399,36 +427,59 @@ class DeviceService(QObject):
             CmdId.CMD_PARAM_READ, codec.pack_param_read(meta), f"读取参数 {meta.name}"
         )
 
-    def _send_parameter_write(self, meta, value):
-        try:
-            payload = codec.pack_param(meta, value)
-        except (TypeError, ValueError, struct.error) as error:
-            self._host(f"{meta.name} 编码失败：{error}")
-            return False
-        return self._send_payload(
-            CmdId.CMD_PARAM_WRITE, payload, f"写入参数 {meta.name} = {value}"
-        )
+    def _abort_write(self, reason):
+        self._write_timer.stop()
+        self._write_steps.clear()
+        self._write_locked = True
+        self._host(f"{reason}，设备可能已部分写入，请重连并核对参数")
 
-    def _write_parameter(self, protocol_id, value):
-        meta = PARAMETERS.get(protocol_id)
-        if not meta:
+    def _start_write(self, records):
+        if not self._connected or self._write_steps or self._write_locked:
+            self._host("参数写入不可用，请检查连接及当前写入状态")
             return
-        if protocol_id == Pidx.PARAM_CLBW_COEF and not 0 < value <= 1:
-            self._host("电流环带宽系数必须大于 0 且不超过 1")
+        steps = []
+        ack = bytes([FbId.FB_EXECUTE])
+        try:
+            for meta, value in records:
+                if meta.id == Pidx.PARAM_CLBW_COEF and not 0 < value <= 1:
+                    raise ValueError("电流环带宽系数必须大于 0 且不超过 1")
+                raw = codec.pack_param(meta, value)
+                steps.append((CmdId.CMD_PARAM_WRITE, raw, ack, "写入 " + meta.name))
+                steps.append((CmdId.CMD_PARAM_READ, codec.pack_param_read(meta), raw, "核对 " + meta.name))
+        except (TypeError, ValueError, OverflowError, struct.error) as error:
+            self._host(f"参数预检失败：{error}")
             return
-        if self._send_parameter_write(meta, value):
-            self._apply_parameters()
-            if protocol_id == Pidx.PARAM_CLBW_COEF:
+        if not steps:
+            return
+        self._refresh_gains = any(meta.id == Pidx.PARAM_CLBW_COEF for meta, _ in records)
+        steps.append((CmdId.CMD_PARAM_WRITE, codec.special_request("CMD_PARAM_WRITE", "apply"),
+                      ack, "应用参数"))
+        self._write_steps = steps[::-1]
+        self._advance_write()
+
+    def _advance_write(self, reply=None):
+        self._write_timer.stop()
+        if reply is not None:
+            _, _, expected, description = self._write_steps.pop()
+            if reply != expected:
+                self._abort_write(description + "失败")
+                return
+        if not self._write_steps:
+            self._host("参数回读一致，应用成功")
+            if self._refresh_gains:
                 for parameter in (Pidx.PARAM_CLBW_COEF, Pidx.PARAM_DCLKP, Pidx.PARAM_DCLKI,
                                   Pidx.PARAM_QCLKP, Pidx.PARAM_QCLKI, Pidx.PARAM_CFALPHA):
                     self._read_parameter(parameter)
+            return
+        cmd, payload, _, description = self._write_steps[-1]
+        if self._send_payload(cmd, payload, description):
+            self._write_timer.start(1500)
+        else:
+            self._abort_write(description + "入队失败")
 
-    def _apply_parameters(self):
-        self._send_payload(
-            CmdId.CMD_PARAM_WRITE,
-            codec.special_request("CMD_PARAM_WRITE", "apply"),
-            "应用参数",
-        )
+    def _write_parameter(self, protocol_id, value):
+        if protocol_id in PARAMETERS:
+            self._start_write([(PARAMETERS[protocol_id], value)])
 
     def _read_all_parameters(self):
         if not self._connected:
@@ -652,15 +703,14 @@ class DeviceService(QObject):
         if not self._connected:
             self._host("未连接，忽略：写入全部参数")
             return
-        values = self._collect_config_values()
-        records = [
-            (meta, values.get(meta.id_name, meta.default))
-            for meta in sorted(PARAMETERS.values(), key=lambda item: item.id)
-        ]
-        self._host(f"开始逐个写入 {len(records)} 个参数")
-        for meta, value in records:
-            self._send_parameter_write(meta, value)
-        self._apply_parameters()
+        try:
+            records = [(PARAMETERS[p.protocol_id], p.value())
+                       for p in self.config_page.parameters.values()
+                       if not p.read_only and p.protocol_id in PARAMETERS]
+        except (ValueError, TypeError) as error:
+            self._host(f"参数预检失败：{error}")
+            return
+        self._start_write(records)
 
     def _reload_all_parameters(self):
         if not self._connected:
@@ -678,7 +728,7 @@ class DeviceService(QObject):
             return
         channels = tuple(dict.fromkeys(channel for _, channel in desired))[:codec.MAX_STREAM_CHANNELS]
         if not self._send_payload(CmdId.CMD_DATA_STREAM_SET,
-                                  codec.pack_stream_set(channels),
+                                  codec.pack_stream_set(channels) + (b"\xa1" if channels and self._timed_stream else b""),
                                   f"订阅示波数据流 {len(channels)} 通道"):
             return
         self._stream_pending = (desired, channels)
@@ -688,7 +738,8 @@ class DeviceService(QObject):
 
     def _stream_subscription_timed_out(self):
         self.control_page.set_stream_status("订阅超时")
-        self._host("示波订阅超时，重新连接后可重试")
+        # Without a transaction ID a late ACK cannot be safely reused.
+        self.serial.request_close("示波订阅超时，请重新连接")
 
     def _finish_subscription(self, payload):
         if self._stream_pending is None:
@@ -696,6 +747,12 @@ class DeviceService(QObject):
         self._stream_reply_timer.stop()
         layout, channels = self._stream_pending
         self._stream_pending = None
+        if channels and self._timed_stream and payload == bytes([FbId.FB_FAILURE]):
+            self._timed_stream = False
+            self._stream_active_layout = None
+            self._host("扩展示波订阅被拒绝，尝试基础格式")
+            self._set_subscription()
+            return
         if payload != bytes((FbId.FB_EXECUTE,)):
             self._host("设备拒绝示波订阅")
             self.control_page.set_stream_status("订阅未生效")
@@ -711,7 +768,10 @@ class DeviceService(QObject):
         if tuple(self._wave_map.items()) != layout:
             self._set_subscription()
         elif channels:
+            interval = 4 if self._timed_stream and not self.serial.is_usb else 1
+            self.control_page.wave_canvas.set_sample_interval(interval)
             self.control_page.set_stream_status("采样中")
+            self._rate_start = (monotonic(), self.serial.stream_stats()[0])
             self._stream_timer.start()
         else:
             self.control_page.set_stream_status("已暂停")
@@ -903,9 +963,17 @@ class DeviceService(QObject):
         if not self._connected:
             self._host(f"未连接，忽略：{description} ({name})")
             return False
+        if cmd_id == CmdId.CMD_DISABLE and self._write_steps:
+            self._abort_write("释放中断了参数写入")
+        if (self._write_steps or self._write_locked) and cmd_id in (
+                CmdId.CMD_PARAM_SAVE, CmdId.CMD_PARAM_RELOAD, CmdId.CMD_CTRL_CONFIG,
+                CmdId.CMD_OPENLOOP_CTRL, CmdId.CMD_CUR_TAU_CTRL, CmdId.CMD_PID_VEL_CTRL,
+                CmdId.CMD_PID_POS_CTRL, CmdId.CMD_MIT_CTRL):
+            self._host("参数尚未核对完成，操作未发送")
+            return False
         sent = self.serial.send(cmd_id, payload)
         self._host(
-            f"TX {name}：{description} ({len(payload)}B)"
+            f"已入队 {name}：{description} ({len(payload)}B)"
             if sent
             else f"发送失败：{description}"
         )

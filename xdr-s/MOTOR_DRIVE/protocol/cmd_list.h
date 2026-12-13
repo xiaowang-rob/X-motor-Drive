@@ -20,7 +20,7 @@ typedef enum
     CMD_PARAM_READ = 0xC6, /* 参数读取 */
     CMD_PARAM_SAVE = 0xC7, /* 参数保存 */
     CMD_DATA_ASK = 0xC8, /* 观测数据查询；回复解码需要请求的 id 上下文 */
-    CMD_DATA_STREAM_SET = 0xC9, /* 示波数据流订阅，最多 5 路 */
+    CMD_DATA_STREAM_SET = 0xC9, /* 示波数据流订阅，XDr-S 最多 3 路，ids 后可追加 0xA1 请求带序号和时间的上报 */
     CMD_CTRL_CONFIG = 0xB0, /* 控制模式配置；首字节取自 obsdata 的 eMotorState，普通分支共 2 字节，MIT 分支共 8 字节 */
     CMD_OPENLOOP_CTRL = 0xB1, /* 开环控制；角度/速度模式由 CMD_CTRL_CONFIG 配置 */
     CMD_CUR_TAU_CTRL = 0xB3, /* 电流/力矩控制；电流/力矩模式由 CMD_CTRL_CONFIG 配置 */
@@ -31,7 +31,7 @@ typedef enum
     CMD_SET_ZERO_POS = 0xBD, /* 设置零点 */
     CMD_SET_LIMIT_POS = 0xBE, /* 以当前位置设置极限位置 */
     CMD_ASK_DEVICE_MESSAGE = 0xA8, /* 查询设备信息 */
-    CMD_DATA_STREAM = 0xCA, /* 示波数据流主动上报；由订阅决定内容 */
+    CMD_DATA_STREAM = 0xCA, /* 示波数据流主动上报；0xA1 扩展订阅在 values 后追加小端 u32 序号及 u32 发送调度毫秒计数 */
 } eCmdId;
 
 typedef enum

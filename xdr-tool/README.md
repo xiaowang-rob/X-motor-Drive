@@ -56,7 +56,7 @@ python3 -m pip install -r xdr-tool/requirements.txt
 
 设备列表每 2.5 秒扫描一次，显示 `(USB)XDr-S`、`(USB)XDr-S BL`、`(USB)XDr-P` 或 `(USB)XDr-P BL`。内部仍按 VID/PID 和总线地址定位选中的设备。ID 引用由 `protocol/devices.yaml` 生成的 `protocol/devices.py`，不再维护旧 PID 表。缺少 PyUSB 或 USB 后端时会在日志中报告扫描失败，串口和蓝牙扫描仍可继续。
 
-选择 USB 后点击连接，将认领 Vendor 接口 0 / alt 0，通过 OUT `0x01`、IN `0x81` 进行 Bulk 收发；不转换成串口、不嵌套 UART 帧。打开成功后沿用现有 `CMD_CONNECT`、心跳、参数和数据流处理。与原串口流程一致，界面“已连接”表示传输已打开，不代表设备业务已确认；一秒没有有效回包将报告心跳超时。XDr-S 固件从 USB 接收队列处理应用命令，实机联调结果见根 README 的验证基线。
+选择 USB 后点击连接，将认领 Vendor 接口 0 / alt 0，通过 OUT `0x01`、IN `0x81` 进行 Bulk 收发；不转换成串口、不嵌套 UART 帧。打开成功后沿用现有 `CMD_CONNECT`、心跳、参数和数据流处理。GUI 在收到 12 字节版本回复并校验编码和硬件版本范围后开放业务命令。握手上限 1.5 秒，发送线程每 200 ms 独立发心跳，800 ms 未收到有效心跳即判超时。示波流不能代替心跳。扫描、打开与释放在后台串行执行。XDr-S 固件从 USB 接收队列处理应用命令，实机联调结果见根 README 的验证基线。
 
 USB 帧：`A5 5A | id:u8 | len:u16 LE | data | CRC16 LE`。`len` 只计算数据，范围 0..4095；CRC16/CCITT-FALSE（poly `0x1021`、init `0xFFFF`）覆盖头部和数据。支持半帧、连续多帧、CRC/非法长度重新同步和半帧空闲超时。同步接收每次请求 64 字节，按帧内长度和 CRC 拆帧。发送时将编码后的整帧交给 USB。收发异常及手动断开会停止线程、释放 USB 接口并清空待发送队列。
 
@@ -67,18 +67,20 @@ USB 帧：`A5 5A | id:u8 | len:u16 LE | data | CRC16 LE`。`len` 只计算数据
 串口帧：`[head][id][len][payload][crc8(id,len,payload)][tail]`。最大 payload 为 128 字节。
 
 - 参数单读：`CMD_PARAM_READ [id] -> [id][raw N]`；单写：`CMD_PARAM_WRITE [id][raw N]`。
+- GUI 参数写入先预检，再依次写入、等待确认、回读并逐字节核对。全部通过后才发送应用请求。批量写入只提交界面可编辑项。失败时设备 RAM 可能已有部分修改，不提供自动回滚。请重新连接并读取设备参数后再决定如何处理。每步等待上限 1.5 秒。释放命令优先，取消尚在队列中的普通命令，保留示波订阅。已经交给驱动的命令不能撤回。
 - 示波订阅：`CMD_DATA_STREAM_SET [count][id...]`，最多 3 路；`CMD_DATA_STREAM` 的值类型和顺序由订阅上下文决定。
+- GUI 非空订阅默认在列表末尾追加单字节 0xA1。仅在设备明确回复 FB_FAILURE 后重试一次基础格式。超过 1 秒无确认时关闭连接，避免迟到确认与后续订阅混淆。CLI 保持基础格式。
+- 扩展上报在原数据后追加两个小端 uint32，依次为本次订阅从 0 开始的发送尝试序号、MCU 调度毫秒数。计数器均按 32 位回绕。序号跳变不能区分设备排队失败和链路丢失。调度时刻不能用于精确测量 ADC 相位。USB 调度间隔 1 ms，扩展 UART 在 115200 8N1 下为 4 ms，基础格式保持原 1 ms。实际接收频率受设备和链路负载影响。悬停采样状态可查看有效帧率、缓冲溢出、解码异常和最新扩展信息。
 - MIT：位置为 `i24/2^18`；速度、力矩的配置指数为正数 6/8，线上写入负指数。
 
 ## 无头调试闭环（debug_cli）
 
 `debug_cli.py` 提供不依赖 Qt 的脚本化调试通道，供自动化/Agent 闭环使用：
 常驻守护进程独占 USB Vendor 接口，每 200ms 发心跳保活（固件 1s 无心跳停
-数据流），缓存回包与示波帧，掉线或复位后自动重连；CLI 通过 Unix socket
-（默认 `/tmp/xdr-debug-<uid>.sock`）发 JSON 请求，跨进程随发随用。
+数据流），缓存回包与示波帧，掉线或复位后自动重连；CLI 在 Unix 下使用本地 socket（默认 `/tmp/xdr-debug-<uid>.sock`），在 Windows 下使用命名管道，传输 JSON。Windows 的 `--sock` 参数指定认证标记文件，默认位于用户临时目录，文件仅供本机使用，请勿分享。异常退出后若标记仍存在，可指定新的独立路径。
 
 **与 GUI 互斥**：同一时刻只能有一个进程 claim 接口 0。用 debug_cli 前先
-断开 GUI 连接；反之亦然。守护进程日志在 `/tmp/xdr-debug-daemon-<uid>.log`。
+断开 GUI 连接；反之亦然。Unix 日志在 `/tmp/xdr-debug-daemon-<uid>.log`，Windows 日志在用户临时目录的 `xdr-debug-daemon.log`。
 
 ```bash
 # 仓库根目录，使用 .venv 解释器（需 pyusb，见上文依赖）

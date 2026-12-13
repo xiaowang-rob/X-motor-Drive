@@ -13,6 +13,7 @@
 #include "bsp_mcu.h"
 
 #include <string.h>
+#include <math.h>
 
 // ============================================================
 // app_cmd.c — 上下位机命令分发与 payload 编解码
@@ -61,10 +62,14 @@ static void calibration_abort(tMotorCtrl *motor, eCalibrationResult result) {
 }
 
 static uint8_t _stream_ids[STREAM_MAX_CHANNELS];
+static bool _stream_timed;
+static uint32_t _stream_seq;
 static uint8_t _stream_count = 0;
 static ePort _stream_port = PORT_USB;
 static uint32_t _last_stream_ms = 0;
 #define STREAM_INTERVAL_MS 1U
+// 115200 8N1, up to 26 bytes/frame including timing and UART envelope.
+#define TIMED_UART_INTERVAL_MS 4U
 
 static void _reply(const tAppCmdServices *services, ePort port, uint8_t cmd_id, bool ok) {
     uint8_t code = ok ? FB_EXECUTE : FB_FAILURE;
@@ -164,10 +169,19 @@ static void _data_stream_send(const tAppCmdServices *services, ePort port) {
 
         _observe(services, (eObsData) _stream_ids[i], tmp, &n);
 
-        if ((uint16_t) pos + n > UART_MAX_PKT_SIZE)
-            break;
+        if (n == 0U || (uint16_t) pos + n > UART_MAX_PKT_SIZE)
+            return;
         memcpy(&payload[pos], tmp, n);
         pos += n;
+    }
+    if (_stream_timed) {
+        if ((uint16_t) pos + 8U > UART_MAX_PKT_SIZE)
+            return;
+        // STM32 little-endian. Count attempts so a failed enqueue leaves a gap.
+        memcpy(payload + pos, &_stream_seq, 4U);
+        memcpy(payload + pos + 4U, &_last_stream_ms, 4U);
+        pos += 8U;
+        ++_stream_seq;
     }
     (void) comm_send_frame(services->comm, port, CMD_DATA_STREAM, payload, pos);
 }
@@ -358,8 +372,7 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
         case CMD_CONNECT: {
             _host_connected = (len == 0U) || (data[0] != 0U);
             _last_host_ping_ms = bsp_time_ms();
-            if (!_host_connected)
-                _stream_count = 0U;
+            _stream_count = 0U; // A new session must explicitly subscribe.
             uint32_t fw_version = VERSION_ENCODE(
                 FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH);
             uint32_t hw_version_min = VERSION_ENCODE(
@@ -379,9 +392,10 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             _heartbeat_send(services, port, len == 1U && data[0] == 1U);
             break;
 
-        case CMD_DATA_STREAM_SET:
+        case CMD_DATA_STREAM_SET: {
+            const bool timed = len >= 2U && len == data[0] + 2U && data[len - 1U] == 0xA1U;
             if (len < 1U || data[0] > STREAM_MAX_CHANNELS ||
-                (uint8_t) (len - 1U) != data[0]) {
+                (!timed && len != data[0] + 1U)) {
                 _reply(services, port, cmd_id, false);
                 break;
             }
@@ -391,6 +405,8 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
                     return;
                 }
             }
+            _stream_timed = timed;
+            _stream_seq = 0U;
             _stream_count = data[0];
             for (uint8_t i = 0U; i < _stream_count; i++)
                 _stream_ids[i] = data[1U + i];
@@ -398,6 +414,7 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             _last_stream_ms = bsp_time_ms();
             _reply(services, port, cmd_id, true);
             break;
+        }
 
         case CMD_PARAM_READ:
             if (len < 1U) {
@@ -418,9 +435,18 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
                 _reply(services, port, cmd_id, app_main_config());
                 break;
             }
-            if (len < 2U) {
+            if (len < 2U || data[0] >= PARAM_NUM || !services->param->fields[data[0]].ptr) {
                 _reply(services, port, cmd_id, false);
                 break;
+            }
+            {
+                const eFieldValueType type = services->param->fields[data[0]].type;
+                if (len != 1U + field_value_type_size(type) ||
+                    (type == FLD_BOOL && data[1] > 1U) ||
+                    (type == FLD_F32 && !isfinite(payload_f32(data + 1)))) {
+                    _reply(services, port, cmd_id, false);
+                    break;
+                }
             }
             if (data[0] == PARAM_CLBW_COEF) {
                 if (len != 5U) {
@@ -701,15 +727,16 @@ void app_cmd_loop_task(const tAppCmdServices *services) {
             _cal_pending = false;
     }
 
-    if (_host_connected && _last_host_ping_ms > 0U &&
-        bsp_time_ms() - _last_host_ping_ms > 1000U) {
+    const uint32_t tick_ms = bsp_time_ms();
+    if (_host_connected && tick_ms - _last_host_ping_ms > 1000U) {
         _host_connected = false;
         _stream_count = 0U;
     }
 
-    if (_stream_count > 0U &&
-        bsp_time_ms() - _last_stream_ms >= STREAM_INTERVAL_MS) {
-        _last_stream_ms = bsp_time_ms();
+    const uint32_t interval = (_stream_timed && _stream_port == PORT_UART)
+        ? TIMED_UART_INTERVAL_MS : STREAM_INTERVAL_MS;
+    if (_stream_count > 0U && tick_ms - _last_stream_ms >= interval) {
+        _last_stream_ms = tick_ms;
         _data_stream_send(services, _stream_port);
     }
 }

@@ -129,5 +129,22 @@ class ProtocolTest(unittest.TestCase):
             codec.pack_value(PARAMETERS[Pidx.PARAM_MOTOR_RS], math.inf)
 
 
+class PresetStorageTests(unittest.TestCase):
+    def test_atomic_save_and_reserved_names(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from app.services.config_store import ConfigStore
+        with TemporaryDirectory() as directory:
+            store = ConfigStore(directory)
+            store.save("实验", {"a": 1})
+            with patch("app.services.config_store.os.replace", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    store.save("实验", {"a": 2})
+            self.assertEqual(store.load("实验"), {"a": 1})
+            for name in ("../x", "config", "CONFIG", "CON", "a:b", "a."):
+                with self.assertRaises(ValueError):
+                    store.save(name, {})
+
+
 if __name__ == "__main__":
     unittest.main()

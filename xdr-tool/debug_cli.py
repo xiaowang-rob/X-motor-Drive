@@ -44,8 +44,23 @@ from app.services import payload_codec as codec
 from app.services.usb_discovery import scan_usb_devices
 from app.services.usb_transport import UsbTransport, UsbFrameParser, build_usb_packet
 
-SOCK_PATH = f"/tmp/xdr-debug-{os.getuid()}.sock"
-DAEMON_LOG = f"/tmp/xdr-debug-daemon-{os.getuid()}.log"
+if os.name == "nt":
+    import tempfile
+    import hashlib
+    import hmac
+    import queue
+    import secrets
+    from multiprocessing.connection import Client, Listener
+
+    def _pipe(path):
+        key = hashlib.sha256(os.path.abspath(path).encode()).hexdigest()[:32]
+        return "\\\\.\\pipe\\xdr-" + key
+
+    SOCK_PATH = os.path.join(tempfile.gettempdir(), "xdr-debug.sock")
+    DAEMON_LOG = os.path.join(tempfile.gettempdir(), "xdr-debug-daemon.log")
+else:
+    SOCK_PATH = f"/tmp/xdr-debug-{os.getuid()}.sock"
+    DAEMON_LOG = f"/tmp/xdr-debug-daemon-{os.getuid()}.log"
 HEARTBEAT_INTERVAL_S = 0.2
 LINK_RX_TIMEOUT_S = 3.0
 STREAM_BUF_MAX = 8192
@@ -146,7 +161,7 @@ class Link:
 
     def open(self):
         self.transport.open(self.entry)
-        self.last_rx = time.monotonic()
+        self.last_rx = self.opened_at = time.monotonic()
         for target, name in ((self._reader_loop, "UsbReader"),
                              (self._heartbeat_loop, "UsbHeartbeat")):
             thread = threading.Thread(target=target, daemon=True, name=name)
@@ -214,6 +229,9 @@ class Link:
     def _heartbeat_loop(self):
         while not self.stop.is_set():
             try:
+                last = self.last_heartbeat[0] if self.last_heartbeat else self.opened_at
+                if time.monotonic() - last > LINK_RX_TIMEOUT_S:
+                    raise TimeoutError("未收到有效心跳")
                 self._write(CmdId.CMD_HEARTBEAT, b"\x01")
             except Exception as error:
                 self.failed = f"心跳发送失败：{error}"
@@ -347,7 +365,63 @@ class Session:
         self.last_error = None
 
     # ---------- socket 服务 ----------
+    def _serve_pipe(self):
+        # Windows Python lacks AF_UNIX. Keep local JSON RPC, never unpickle input.
+        inbox = queue.Queue(maxsize=1)
+        address = _pipe(self.sock_path)
+        auth = secrets.token_bytes(32)
+        with Listener(address, family="AF_PIPE") as listener:
+            def accept():
+                try:
+                    inbox.put(listener.accept())
+                except OSError as error:
+                    inbox.put(error)
+
+            with open(self.sock_path, "xb") as marker:
+                marker.write(auth)
+            worker = None
+            try:
+                while not self.shutdown:
+                    self._supervise()
+                    if worker is None:
+                        worker = threading.Thread(target=accept, daemon=True)
+                        worker.start()
+                    try:
+                        conn = inbox.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+                    worker = None
+                    if isinstance(conn, OSError):
+                        raise conn
+                    with conn:
+                        try:
+                            nonce = secrets.token_bytes(32)
+                            conn.send_bytes(nonce)
+                            if not conn.poll(2):
+                                continue
+                            raw = conn.recv_bytes(1048576)
+                            mac = hmac.digest(auth, nonce + raw[32:], "sha256")
+                            if not secrets.compare_digest(raw[:32], mac):
+                                continue
+                            request = json.loads(raw[32:])
+                            response = self.handle(request["op"], request.get("args") or {})
+                            conn.send_bytes(json.dumps(response).encode())
+                        except (ValueError, OSError, EOFError, KeyError, TypeError):
+                            continue
+            finally:
+                if worker is not None and worker.is_alive():
+                    with Client(address, family="AF_PIPE"):
+                        pass
+                    worker.join(1)
+                    if not inbox.empty():
+                        pending = inbox.get()
+                        if not isinstance(pending, OSError):
+                            pending.close()
+                self._cleanup()
+
     def serve(self):
+        if os.name == "nt":
+            return self._serve_pipe()
         self._bind_socket()
         try:
             while not self.shutdown:
@@ -720,6 +794,18 @@ def decode_reply(cmd, req_payload, reply):
 
 # ---------- CLI ----------
 def rpc(sock_path, op, args=None, timeout=130.0):
+    if os.name == "nt":
+        with open(sock_path, "rb") as marker:
+            auth = marker.read(32)
+        with Client(_pipe(sock_path), family="AF_PIPE") as client:
+            if len(auth) != 32 or not client.poll(timeout):
+                raise ConnectionError("调试服务未就绪")
+            nonce = client.recv_bytes(32)
+            body = json.dumps({"op": op, "args": args or {}}).encode()
+            client.send_bytes(hmac.digest(auth, nonce + body, "sha256") + body)
+            if not client.poll(timeout):
+                raise TimeoutError("守护进程无响应")
+            return json.loads(client.recv_bytes())
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
         client.connect(sock_path)
@@ -738,7 +824,7 @@ def ensure_daemon(sock_path):
     with open(DAEMON_LOG, "ab") as log:
         subprocess.Popen(
             [sys.executable, os.path.abspath(__file__), "--sock", sock_path, "daemon"],
-            stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
+            stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=os.name != "nt",
         )
     for _ in range(60):
         time.sleep(0.1)
@@ -761,7 +847,7 @@ def emit(result, as_json):
 
 def main():
     parser = argparse.ArgumentParser(description="XDr 无头硬件调试闭环")
-    parser.add_argument("--sock", default=SOCK_PATH, help="Unix socket 路径")
+    parser.add_argument("--sock", default=SOCK_PATH, help="Unix socket 或 Windows 本地调试服务标记路径")
     parser.add_argument("--json", action="store_true", help="输出原始 JSON")
     sub = parser.add_subparsers(dest="command", required=True)
 

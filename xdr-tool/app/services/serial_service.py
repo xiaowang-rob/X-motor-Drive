@@ -6,11 +6,15 @@ USB：A5 5A | id:u8 | len:u16 LE | payload | CRC16/CCITT-FALSE LE
 """
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import struct
 import threading
 import time
-from queue import Full, Queue
+from queue import Empty, Full, Queue
+from app.services import payload_codec as codec
+from protocol import FbId
 
-from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+from PyQt5.QtCore import QCoreApplication, QObject, QTimer, pyqtSignal
 
 try:
     import serial
@@ -34,7 +38,34 @@ MAX_PAYLOAD = 128
 MAX_BUFFERED_STREAM_FRAMES = 256
 AUTO_CONNECT = False  # 需要自动连接时改为 True
 HEARTBEAT_INTERVAL_MS = 200
-HEARTBEAT_TIMEOUT_S = 2.0
+HEARTBEAT_TIMEOUT_S = 0.8
+
+
+def _crc_entry(value):
+    for _ in range(8):
+        value = ((value << 1) ^ (7 if value & 128 else 0)) & 255
+    return value
+
+
+_CRC_TABLE = bytes(map(_crc_entry, range(256)))
+
+
+class CommandQueue(Queue):
+    """Disable cancels outstanding work. Never replay older targets after it."""
+
+    def put_nowait(self, item):
+        if item[0] != CmdId.CMD_DISABLE:
+            return super().put_nowait(item)
+        with self.not_full:
+            keep = [packet for packet in self.queue if packet[0] == CmdId.CMD_DATA_STREAM_SET]
+            cancelled = self._qsize() - len(keep)
+            self.queue.clear()
+            self.unfinished_tasks -= cancelled
+            self._put(item)
+            self.queue.extend(keep)
+            self.unfinished_tasks += 1
+            self.not_empty.notify()
+            return cancelled
 
 
 class SerialService(QObject):
@@ -44,7 +75,10 @@ class SerialService(QObject):
     frame_received = pyqtSignal(int, bytes)
     log = pyqtSignal(str)
     error = pyqtSignal(str)
-    _transport_failed = pyqtSignal(str)
+    _transport_failed = pyqtSignal(str, int)
+    _incoming = pyqtSignal(int, bytes, int)
+    _transition_finished = pyqtSignal()
+    busy_changed = pyqtSignal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -55,12 +89,13 @@ class SerialService(QObject):
         self.port_entries = []
         self._attempted = set()
         self._auto_connect = AUTO_CONNECT
-        self._send_queue = Queue(maxsize=100)
+        self._send_queue = CommandQueue(maxsize=100)
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._stream_lock = threading.Lock()
         self._stream_frames = deque(maxlen=MAX_BUFFERED_STREAM_FRAMES)
         self._stream_dropped = 0
+        self._stream_errors = self._stream_overruns = self._stream_received = 0
         self._reader_thread = None
         self._writer_thread = None
         self._buffer = bytearray()
@@ -68,20 +103,66 @@ class SerialService(QObject):
         self.head = UartFrame.UART_PACKET_HEAD
         self.tail = UartFrame.UART_PACKET_TAIL
 
+        self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="DeviceLifecycle")
+        self._scan = None
+        self._busy = self._closing = False
+        self._transition_finished.connect(self._finish_transition)
+        QCoreApplication.instance().aboutToQuit.connect(self.shutdown)
+        self._session = 0
+        self._decoder = self._pending_decoder = None
+        self._incoming.connect(self._deliver)
         self._transport_failed.connect(self._lost)
         self.scan_timer = QTimer(self)
-        self.scan_timer.timeout.connect(self.scan_ports)
+        self.scan_timer.timeout.connect(self.request_scan)
         self.scan_timer.start(2500)
-        self.heartbeat_timer = QTimer(self)
-        self.heartbeat_timer.timeout.connect(self._on_heartbeat_timer)
-        self.heartbeat_timer.setInterval(HEARTBEAT_INTERVAL_MS)
         self.monitor_timer = QTimer(self)
         self.monitor_timer.timeout.connect(self._check_timeout)
-        self.monitor_timer.start(500)
+        self.monitor_timer.start(100)
 
         if serial is None:
             self.error.emit("未安装 pyserial，串口功能不可用")
-        QTimer.singleShot(0, self.scan_ports)
+        QTimer.singleShot(0, self.request_scan)
+
+    def request_scan(self):
+        if not self.is_connected and not self._busy and (self._scan is None or self._scan.done()):
+            self._scan = self._io.submit(self.scan_ports)
+
+    def _finish_transition(self):
+        self._busy = self._closing = False
+        self.busy_changed.emit(False)
+
+    def _transition(self, action, *args):
+        if self._busy:
+            return
+        self._busy = True
+        self.busy_changed.emit(True)
+
+        def run():
+            try:
+                action(*args)
+            finally:
+                self._transition_finished.emit()
+        self._io.submit(run)
+
+    def request_open(self, entry):
+        self._transition(self.connect_to, entry)
+
+    def request_close(self, reason):
+        if self._busy and not self._closing:
+            QTimer.singleShot(20, lambda session=self._session: self._lost(reason, session))
+            return
+        if self._closing or not self.is_connected:
+            return
+        self._closing = True
+        self._ready = False
+        self._stop.set()
+        self._transition(self.disconnect, reason)
+
+    def shutdown(self):
+        self.scan_timer.stop()
+        self.monitor_timer.stop()
+        self._io.shutdown(wait=True, cancel_futures=True)
+        self.disconnect("程序退出")
 
     # ---------- 端口扫描 ----------
     def scan_ports(self):
@@ -172,7 +253,11 @@ class SerialService(QObject):
                     rtscts=False,
                     dsrdtr=False,
                 )
-            self._send_queue = Queue(maxsize=100)
+            self._send_queue = CommandQueue(maxsize=100)
+            self._session += 1
+            self._stream_errors = self._stream_overruns = self._stream_received = 0
+            self._last_heartbeat = time.monotonic()
+            self._ready = False
             self.is_connected = True
             self._stop.clear()
             self._buffer.clear()
@@ -186,11 +271,10 @@ class SerialService(QObject):
             self._reader_thread.start()
             self._writer_thread.start()
             self._auto_connect = False
-            self.heartbeat_timer.start()
             kind = "USB" if self._usb is not None else "串口"
             self.log.emit(f"{kind}已打开：{entry['display']}")
-            self.send(CmdId.CMD_CONNECT, b"\x01")
             self.connected.emit(entry)
+            self.send(CmdId.CMD_CONNECT, b"\x01")
             return True
         except Exception as error:
             self._close_transport()
@@ -210,13 +294,14 @@ class SerialService(QObject):
 
     def _close_transport(self):
         self.is_connected = False
-        self.heartbeat_timer.stop()
+        self._ready = False
         self._stop.set()
         # USB 读超时 100ms、写超时 500ms；线程退出后再释放接口，避免并发 dispose。
         current = threading.current_thread()
         for thread in (self._reader_thread, self._writer_thread):
             if thread and thread is not current and thread.is_alive():
                 thread.join()
+        self._session += 1  # invalidate events queued while joining
         port, self.serial_port = self.serial_port, None
         usb, self._usb = self._usb, None
         for transport in (port, usb):
@@ -228,8 +313,9 @@ class SerialService(QObject):
         self._reader_thread = self._writer_thread = None
         self._buffer.clear()
         self.take_stream_frames()
+        self._decoder = self._pending_decoder = None
         self._usb_parser = UsbFrameParser()
-        self._send_queue = Queue(maxsize=100)
+        self._send_queue = CommandQueue(maxsize=100)
 
     # ---------- 发送 ----------
     @property
@@ -237,7 +323,7 @@ class SerialService(QObject):
         return self._usb is not None
 
     def send(self, cmd_id, payload=b""):
-        if not self.is_connected:
+        if not self.is_connected or self._stop.is_set():
             self.error.emit("尚未连接设备")
             return False
         payload = bytes(payload or b"")
@@ -249,14 +335,37 @@ class SerialService(QObject):
             self.error.emit(f"发送载荷超过 {limit} 字节")
             return False
         try:
-            self._send_queue.put_nowait((int(cmd_id), payload))
+            if not self._ready and cmd_id not in (CmdId.CMD_CONNECT, CmdId.CMD_DISABLE):
+                self.error.emit("握手尚未完成")
+                return False
+            if cmd_id == CmdId.CMD_DATA_STREAM_SET:
+                if not payload or self._pending_decoder is not None:
+                    self.error.emit("示波订阅为空或仍在等待确认")
+                    return False
+                count = payload[0]
+                suffix = payload[1 + count:]
+                if len(payload) < count + 1 or suffix not in (b"", b"\xa1"):
+                    self.error.emit("示波订阅格式错误")
+                    return False
+                try:
+                    self._pending_decoder = codec.StreamDecoder(payload[1:1 + count], bool(suffix))
+                except ValueError as error:
+                    self.error.emit(str(error))
+                    return False
+            cancelled = self._send_queue.put_nowait((int(cmd_id), payload))
+            if cancelled:
+                self.log.emit(f"释放优先，取消 {cancelled} 条排队命令")
             return True
         except Full:
+            if cmd_id == CmdId.CMD_DATA_STREAM_SET:
+                self._pending_decoder = None
             self.error.emit("发送队列已满，数据包被丢弃")
             return False
 
     def _write_packet(self, cmd_id, payload):
         with self._lock:
+            if self._stop.is_set() and (cmd_id != CmdId.CMD_CONNECT or payload != b"\x00"):
+                return False
             try:
                 if self._usb is not None:
                     self._usb.write(build_usb_packet(cmd_id, payload))
@@ -271,28 +380,30 @@ class SerialService(QObject):
                 return False
 
     def _writer_loop(self):
+        period = HEARTBEAT_INTERVAL_MS / 1000
+        deadline = time.monotonic() + period
         while not self._stop.is_set():
-            try:
-                cmd_id, payload = self._send_queue.get(timeout=0.1)
-            except Exception:
-                continue
+            now = time.monotonic()
+            if now - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
+                self._transport_failed.emit("心跳超时", self._session)
+                break
+            if now >= deadline:
+                cmd_id, payload = CmdId.CMD_HEARTBEAT, b"\x01"
+                deadline = now + period
+            else:
+                try:
+                    cmd_id, payload = self._send_queue.get(timeout=min(deadline - now, 0.1))
+                except Empty:
+                    continue
+                self._send_queue.task_done()
             if self._stop.is_set():
                 break
             if not self._write_packet(cmd_id, payload):
-                self._transport_failed.emit("发送失败")
+                self._transport_failed.emit("发送失败", self._session)
                 break
 
-    def _send_heartbeat(self):
-        if self.is_connected:
-            self.send(CmdId.CMD_HEARTBEAT, b"\x01")
-
-    def _on_heartbeat_timer(self):
-        self._send_heartbeat()
-
     def _check_timeout(self):
-        if not self.is_connected:
-            return
-        if time.monotonic() - self._last_rx > HEARTBEAT_TIMEOUT_S:
+        if self.is_connected and time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
             self._lost("心跳超时")
 
     # ---------- 接收 / 拆帧 ----------
@@ -310,7 +421,7 @@ class SerialService(QObject):
                     self._buffer.extend(data)
                     self._parse_buffer()
             except Exception as error:
-                self._transport_failed.emit(f"接收失败：{error}")
+                self._transport_failed.emit(f"接收失败：{error}", self._session)
                 break
 
     def take_stream_frames(self):
@@ -321,18 +432,56 @@ class SerialService(QObject):
             self._stream_dropped = 0
         return frames, dropped
 
+    def stream_stats(self):
+        with self._stream_lock:
+            decoder = self._decoder
+            return (self._stream_received, self._stream_overruns, self._stream_errors,
+                    decoder.sequence if decoder else None, decoder.tick_ms if decoder else None)
+
     def _dispatch_frame(self, cmd_id, payload):
         self._last_rx = time.monotonic()
+        if cmd_id == CmdId.CMD_HEARTBEAT:
+            try:
+                codec.unpack_heartbeat(payload)
+            except (ValueError, struct.error):
+                return
+            self._last_heartbeat = self._last_rx
         if cmd_id == CmdId.CMD_DATA_STREAM:
+            decoder = self._decoder
+            if decoder is None:
+                return
+            previous = decoder.missing
+            try:
+                payload = decoder.decode(payload)
+            except (ValueError, struct.error):
+                with self._stream_lock:
+                    self._stream_errors += 1
+                    # In timed mode the next sequence gap already counts a bad frame.
+                    if not decoder.timed:
+                        self._stream_dropped += 1
+                return
             with self._stream_lock:
+                self._stream_received += 1
+                self._stream_dropped += decoder.missing - previous
                 if len(self._stream_frames) == self._stream_frames.maxlen:
                     self._stream_dropped += 1
+                    self._stream_overruns += 1
                 self._stream_frames.append(payload)
             return
-        if cmd_id == CmdId.CMD_DATA_STREAM_SET:
+        if cmd_id == CmdId.CMD_DATA_STREAM_SET and self._pending_decoder is not None:
             # Frames on the wire before the subscription ACK use the old layout.
             self.take_stream_frames()
-        self.frame_received.emit(cmd_id, payload)
+            self._decoder = self._pending_decoder if payload == bytes([FbId.FB_EXECUTE]) else None
+            self._pending_decoder = None
+        self._incoming.emit(cmd_id, payload, self._session)
+
+    def confirm_handshake(self):
+        self._ready = self.is_connected and not self._closing
+        return self._ready
+
+    def _deliver(self, cmd_id, payload, session):
+        if session == self._session and not self._closing:
+            self.frame_received.emit(cmd_id, payload)
 
     def _parse_buffer(self):
         while len(self._buffer) >= 5:
@@ -357,13 +506,12 @@ class SerialService(QObject):
                 self._dispatch_frame(self._buffer[1], payload)
             del self._buffer[:total]
 
-    def _lost(self, reason):
-        if not self.is_connected:
+    def _lost(self, reason, session=None):
+        if not self.is_connected or (session is not None and session != self._session):
             return
-        self._close_transport()
         self._auto_connect = AUTO_CONNECT
         self._attempted.clear()
-        self.disconnected.emit(reason)
+        self.request_close(reason)
 
     # ---------- 组帧 / CRC ----------
     def _build_packet(self, cmd_id, payload):
@@ -379,10 +527,7 @@ class SerialService(QObject):
     def _crc8(data):
         crc = 0
         for byte in data:
-            crc ^= byte
-            for _ in range(8):
-                crc = ((crc << 1) ^ 0x07) if (crc & 0x80) else (crc << 1)
-            crc &= 0xFF
+            crc = _CRC_TABLE[crc ^ byte]
         return crc
 
     def reset_auto_connect(self):

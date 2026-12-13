@@ -356,3 +356,36 @@ def pack_mit_ctrl(position, velocity=0.0, torque=0.0, velocity_exp=6, torque_exp
     scales = (-int(velocity_exp) & 0x0F) | ((-int(torque_exp) & 0x0F) << 4)
     return (position_raw.to_bytes(3, "little", signed=True) + bytes([scales])
             + struct.pack("<hh", velocity_raw, torque_raw))
+
+
+class StreamDecoder:
+    """One decoder per acknowledged layout, owned by the read thread."""
+
+    def __init__(self, channels, timed=False):
+        self.channels = _channels(channels)
+        self.timed = timed
+        kinds = [OBSDATA[c].val_type for c in self.channels]
+        self.layout = None
+        if all(k in _VALUE_FORMATS and k != "FLD_BOOL" for k in kinds):
+            self.layout = struct.Struct("<x" + "".join(_VALUE_FORMATS[k][1:] for k in kinds))
+        self.sequence = self.tick_ms = None
+        self.missing = 0
+
+    def decode(self, payload):
+        if not payload or payload[0] != len(self.channels):
+            raise ValueError("示波通道数不匹配")
+        body = payload[:-8] if self.timed else payload
+        if self.layout:
+            values = self.layout.unpack(body)
+            if not all(map(math.isfinite, values)):
+                raise ValueError("示波值非有限")
+        else:
+            values = tuple(unpack_data_stream(body, self.channels))
+        if self.timed:
+            seq, tick = struct.unpack_from("<II", payload, len(body))
+            gap = 0 if self.sequence is None else (seq - self.sequence - 1) & 0xFFFFFFFF
+            if gap >= 0x80000000:
+                raise ValueError("示波帧重复或乱序")
+            self.missing += gap
+            self.sequence, self.tick_ms = seq, tick
+        return values

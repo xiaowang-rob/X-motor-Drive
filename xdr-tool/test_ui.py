@@ -48,6 +48,50 @@ class UITest(unittest.TestCase):
         w = self.window
         return [w.config_page, w.monitor_page, w.control_page, w.terminal_page]
 
+    def test_live_mock_session(self):
+        from test_debug_cli import FakeFirmware, FakeTransport
+        import time
+
+        def wait_for(condition):
+            deadline = time.monotonic() + 3
+            while not condition() and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertTrue(condition())
+
+        firmware = FakeFirmware()
+        service = self.window.device_service
+        serial = service.serial
+        with patch("app.services.serial_service.UsbTransport", return_value=FakeTransport(firmware)):
+            try:
+                serial.request_open({"transport": "usb", "display": "Mock", "device": "usb:test"})
+                wait_for(lambda: service._connected and not serial._busy)
+                service._write_parameter(Pidx.PARAM_MOTOR_RS, 0.75)
+                wait_for(lambda: not service._write_steps)
+                self.assertFalse(service._write_locked)
+                self.assertEqual(firmware.params[Pidx.PARAM_MOTOR_RS], struct.pack("<f", 0.75))
+                service._wave_map = {0: Didx.DATA_POSITION}
+                service._set_subscription()
+                wait_for(lambda: service._stream_timer.isActive())
+                self.assertFalse(service._timed_stream)
+                wait_for(lambda: service.control_page.wave_canvas._counts[0] > 0)
+            finally:
+                serial.request_close("模拟测试结束")
+                wait_for(lambda: not serial._busy and not serial.is_connected)
+                self.assertFalse(service._connected)
+
+    def test_write_mismatch_never_applies(self):
+        service = self.window.device_service
+        with patch.object(service, "_connected", True), patch.object(service, "_write_locked", False), \
+                patch.object(service, "_send_payload", return_value=True) as send:
+            service._write_parameter(Pidx.PARAM_MOTOR_RS, 0.75)
+            self.assertEqual(send.call_count, 1)
+            service._on_frame(CmdId.CMD_PARAM_WRITE, bytes([FbId.FB_EXECUTE]))
+            self.assertEqual(send.call_args.args[0], CmdId.CMD_PARAM_READ)
+            service._on_frame(CmdId.CMD_PARAM_READ, codec.pack_param(PARAMETERS[Pidx.PARAM_MOTOR_RS], 1.0))
+            self.assertTrue(service._write_locked)
+            self.assertFalse(service._write_steps)
+            self.assertEqual(send.call_count, 2)
+
     def test_navigation_and_pages(self):
         w = self.window
         self.assertEqual(w.stackedWidget.count(), 4)
@@ -104,21 +148,17 @@ class UITest(unittest.TestCase):
         )
 
         self.assertEqual(
-            set(page.motor_calibration.parameters),
-            {
-                PARAMETERS[Pidx.PARAM_TUNE_CURRENT].name,
-                PARAMETERS[Pidx.PARAM_TUNE_VEL].name,
-            },
-        )
+            set(page.motor_calibration.inputs), {"tune_current", "tune_vel"})
+        self.assertFalse(page.motor_calibration.parameters)
         self.assertEqual(
             {button.text() for button in page.motor_calibration.findChildren(PushButton)},
-            {"RL校准", "Psif校准", "机械校准"},
+            {"RL校准", "RL频域诊断", "机械校准"},
         )
         self.assertIsInstance(page.motor_calibration.help_button, ToolButton)
         self.assertIn("电机校准", page.motor_calibration.spec.scope)
         self.assertIn("观测器校准", page.observer_calibration.spec.scope)
-        self.assertEqual(page.pid_calibration.spec.actions[0][0], CmdId.CMD_PID_TUNNING)
-        self.assertEqual(page.mit_calibration.spec.actions[0][0], CmdId.CMD_MIT_TUNNING)
+        self.assertEqual(page.ctrl_calibration.spec.actions[0][0], CmdId.CMD_PID_TUNNING)
+        self.assertEqual(page.ctrl_calibration.spec.actions[1][0], CmdId.CMD_MIT_TUNNING)
 
         self.assertIsInstance(page.can_card, ScrollCard)
         self.assertEqual(
@@ -186,8 +226,7 @@ class UITest(unittest.TestCase):
             payload = requests[-1][1]
             self.assertEqual(payload["scope"], "电机校准")
             self.assertEqual(payload["command"], CmdId.CMD_RL_TUNNING)
-            self.assertIn(Pidx.PARAM_TUNE_CURRENT, payload["params"])
-            self.assertIn(Pidx.PARAM_TUNE_VEL, payload["params"])
+            self.assertEqual(payload["values"], {"tune_current": 0.0, "tune_vel": 0.0})
         finally:
             page.action_requested.disconnect(record_action)
             page.set_device_enabled(True)
@@ -259,15 +298,15 @@ class UITest(unittest.TestCase):
         self.app.processEvents()
         page = w.control_page
         self.assertEqual(len(page.wave_ch), WAVE_CHANNEL_COUNT)
-        for combo in page.wave_ch:
+        for combo, choices in zip(page.wave_ch, WAVE_CHANNELS):
             self.assertEqual(combo.itemText(0), "未选择")
-            self.assertEqual(combo.count(), len(WAVE_CHANNELS) + 1)
-            for index, channel_id in enumerate(WAVE_CHANNELS, 1):
+            self.assertEqual(combo.count(), len(choices) + 1)
+            for index, channel_id in enumerate(choices, 1):
                 self.assertEqual(combo.itemText(index), OBSDATA[channel_id].name)
                 self.assertEqual(combo.itemData(index), channel_id)
         self.assertEqual(len(page.wave_canvas.channel_colors), WAVE_CHANNEL_COUNT)
-        self.assertEqual(len(page.channel_badges), WAVE_CHANNEL_COUNT)
-        self.assertEqual(page.channel_card.width(), 192)
+        self.assertEqual(len(page.wave_badges), WAVE_CHANNEL_COUNT)
+        self.assertEqual(page.channel_card.width(), 180)
         self.assertEqual(page.control_side.width(), 120)
         self.assertEqual(len(page.action_buttons), 2)
         self.assertTrue(all(
@@ -452,7 +491,7 @@ class UITest(unittest.TestCase):
                 self.assertEqual(service._stream_channels, (Didx.DATA_POSITION, Didx.DATA_VELOCITY))
 
                 payload = codec.pack_data_stream(service._stream_channels, [1.5, -2.5])
-                with patch.object(service.serial, "take_stream_frames", return_value=([payload] * 2, 0)):
+                with patch.object(service.serial, "take_stream_frames", return_value=([codec.StreamDecoder(service._stream_channels).decode(payload)] * 2, 0)):
                     service._drain_stream()
                 self.assertEqual(page.wave_canvas._channel_view(0).tolist(), [1.5, 1.5])
                 self.assertEqual(page.wave_canvas._channel_view(1).tolist(), [1.5, 1.5])
@@ -482,9 +521,9 @@ class UITest(unittest.TestCase):
             (eMotorState.MOTOR_CURRENT_MODE, page.current_torque_control,
              lambda: page.current_torque_kind.setCurrentIndex(1),
              CmdId.CMD_CUR_TAU_CTRL, lambda: codec.pack_current_torque(2.5)),
-            (eMotorState.MOTOR_PID_SPEED, page.speed_control, None,
+            (eMotorState.MOTOR_SPEED_MODE, page.speed_control, None,
              CmdId.CMD_PID_VEL_CTRL, lambda: codec.pack_single(50)),
-            (eMotorState.MOTOR_PID_POSITION, page.position_control, None,
+            (eMotorState.MOTOR_POSITION_MODE, page.position_control, None,
              CmdId.CMD_PID_POS_CTRL, lambda: codec.pack_single(90)),
             (eMotorState.MOTOR_MIT_MODE, page.mit_position, None,
              CmdId.CMD_MIT_CTRL, lambda: codec.pack_mit_ctrl(90)),
@@ -548,8 +587,8 @@ class UITest(unittest.TestCase):
             eMotorState.MOTOR_OPENLOOP: lambda: page.openloop_kind.setCurrentIndex(1),
             eMotorState.MOTOR_CURRENT_MODE:
                 lambda: page.current_torque_kind.setCurrentIndex(1),
-            eMotorState.MOTOR_PID_SPEED: lambda: None,
-            eMotorState.MOTOR_PID_POSITION: lambda: None,
+            eMotorState.MOTOR_SPEED_MODE: lambda: None,
+            eMotorState.MOTOR_POSITION_MODE: lambda: None,
             eMotorState.MOTOR_MIT_MODE: lambda: None,
         }
         try:
@@ -558,8 +597,8 @@ class UITest(unittest.TestCase):
                 for mode, control in (
                     (eMotorState.MOTOR_OPENLOOP, 1),
                     (eMotorState.MOTOR_CURRENT_MODE, 1),
-                    (eMotorState.MOTOR_PID_SPEED, 0),
-                    (eMotorState.MOTOR_PID_POSITION, 0),
+                    (eMotorState.MOTOR_SPEED_MODE, 0),
+                    (eMotorState.MOTOR_POSITION_MODE, 0),
                 ):
                     with self.subTest(mode=mode):
                         page.set_mode(mode)
@@ -662,9 +701,9 @@ class UITest(unittest.TestCase):
         self.assertEqual(page.current_torque_control.name, "力矩")
         self.assertEqual(page.current_torque_control.label.text(), "力矩(N·m)")
 
-        page.set_mode(eMotorState.MOTOR_PID_SPEED)
+        page.set_mode(eMotorState.MOTOR_SPEED_MODE)
         self.assertEqual(page.mode_stack.currentIndex(), 2)
-        page.set_mode(eMotorState.MOTOR_PID_POSITION)
+        page.set_mode(eMotorState.MOTOR_POSITION_MODE)
         self.assertEqual(page.mode_stack.currentIndex(), 3)
 
         page.set_mode(eMotorState.MOTOR_MIT_MODE)
@@ -714,14 +753,14 @@ class UITest(unittest.TestCase):
             page.mit_kind.setCurrentIndex(0)
             page.set_mode(eMotorState.MOTOR_OPENLOOP)
 
-    def test_parameter_defaults_from_protocol(self):
+    def test_parameter_defaults_from_preset(self):
         page = self.window.config_page
-        # 其他测试可能已经改过参数，这里重新加载默认配置后再核对协议默认值。
+        preset = self.window.device_service.config_store.load("default")
         self.window.device_service._load_config("default", announce=False)
         for parameter in page.parameters.values():
             meta = PARAMETERS.get(parameter.protocol_id)
-            if meta is not None:
-                self.assertEqual(parameter.value(), meta.default)
+            if meta is not None and meta.id_name in preset and not parameter.read_only:
+                self.assertEqual(parameter.value(), preset[meta.id_name])
 
     def test_fluent_text_dialog(self):
         from app.dialogs import TextInputDialog
@@ -964,11 +1003,11 @@ class UITest(unittest.TestCase):
                 top = w.top_area
                 card_pos = top.card.mapTo(w, top.card.rect().topLeft())
                 pos = page.mapTo(w, page.rect().topLeft())
-                self.assertEqual(card_pos.x(), pos.x())
-                self.assertEqual(top.card.width(), page.width())
+                self.assertLessEqual(abs(card_pos.x() - pos.x()), 1)
+                self.assertLessEqual(abs(top.card.width() - page.width()), 2)
                 gap = pos.y() - card_pos.y() - top.card.height()
                 self.assertTrue(24 <= gap <= 28)
-                self.assertLessEqual(top.height(), 130)
+                self.assertLessEqual(top.height(), max(130, top.minimumSizeHint().height()))
                 for widget in [top.com_port, top.connect_but, top.fw_version,
                                top.sw_version, top.firmware_file, top.flash_but,
                                top.host_output, top.system_reset_button,

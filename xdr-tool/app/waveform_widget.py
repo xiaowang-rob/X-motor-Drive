@@ -75,6 +75,10 @@ class WaveformWidget(QWidget):
             for index in range(CHANNEL_COUNT)
         ]
 
+        for curve in self.curves:
+            curve.setClipToView(True)
+            curve.setDownsampling(auto=True, method="peak")
+
         # 末端值标签 - 共用字体
         label_font = QFont()
         label_font.setPointSize(11)
@@ -317,12 +321,13 @@ class WaveformWidget(QWidget):
             x_data = self._x_axis[: len(y_data)]
             # connect="finite"：对齐用的 NaN 前导不画线，曲线从首个有效点开始。
             self.curves[row].setData(x_data, y_data, connect="finite")
-            valid = np.nonzero(np.isfinite(y_data))[0]
-            if valid.size == 0:
-                self.value_labels[row].setVisible(False)
-                continue
-
-            last_x = int(valid[-1])
+            last_x = len(y_data) - 1
+            if not np.isfinite(y_data[last_x]):
+                valid = np.flatnonzero(np.isfinite(y_data))
+                if not valid.size:
+                    self.value_labels[row].setVisible(False)
+                    continue
+                last_x = int(valid[-1])
             last_y = float(y_data[last_x])
             self.value_labels[row].setText(f"{last_y:.3f}")
             self.value_labels[row].setPos(last_x - 8, last_y)

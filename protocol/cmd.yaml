@@ -210,7 +210,7 @@ commands:
         }
   - id_name: CMD_DATA_STREAM_SET
     id: "0xC9"
-    comment: 示波数据流订阅，最多 5 路
+    comment: 示波数据流订阅，XDr-S 最多 3 路，ids 后可追加 0xA1 请求带序号和时间的上报
     request:
       - { name: count, type: FLD_U8, size: 1, offset: 0 }
       - name: ids
@@ -414,7 +414,7 @@ commands:
       - { name: text, type: STRING, encoding: utf-8, size: null, offset: 0 }
   - id_name: CMD_DATA_STREAM
     id: "0xCA"
-    comment: 示波数据流主动上报；由订阅决定内容
+    comment: 示波数据流主动上报；0xA1 扩展订阅在 values 后追加小端 u32 序号及 u32 发送调度毫秒计数
     kind: event
     request: []
     response:

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import debug_cli
 from debug_cli import Session, rpc
@@ -43,8 +44,9 @@ class FakeFirmware:
             raise IOError("仿真设备掉线")
         with self.lock:
             now = time.monotonic()
-            if self.stream_ids and now - self.last_stream >= 0.001:
-                self.last_stream = now
+            # Simulated 1 kHz device clock is independent of Windows sleep granularity.
+            while self.stream_ids and now - self.last_stream >= 0.001:
+                self.last_stream += 0.001
                 self.stream_value += 0.01
                 values = [self.stream_value + i for i in range(len(self.stream_ids))]
                 self._send(CmdId.CMD_DATA_STREAM,
@@ -78,6 +80,10 @@ class FakeFirmware:
             self._send(cmd, codec.pack_value(meta, meta.id * 0.25))
         elif cmd == CmdId.CMD_DATA_STREAM_SET:
             count = payload[0]
+            if len(payload) != count + 1:
+                self._send(cmd, bytes([FbId.FB_FAILURE]))
+                return
+            self.last_stream = time.monotonic()
             self.stream_ids = tuple(payload[1:1 + count])
             self._send(cmd, bytes([FbId.FB_EXECUTE]))
         elif cmd == CmdId.CMD_DISABLE:
@@ -120,6 +126,10 @@ class DebugCliTests(unittest.TestCase):
             self.firmwares.append(firmware)
             return FakeTransport(firmware)
 
+        discovery = patch.object(debug_cli, "scan_usb_devices", return_value=[
+            {"device": "usb:mock", "vid": 0x0483, "pid": 0x5760}])
+        discovery.start()
+        self.addCleanup(discovery.stop)
         self.session = Session(sock_path=self.sock, transport_factory=factory)
         self.thread = threading.Thread(target=self.session.serve, daemon=True)
         self.thread.start()

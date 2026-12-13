@@ -6,6 +6,9 @@
 """
 
 import json
+import os
+import tempfile
+from pathlib import PureWindowsPath
 from pathlib import Path
 
 from protocol import PARAMETERS
@@ -24,7 +27,14 @@ class ConfigStore:
         )
 
     def path(self, name):
-        return self.directory / f"{name}.json"
+        if (not name or name != name.strip() or name.endswith(".")
+                or any(c in '<>:"/\\|?*' or ord(c) < 32 for c in name)
+                or name.casefold() == "config" or PureWindowsPath(name).is_reserved()):
+            raise ValueError("配置名称无效或已保留")
+        path = self.directory / f"{name}.json"
+        if path.resolve().parent != self.directory.resolve() or path.is_symlink():
+            raise ValueError("配置路径无效")
+        return path
 
     def load(self, name):
         path = self.path(name)
@@ -47,13 +57,19 @@ class ConfigStore:
 
     def save(self, name, values):
         path = self.path(name)
-        path.write_text(
-            json.dumps({"params": dict(values)}, indent=4, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        data = json.dumps({"params": dict(values)}, indent=4, ensure_ascii=False, allow_nan=False)
+        tmp = tempfile.NamedTemporaryFile(dir=self.directory, delete=False, mode="w", encoding="utf-8")
+        try:
+            with tmp:
+                tmp.write(data + "\n")
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
         return path
 
     def delete(self, name):
-        if name == "default":
+        if name.casefold() == "default":
             raise ValueError("default 配置受保护，不能删除")
         self.path(name).unlink(missing_ok=True)
