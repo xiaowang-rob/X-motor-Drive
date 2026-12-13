@@ -387,6 +387,10 @@ class WaveformWidget(QWidget):
         logger.debug("波形启动")
 
     def pause(self):
+        # Freeze the most recent accepted batch even between two paint ticks.
+        if self._dirty_channels:
+            self._redraw(tuple(self._dirty_channels))
+            self._dirty_channels.clear()
         self.is_running = False
         logger.debug("波形暂停")
 

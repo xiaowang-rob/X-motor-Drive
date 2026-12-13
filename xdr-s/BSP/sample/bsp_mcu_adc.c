@@ -107,7 +107,10 @@ static bool vt_open(volatile uint16_t *adc_buf) {
 }
 
 static bool current_open(volatile uint16_t *adc_buf) {
-    // ADC1 的三通道序列、TIM1 TRGO 和过采样配置沿用 CubeMX。
+    // 保持 U/V/W 单次顺序采样，覆盖旧 CubeMX 初始化中的 16 倍过采样。
+    LL_ADC_SetOverSamplingScope(CUR_ADC, LL_ADC_OVS_DISABLE);
+    if (LL_ADC_GetOverSamplingScope(CUR_ADC) != LL_ADC_OVS_DISABLE)
+        return false;
     if (!adc_enable(CUR_ADC))
         return false;
     LL_DMA_DisableChannel(CUR_ADC_DMA, CUR_ADC_DMA_CH);

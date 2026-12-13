@@ -341,6 +341,28 @@ class UITest(unittest.TestCase):
             page.action_requested.disconnect(record_action)
             page.set_device_enabled(True)
 
+    def test_pause_freezes_same_three_phase_frame(self):
+        page = ControlPage()
+        try:
+            for combo in page.wave_ch:
+                combo.setCurrentIndex(1)
+            page._start_all_waves()
+            for row, value in enumerate((-0.181, -4.503, 4.684)):
+                page.add_wave_batch([row], [value])
+            page.wave_canvas.update_plot()
+            latest = (0.005, -4.463, 4.458)
+            for row, value in enumerate(latest):
+                page.add_wave_batch([row], [value])
+            page._pause_all_waves()
+            page.add_wave_batch([2], [-2.5])
+            page._refresh_wave_values()
+            for row, value in enumerate(latest):
+                self.assertEqual(page.wave_canvas._display[row][-1], value)
+                self.assertEqual(page.wave_values[row].text(), f"{value:.3f}")
+                self.assertEqual(page.wave_canvas.value_labels[row].toPlainText(), f"{value:.3f}")
+        finally:
+            page.deleteLater()
+
     def test_wave_channel_change_resubscribes(self):
         page = ControlPage()
         requests = []

@@ -645,6 +645,7 @@ class ControlPage(ContentPage):
             self.action_requested.emit("wave_start", {"channels": channels})
         else:
             self.wave_canvas.pause()
+            self._refresh_wave_values()
             self.action_requested.emit("wave_stop", None)
 
     def _toggle_wave_row(self, row):
@@ -711,6 +712,8 @@ class ControlPage(ContentPage):
 
     def add_wave_data(self, rows, value):
         """rows 为单个行号或行号集合：同一信号可以同时显示在多行。"""
+        if not self.wave_canvas.is_running:
+            return
         self.wave_canvas.add_waveform_data(rows, value)
         # 界面读数走 10Hz 定时器刷新，这里只记录最新值，避免 1kHz 刷控件。
         if isinstance(rows, int):
@@ -720,6 +723,8 @@ class ControlPage(ContentPage):
                 self._latest_values[row] = float(value)
 
     def add_wave_batch(self, rows, values):
+        if not self.wave_canvas.is_running or not len(values):
+            return
         self.wave_canvas.add_waveform_data(rows, values)
         for row in rows:
             self._latest_values[row] = values[-1]
