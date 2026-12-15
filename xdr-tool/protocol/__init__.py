@@ -71,16 +71,16 @@ class Pidx:
     PARAM_UNDERVOLTAGE_THRESHOLD = 66  # 欠压阈值
     PARAM_OVERVOLTAGE_THRESHOLD = 67  # 过压阈值
     PARAM_OVERTEMP_THRESHOLD = 68  # 过温阈值
-    PARAM_PRO_TOLERANCE = 69  # 保护超限容忍度
-    PARAM_PRO_TOLERANCE_TIME_MS = 70  # 保护超限容忍时间
     PARAM_CAN_RATE = 71  # CAN速率
     PARAM_CAN_ID = 72  # CAN ID
     PARAM_CAN_MODE = 73  # CAN模式
     PARAM_FW_DUTY_THRESHOLD = 74  # 弱磁触发阈值
     PARAM_FW_CURRENT_RATIO = 75  # 弱磁电流上限比例
+    PARAM_CURRENT_FEEDFORWARD = 76  # 电流环前馈
+    PARAM_MOTOR_MAX_CURRENT = 77  # 电机最大电流
     PARAM_ALL = 255  # 全部参数；写入时仅发送此 ID 表示应用全部已写入参数，重置时表示全部重置，不携带 value
-    NUM_OF_PARAM = 76  # PARAM总数
-PARAM_NUM = 76
+    NUM_OF_PARAM = 78  # PARAM总数
+PARAM_NUM = 78
 
 class Didx:
     DATA_CURRENT_U = 1  # U相电流
@@ -104,13 +104,42 @@ class Didx:
     DATA_VBUS = 19  # 母线电压
     DATA_DRIVER_TEMP = 20  # 驱动温度
     DATA_THETA_ELEC_REF = 21  # 开环指令电角度
-    NUM_OF_DATA = 22  # DATA总数
-DATA_NUM = 22
+    DATA_CTRL_MAX_US = 22  # 控制耗时峰值
+    DATA_PEAK_MAX_US = 23  # 顶点至控制完成
+    DATA_VALLEY_MAX_US = 24  # 谷点至选相完成
+    DATA_VOLTAGE_D = 25  # D轴电压
+    DATA_VOLTAGE_Q = 26  # Q轴电压
+    DATA_VOLTAGE_USE = 27  # 电压利用率
+    DATA_CURRENT_SATURATED = 28  # 电流环饱和
+    DATA_ADC1_RAW = 29  # ADC1原始值
+    DATA_ADC2_RAW = 30  # ADC2原始值
+    DATA_ZERO_W1 = 31  # W相 ADC1 零点
+    DATA_ZERO_V1 = 32  # V相 ADC1 零点
+    DATA_ZERO_U2 = 33  # U相 ADC2 零点
+    DATA_ZERO_V2 = 34  # V相 ADC2 零点
+    DATA_SAMPLE_PAIR = 35  # 采样相组
+    DATA_SAMPLE_ERRORS = 36  # 采样异常计数
+    DATA_ZERO_NOISE = 37  # 零点噪声峰峰值
+    DATA_LIMIT_FLAGS = 38  # 限幅状态
+    DATA_ENC_RAW_ANGLE = 39  # 编码器原始角
+    DATA_ENC_PLL_ANGLE = 40  # PLL机械角
+    DATA_ENC_ERROR = 41  # PLL角度残差
+    DATA_ENC_INTERVAL_US = 42  # 编码器采样间隔
+    DATA_ENC_ERRORS = 43  # 编码器通信错误计数
+    DATA_ENC_AGE_US = 44  # 编码器样本年龄
+    DATA_SLOT_MOTION_US = 45  # 运动规划时隙最大耗时
+    DATA_SLOT_MEASURE_US = 46  # 测量时隙最大耗时
+    DATA_SLOT_CONFIG_US = 47  # 配置时隙最大耗时
+    DATA_SLOT_POSITION_US = 48  # 位置时隙最大耗时
+    DATA_SLOT_VELOCITY_US = 49  # 速度时隙最大耗时
+    DATA_SLOT_FAST_US = 50  # 纯快环时隙最大耗时
+    NUM_OF_DATA = 51  # DATA总数
+DATA_NUM = 51
 
 class CmdId:
     CMD_CONNECT = 240  # 设置连接状态并返回应用版本和支持的硬件版本范围
-    CMD_HEARTBEAT = 251  # 心跳状态与示波独立；空请求返回基础字段，单字节 0x01 请求追加三个 f32（电流 A、占空比 0~1、额定电流 A）
-    CMD_CORE_NRST = 253  # 核心复位
+    CMD_HEARTBEAT = 251  # 心跳状态与示波独立；空请求返回基础字段，单字节 0x01 请求追加三个 f32（电流 A、占空比 0~1、额定电流 A）；0x02 再追加限幅位图 u8（电流 1、速度 2、位置 4）
+    CMD_CORE_NRST = 253  # 清除错误，保持电机释放
     CMD_SYSTEM_RESET = 252  # 系统复位
     CMD_RL_TUNNING = 225  # RL校准
     CMD_PSIF_TUNNING = 226  # Psif校准
@@ -136,6 +165,7 @@ class CmdId:
     CMD_SET_LIMIT_POS = 190  # 以当前位置设置极限位置
     CMD_ASK_DEVICE_MESSAGE = 168  # 查询设备信息
     CMD_DATA_STREAM = 202  # 示波数据流主动上报；0xA1 扩展订阅在 values 后追加小端 u32 序号及 u32 发送调度毫秒计数
+    CMD_FAULT_LOG = 203  # 首次故障锁存时上报现场文本
 
 class eUartFrame:
     UART_PACKET_HEAD = 129  # 包头
@@ -237,6 +267,13 @@ class eCanMode:
 
 CanMode = eCanMode
 
+class eCurrentFeedforward:
+    CURRENT_FF_OFF = 0  # 关闭
+    CURRENT_FF_L = 1  # 电感解耦
+    CURRENT_FF_FLUX = 2  # 电感解耦和反电势
+
+CurrentFeedforward = eCurrentFeedforward
+
 class eMotorState:
     MOTOR_IDLE = 0  # 释放
     MOTOR_STARTING = 1  # 启动中
@@ -259,6 +296,7 @@ class eFault:
     FAULT_POSITION_LIMIT = 16  # 位置超限
     FAULT_BUSCOM_RUN = 17  # 总线通讯异常
     FAULT_OBS_RUN = 18  # 观测器运行异常
+    FAULT_CURRENT_SAMPLE = 19  # 电流采样异常
 
 Fault = eFault
 
@@ -288,11 +326,11 @@ PARAMETERS = {
     11: ProtocolField(11, 'PARAM_MOTOR_B', 'motor_b', '粘滞摩擦系数(B)', 'N·m·s/rad', 'FLD_F32', 0.0, None),
     12: ProtocolField(12, 'PARAM_CLBW_COEF', 'clbw_coef', '电流环带宽系数', '0~1', 'FLD_F32', 0.5, None),
     13: ProtocolField(13, 'PARAM_DCLBW', 'dclbw', 'd轴电流环带宽', 'rad/s', 'FLD_F32', 0.0, None),
-    14: ProtocolField(14, 'PARAM_DCLKP', 'dclkp', 'd轴电流环Kp', 'A/V', 'FLD_F32', 0.0, None),
-    15: ProtocolField(15, 'PARAM_DCLKI', 'dclki', 'd轴电流环Ki', 'A/(V·s)', 'FLD_F32', 0.0, None),
+    14: ProtocolField(14, 'PARAM_DCLKP', 'dclkp', 'd轴电流环Kp', 'V/A', 'FLD_F32', 0.0, None),
+    15: ProtocolField(15, 'PARAM_DCLKI', 'dclki', 'd轴电流环Ki', 'V/(A·s)', 'FLD_F32', 0.0, None),
     16: ProtocolField(16, 'PARAM_QCLBW', 'qclbw', 'q轴电流环带宽', 'rad/s', 'FLD_F32', 0.0, None),
-    17: ProtocolField(17, 'PARAM_QCLKP', 'qclkp', 'q轴电流环Kp', 'A/V', 'FLD_F32', 0.0, None),
-    18: ProtocolField(18, 'PARAM_QCLKI', 'qclki', 'q轴电流环Ki', 'A/(V·s)', 'FLD_F32', 0.0, None),
+    17: ProtocolField(17, 'PARAM_QCLKP', 'qclkp', 'q轴电流环Kp', 'V/A', 'FLD_F32', 0.0, None),
+    18: ProtocolField(18, 'PARAM_QCLKI', 'qclki', 'q轴电流环Ki', 'V/(A·s)', 'FLD_F32', 0.0, None),
     19: ProtocolField(19, 'PARAM_CFALPHA', 'cfalpha', '电流滤波系数', '0~1', 'FLD_F32', 0.5, None),
     20: ProtocolField(20, 'PARAM_SENSORLESS', 'sensorless', '无感观测', '', 'FLD_U8', 0, [('禁用', 0), ('HFI+SMO', 1)]),
     21: ProtocolField(21, 'PARAM_ROTOR_ENC', 'rotor_enc', '转子编码器', '', 'FLD_U8', 3, [('禁用', 0), ('内置编码器', 1), ('SPI编码器', 3), ('ABI编码器', 4), ('SIN/COS编码器', 5)]),
@@ -329,16 +367,16 @@ PARAMETERS = {
     60: ProtocolField(60, 'PARAM_FWLKI', 'fwlki', '弱磁Ki', '', 'FLD_F32', 0.0, None),
     62: ProtocolField(62, 'PARAM_ACCELERATION_LIMIT', 'acceleration_limit', '加速度限制', 'rad/s²', 'FLD_F32', 0.0, None),
     63: ProtocolField(63, 'PARAM_DECELERATION_LIMIT', 'deceleration_limit', '减速度限制', 'rad/s²', 'FLD_F32', 0.0, None),
-    66: ProtocolField(66, 'PARAM_UNDERVOLTAGE_THRESHOLD', 'undervoltage_threshold', '欠压阈值', 'V', 'FLD_F32', 20, None),
-    67: ProtocolField(67, 'PARAM_OVERVOLTAGE_THRESHOLD', 'overvoltage_threshold', '过压阈值', 'V', 'FLD_F32', 26, None),
+    66: ProtocolField(66, 'PARAM_UNDERVOLTAGE_THRESHOLD', 'undervoltage_threshold', '欠压阈值', 'V', 'FLD_F32', 12.0, None),
+    67: ProtocolField(67, 'PARAM_OVERVOLTAGE_THRESHOLD', 'overvoltage_threshold', '过压阈值', 'V', 'FLD_F32', 25.2, None),
     68: ProtocolField(68, 'PARAM_OVERTEMP_THRESHOLD', 'overtemp_threshold', '过温阈值', '℃', 'FLD_F32', 80, None),
-    69: ProtocolField(69, 'PARAM_PRO_TOLERANCE', 'pro_tolerance', '保护超限容忍度', '0~1', 'FLD_F32', 0.1, None),
-    70: ProtocolField(70, 'PARAM_PRO_TOLERANCE_TIME_MS', 'pro_tolerance_time_ms', '保护超限容忍时间', 'ms', 'FLD_F32', 1, None),
     71: ProtocolField(71, 'PARAM_CAN_RATE', 'can_rate', 'CAN速率', '', 'FLD_U8', 0, [('1Mbps', 0), ('500Kbps', 1)]),
     72: ProtocolField(72, 'PARAM_CAN_ID', 'can_id', 'CAN ID', '', 'FLD_U32', 1, None),
     73: ProtocolField(73, 'PARAM_CAN_MODE', 'can_mode', 'CAN模式', '', 'FLD_U8', 0, [('静默模式', 0), ('响应模式', 1)]),
     74: ProtocolField(74, 'PARAM_FW_DUTY_THRESHOLD', 'fw_duty_threshold', '弱磁触发阈值', '0~1', 'FLD_F32', 0.95, None),
     75: ProtocolField(75, 'PARAM_FW_CURRENT_RATIO', 'fw_current_ratio', '弱磁电流上限比例', '0~1', 'FLD_F32', 1.0, None),
+    76: ProtocolField(76, 'PARAM_CURRENT_FEEDFORWARD', 'current_feedforward', '电流环前馈', '', 'FLD_U8', 0, [('关闭', 0), ('电感解耦', 1), ('电感解耦和反电势', 2)]),
+    77: ProtocolField(77, 'PARAM_MOTOR_MAX_CURRENT', 'motor_max_current', '电机最大电流', 'A', 'FLD_F32', 3.3, None),
 }
 PARAM_BY_NAME = {field.id_name: field for field in PARAMETERS.values()}
 
@@ -360,10 +398,39 @@ OBSDATA = {
     15: ProtocolField(15, 'DATA_POSITION', 'position', '位置', 'rad', 'FLD_F32', 0.0, None),
     16: ProtocolField(16, 'DATA_POSITION_REF', 'position_ref', '位置参考', 'rad', 'FLD_F32', 0.0, None),
     17: ProtocolField(17, 'DATA_MOTOR_STATE', 'motor_state', '电机状态', '', 'FLD_U8', 0, [('释放', 0), ('启动中', 1), ('开环模式', 2), ('电流模式', 3), ('速度模式', 4), ('位置模式', 5), ('MIT模式', 6)]),
-    18: ProtocolField(18, 'DATA_FAULT', 'fault', '故障', '', 'FLD_U8', 0, [('NONE', 0), ('电机堵转', 9), ('过电压', 11), ('低电压', 12), ('过电流', 13), ('过温', 14), ('超速', 15), ('位置超限', 16), ('总线通讯异常', 17), ('观测器运行异常', 18)]),
+    18: ProtocolField(18, 'DATA_FAULT', 'fault', '故障', '', 'FLD_U8', 0, [('NONE', 0), ('电机堵转', 9), ('过电压', 11), ('低电压', 12), ('过电流', 13), ('过温', 14), ('超速', 15), ('位置超限', 16), ('总线通讯异常', 17), ('观测器运行异常', 18), ('电流采样异常', 19)]),
     19: ProtocolField(19, 'DATA_VBUS', 'vbus', '母线电压', 'V', 'FLD_F32', 0.0, None),
     20: ProtocolField(20, 'DATA_DRIVER_TEMP', 'driver_temp', '驱动温度', '°C', 'FLD_F32', 0.0, None),
     21: ProtocolField(21, 'DATA_THETA_ELEC_REF', 'theta_elec_ref', '开环指令电角度', 'rad', 'FLD_F32', 0.0, None),
+    22: ProtocolField(22, 'DATA_CTRL_MAX_US', 'ctrl_max_us', '控制耗时峰值', 'μs', 'FLD_F32', 0.0, None),
+    23: ProtocolField(23, 'DATA_PEAK_MAX_US', 'peak_max_us', '顶点至控制完成', 'μs', 'FLD_F32', 0.0, None),
+    24: ProtocolField(24, 'DATA_VALLEY_MAX_US', 'valley_max_us', '谷点至选相完成', 'μs', 'FLD_F32', 0.0, None),
+    25: ProtocolField(25, 'DATA_VOLTAGE_D', 'voltage_d', 'D轴电压', 'V', 'FLD_F32', 0.0, None),
+    26: ProtocolField(26, 'DATA_VOLTAGE_Q', 'voltage_q', 'Q轴电压', 'V', 'FLD_F32', 0.0, None),
+    27: ProtocolField(27, 'DATA_VOLTAGE_USE', 'voltage_use', '电压利用率', '%', 'FLD_F32', 0.0, None),
+    28: ProtocolField(28, 'DATA_CURRENT_SATURATED', 'current_saturated', '电流环饱和', '', 'FLD_F32', 0.0, None),
+    29: ProtocolField(29, 'DATA_ADC1_RAW', 'adc1_raw', 'ADC1原始值', '', 'FLD_F32', 0.0, None),
+    30: ProtocolField(30, 'DATA_ADC2_RAW', 'adc2_raw', 'ADC2原始值', '', 'FLD_F32', 0.0, None),
+    31: ProtocolField(31, 'DATA_ZERO_W1', 'zero_w1', 'W相 ADC1 零点', '', 'FLD_F32', 0.0, None),
+    32: ProtocolField(32, 'DATA_ZERO_V1', 'zero_v1', 'V相 ADC1 零点', '', 'FLD_F32', 0.0, None),
+    33: ProtocolField(33, 'DATA_ZERO_U2', 'zero_u2', 'U相 ADC2 零点', '', 'FLD_F32', 0.0, None),
+    34: ProtocolField(34, 'DATA_ZERO_V2', 'zero_v2', 'V相 ADC2 零点', '', 'FLD_F32', 0.0, None),
+    35: ProtocolField(35, 'DATA_SAMPLE_PAIR', 'sample_pair', '采样相组', '', 'FLD_F32', 0.0, None),
+    36: ProtocolField(36, 'DATA_SAMPLE_ERRORS', 'sample_errors', '采样异常计数', '', 'FLD_F32', 0.0, None),
+    37: ProtocolField(37, 'DATA_ZERO_NOISE', 'zero_noise', '零点噪声峰峰值', '', 'FLD_F32', 0.0, None),
+    38: ProtocolField(38, 'DATA_LIMIT_FLAGS', 'limit_flags', '限幅状态', '', 'FLD_F32', 0.0, None),
+    39: ProtocolField(39, 'DATA_ENC_RAW_ANGLE', 'enc_raw_angle', '编码器原始角', 'rad', 'FLD_F32', 0.0, None),
+    40: ProtocolField(40, 'DATA_ENC_PLL_ANGLE', 'enc_pll_angle', 'PLL机械角', 'rad', 'FLD_F32', 0.0, None),
+    41: ProtocolField(41, 'DATA_ENC_ERROR', 'enc_error', 'PLL角度残差', 'rad', 'FLD_F32', 0.0, None),
+    42: ProtocolField(42, 'DATA_ENC_INTERVAL_US', 'enc_interval_us', '编码器采样间隔', 'us', 'FLD_F32', 0.0, None),
+    43: ProtocolField(43, 'DATA_ENC_ERRORS', 'enc_errors', '编码器通信错误计数', '', 'FLD_F32', 0.0, None),
+    44: ProtocolField(44, 'DATA_ENC_AGE_US', 'enc_age_us', '编码器样本年龄', 'us', 'FLD_F32', 0.0, None),
+    45: ProtocolField(45, 'DATA_SLOT_MOTION_US', 'slot_motion_us', '运动规划时隙最大耗时', 'us', 'FLD_F32', 0.0, None),
+    46: ProtocolField(46, 'DATA_SLOT_MEASURE_US', 'slot_measure_us', '测量时隙最大耗时', 'us', 'FLD_F32', 0.0, None),
+    47: ProtocolField(47, 'DATA_SLOT_CONFIG_US', 'slot_config_us', '配置时隙最大耗时', 'us', 'FLD_F32', 0.0, None),
+    48: ProtocolField(48, 'DATA_SLOT_POSITION_US', 'slot_position_us', '位置时隙最大耗时', 'us', 'FLD_F32', 0.0, None),
+    49: ProtocolField(49, 'DATA_SLOT_VELOCITY_US', 'slot_velocity_us', '速度时隙最大耗时', 'us', 'FLD_F32', 0.0, None),
+    50: ProtocolField(50, 'DATA_SLOT_FAST_US', 'slot_fast_us', '纯快环时隙最大耗时', 'us', 'FLD_F32', 0.0, None),
 }
 OBS_BY_NAME = {field.id_name: field for field in OBSDATA.values()}
 

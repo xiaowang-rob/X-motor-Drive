@@ -1,13 +1,23 @@
 #include "mc_config.h"
 
 #include <stddef.h>
+#include <math.h>
 
 tMotorTiming mc_timing_default(float dt) {
-    return (tMotorTiming){.dt = dt, .medium_div = 10u};
+    return (tMotorTiming){.dt = dt, .modulation_limit = 1.0f, .medium_div = 10u};
 }
 
 bool mc_config_valid(const tParameter *p, const tMotorTiming *t) {
-    if (t->dt <= 0.0f || t->medium_div < MC_MEDIUM_MIN_DIV)
+    if (!(p->dclbw >= 0 && p->qclbw >= 0) || !isfinite(p->dclbw) || !isfinite(p->qclbw))
+        return false;
+    if (!(t->modulation_limit > 0 && t->modulation_limit <= 1) ||
+        p->current_feedforward > CURRENT_FF_FLUX ||
+        (p->current_feedforward && (!(p->motor_ld > 0) || !(p->motor_lq > 0) ||
+            !isfinite(p->motor_ld) || !isfinite(p->motor_lq))) ||
+        (p->current_feedforward == CURRENT_FF_FLUX &&
+            (!(p->motor_psif > 0) || !isfinite(p->motor_psif))))
+        return false;
+    if (!isfinite(t->dt) || t->dt <= 0.0f || t->medium_div < MC_MEDIUM_MIN_DIV)
         return false;
     const float nonnegative[] = {
         p->dclkp, p->dclki, p->qclkp, p->qclki, p->vlkp, p->vlki,
@@ -17,12 +27,14 @@ bool mc_config_valid(const tParameter *p, const tMotorTiming *t) {
         p->acceleration_limit, p->deceleration_limit
     };
     for (size_t i = 0; i < sizeof(nonnegative) / sizeof(nonnegative[0]); ++i)
-        if (nonnegative[i] < 0.0f)
+        if (!isfinite(nonnegative[i]) || nonnegative[i] < 0.0f)
             return false;
     if (!p->motor_polepairs || p->motor_type > MOTOR_BLDC ||
-        p->motor_rated_current <= 0.0f ||
+        !isfinite(p->motor_rated_current) || p->motor_rated_current <= 0.0f ||
+        !isfinite(p->pos_min_limit) || !isfinite(p->pos_max_limit) ||
+        !isfinite(p->plalpha) || !isfinite(p->velocity_limit) ||
         p->velocity_limit <= 0.0f ||
-        p->cfalpha < 0.0f || p->cfalpha > 1.0f ||
+        !(p->cfalpha >= 0.0f && p->cfalpha <= 1.0f) ||
         !(p->fw_duty_threshold >= 0.0f && p->fw_duty_threshold <= 1.0f) ||
         !(p->fw_current_ratio >= 0.0f && p->fw_current_ratio <= 1.0f) ||
         p->plalpha < 0.0f || p->plalpha > 1.0f ||

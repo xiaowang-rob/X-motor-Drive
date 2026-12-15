@@ -36,6 +36,9 @@ add_executable(${CMAKE_PROJECT_NAME})
 set_property(TARGET ${CMAKE_PROJECT_NAME} APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/STM32G474xx_FLASH.ld")
 
+set(XDR_CURRENT_OSR "16" CACHE STRING "Dual ADC oversampling (1, 8, 16)")
+add_compile_definitions(XDR_CURRENT_OSR=${XDR_CURRENT_OSR})
+
 option(XDR_PSIF_BENCH "Enable explicit USB Psif bench diagnostic" OFF)
 if(XDR_PSIF_BENCH)
     add_compile_definitions(XDR_PSIF_BENCH=1)

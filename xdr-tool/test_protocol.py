@@ -15,6 +15,11 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(codec.unpack_heartbeat(base + extension),
                          [1, 0, 24.0, 35, 0, 2.5, 0.375, 5.0])
 
+        self.assertEqual(codec.unpack_heartbeat(base + extension + b"\x05")[-1], 5)
+        self.assertNotIn(0x45, PARAMETERS)
+        self.assertNotIn(0x46, PARAMETERS)
+        self.assertEqual(Pidx.PARAM_MOTOR_MAX_CURRENT, 0x4D)
+
     def test_calibration_feedback_is_separate_from_runtime_faults(self):
         self.assertIsNone(codec.unpack_calibration_feedback(bytes([FbId.FB_EXECUTE, 0])))
         self.assertEqual(codec.unpack_calibration_feedback(bytes([
@@ -136,6 +141,12 @@ class PresetStorageTests(unittest.TestCase):
         from app.services.config_store import ConfigStore
         with TemporaryDirectory() as directory:
             store = ConfigStore(directory)
+            store.path("s5").write_text('{"params":{"PARAM_MOTOR_RATED_CURRENT":5,"PARAM_PRO_TOLERANCE":0.1,"PARAM_PRO_TOLERANCE_TIME_MS":2}}')
+            self.assertEqual(store.load("s5"), {"PARAM_MOTOR_RATED_CURRENT":5, "PARAM_MOTOR_MAX_CURRENT":5.5})
+            store.path("old").write_text('{"params":{"PARAM_DCLKP":0.12,"PARAM_MOTOR_RS":0.5}}')
+            self.assertEqual(store.load("old"), {"PARAM_DCLKP": 0.0, "PARAM_MOTOR_RS": 0.5})
+            store.save("new", {"PARAM_DCLKP": 0.12})
+            self.assertEqual(store.load("new")["PARAM_DCLKP"], 0.12)
             store.save("实验", {"a": 1})
             with patch("app.services.config_store.os.replace", side_effect=OSError):
                 with self.assertRaises(OSError):

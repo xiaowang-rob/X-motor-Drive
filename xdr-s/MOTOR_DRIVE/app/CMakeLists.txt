@@ -6,6 +6,8 @@ add_library(app OBJECT
         app_cmd.c
 )
 
+set_source_files_properties(app_main.c PROPERTIES COMPILE_OPTIONS "-O2")
+
 target_include_directories(app PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}"
 )

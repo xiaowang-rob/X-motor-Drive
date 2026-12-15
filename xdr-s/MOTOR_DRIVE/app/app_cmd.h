@@ -5,17 +5,16 @@
 #include "enc_manager.h"
 #include "obsdata.h"
 #include "parameters.h"
-#include "protection.h"
+#include "gate_drv.h"
+#include "mc_motor.h"
 
 typedef struct {
     tComm *comm;
     tEncManager *enc;
     tObsDataService *obs;
     tParamService *param;
-    tProtectionManager *protection;
+    tGateDrv *gate;
     tMotorCtrl *motor;
-    const bool *current_zero_ready;
-    const bool *motor_ready;
 } tAppCmdServices;
 
 void app_cmd_loop_task(const tAppCmdServices *services);

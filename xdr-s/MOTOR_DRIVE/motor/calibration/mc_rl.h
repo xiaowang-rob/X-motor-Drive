@@ -25,7 +25,10 @@ typedef struct {
     tTune_rl_ctx rl_ctx;
     float rl_vbus;
     bool diagnostic;
+    volatile bool solve_pending; // ISR freezes the completed measurement until main publishes the result
     bool apply_allowed;
+    uint32_t r_tail_ticks, l_tail_ticks;
+    float sample_sin, sample_cos; // Reference applied during the completed ADC frame
     float diagnostic_limit;
     float diagnostic_gain, diagnostic_peak;
     bool diagnostic_gain_locked;

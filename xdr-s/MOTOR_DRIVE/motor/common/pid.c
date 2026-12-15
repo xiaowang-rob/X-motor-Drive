@@ -11,12 +11,16 @@ void pi_reset(tPI *p) {
 }
 
 float pi_update(tPI *p, float ref, float fb) {
+    return pi_limited(p, ref, fb, false);
+}
+
+float pi_limited(tPI *p, float ref, float fb, bool hold) {
     float error = ref - fb;
     float next = MATH_CLAMP(p->integral + p->ki_dt * error,
                             p->minimum, p->maximum);
     float proportional = p->kp * error;
     float unsaturated = proportional + next;
-    if (!((unsaturated > p->maximum && error > 0.0f) ||
+    if (!hold && !((unsaturated > p->maximum && error > 0.0f) ||
           (unsaturated < p->minimum && error < 0.0f)))
         p->integral = next;
     p->output = MATH_CLAMP(proportional + p->integral,
@@ -42,6 +46,10 @@ void pid_reset(tPID *p) {
 }
 
 float pid_update(tPID *p, float ref, float fb) {
+    return pid_limited(p, ref, fb, false, 0.0f);
+}
+
+float pid_limited(tPID *p, float ref, float fb, bool hold, float feedforward) {
     float error = ref - fb;
     float derivative = p->seeded ? p->last_fb - fb : 0.0f;
     p->last_fb = fb;
@@ -49,10 +57,10 @@ float pid_update(tPID *p, float ref, float fb) {
     p->derivative += p->alpha * (derivative - p->derivative);
     float next = MATH_CLAMP(p->integral + p->ki_dt * error,
                             p->minimum, p->maximum);
-    float base = p->kp * error + p->kd_over_dt * p->derivative;
+    float base = feedforward + p->kp * error + p->kd_over_dt * p->derivative;
     /* 饱和方向的误差不继续积累，反向误差可立即解除饱和。 */
     float unsaturated = base + next;
-    if (!((unsaturated > p->maximum && error > 0.0f) ||
+    if (!hold && !((unsaturated > p->maximum && error > 0.0f) ||
           (unsaturated < p->minimum && error < 0.0f)))
         p->integral = next;
     unsaturated = base + p->integral;

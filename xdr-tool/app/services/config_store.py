@@ -45,19 +45,35 @@ class ConfigStore:
 
         # 兼容旧版按参数索引保存的列表格式
         if isinstance(params, list):
-            ordered = sorted(PARAMETERS.values(), key=lambda item: item.id)
+            # Positional presets predate the removal of protection slots 69/70.
+            ordered = sorted((p for p in PARAMETERS.values() if p.id < 0x4D), key=lambda item: item.id)
+            slot = next(i for i, p in enumerate(ordered) if p.id == 0x47)
+            old_margin = params[slot] if len(params) > slot else None
+            params = params[:slot] + params[slot+2:]
             params = {
                 meta.id_name: value
                 for meta, value in zip(ordered, params)
             }
+            if old_margin is not None:
+                params["PARAM_PRO_TOLERANCE"] = old_margin
 
         if not isinstance(params, dict):
             raise ValueError(f"配置文件格式错误：{path}")
+        margin = params.pop("PARAM_PRO_TOLERANCE", None)
+        params.pop("PARAM_PRO_TOLERANCE_TIME_MS", None)
+        if margin is not None and "PARAM_MOTOR_RATED_CURRENT" in params:
+            params.setdefault("PARAM_MOTOR_MAX_CURRENT",
+                              float(params["PARAM_MOTOR_RATED_CURRENT"]) * (1 + min(1, max(0.01, float(margin)))))
+        if not isinstance(raw, dict) or raw.get("current_pi_units") != "V":
+            # Old duty gains cannot be converted without the calibration voltage.
+            for key in ("PARAM_DCLKP", "PARAM_DCLKI", "PARAM_QCLKP", "PARAM_QCLKI"):
+                if key in params:
+                    params[key] = 0.0
         return params
 
     def save(self, name, values):
         path = self.path(name)
-        data = json.dumps({"params": dict(values)}, indent=4, ensure_ascii=False, allow_nan=False)
+        data = json.dumps({"current_pi_units": "V", "params": dict(values)}, indent=4, ensure_ascii=False, allow_nan=False)
         tmp = tempfile.NamedTemporaryFile(dir=self.directory, delete=False, mode="w", encoding="utf-8")
         try:
             with tmp:

@@ -201,12 +201,15 @@ def pack_heartbeat(status_values):
 
 
 def unpack_heartbeat(payload):
-    extended = len(payload) == 18
-    _length(payload, 18 if extended else 6)
+    extended = len(payload) in (18, 19)
+    if not extended:
+        _length(payload, 6)
     state, fault, vbus, driver_temp, motor_temp = struct.unpack_from("<BBHBB", payload)
     values = [state, fault, vbus / 256.0, driver_temp, motor_temp]
     if extended:
         values.extend(_finite(value) for value in struct.unpack_from("<fff", payload, 6))
+    if len(payload) == 19:
+        values.append(payload[18])
     return values
 
 

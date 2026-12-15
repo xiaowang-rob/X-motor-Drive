@@ -1,5 +1,7 @@
 #include "bsp_flash.h"
 #include "parameters.h"
+#include "crc.h"
+#include <stddef.h>
 
 #include <assert.h>
 #include <stdio.h>
@@ -68,6 +70,41 @@ static void test_storage(void) {
     assert(!storage_read(&storage, out, sizeof(out)));
 }
 
+static void test_legacy_current_gains(bool s5) {
+    tParamService param;
+    memset(flash, 0xFF, sizeof(flash));
+    assert(param_init(&param));
+    tParameter old = param.value;
+    old.dclkp = old.qclkp = 0.31f;
+    old.dclki = old.qclki = 4;
+    old.dclbw = old.qclbw = 500;
+    old.fw_current_ratio = 0.75f;
+    old.can_id = 712;
+    old.current_feedforward = CURRENT_FF_L;
+    uint8_t record[sizeof(tParameter)+8] = {0};
+    size_t prefix = offsetof(tParameter, can_rate);
+    size_t size = s5 ? offsetof(tParameter, motor_max_current) : offsetof(tParameter, current_feedforward);
+    float margin = 0.25f;
+    memcpy(record,&old,prefix);
+    memcpy(record+prefix,&margin,sizeof(margin));
+    memcpy(record+prefix+8,(const uint8_t *)&old+prefix,size-prefix);
+    struct { uint32_t reserved[2]; uint16_t size; uint32_t crc; } hdr = {
+        .size = size + 8
+    };
+    hdr.crc = crc32(record, hdr.size);
+    memcpy(flash, &hdr, sizeof(hdr));
+    memcpy(flash + sizeof(hdr), record, hdr.size);
+    assert(param_init(&param) && param.legacy_current_pi == !s5);
+    assert(param.value.can_id == 712 && param.value.motor_max_current == 3.75f);
+    assert(param.value.dclkp == (s5 ? 0.31f : 0.0f) && param.value.qclki == (s5 ? 4.0f : 0.0f));
+    assert(param.value.qclbw == 500 && param.value.fw_current_ratio == 0.75f);
+    assert(param.value.current_feedforward == (s5 ? CURRENT_FF_L : CURRENT_FF_OFF));
+    param.value.qclkp = 0.91f;
+    assert(param_save(&param));
+    assert(param_init(&param) && !param.legacy_current_pi);
+    assert(param.value.qclkp == 0.91f);
+}
+
 static void test_parameters(void) {
     tParamService param;
     memset(flash, 0xFF, sizeof(flash));
@@ -85,6 +122,9 @@ static void test_parameters(void) {
     param.value.fw_duty_threshold = default_duty;
     fail_write = true;
     assert(!param_save(&param));
+    param.value.fw_duty_threshold = saved_duty;
+    assert(!param_reset(&param));
+    assert(param.value.fw_duty_threshold == saved_duty);
     fail_write = false;
     assert(param_init(&param));
     assert(param.value.fw_duty_threshold == saved_duty);
@@ -96,6 +136,8 @@ static void test_parameters(void) {
 
 int main(void) {
     test_storage();
+    test_legacy_current_gains(false);
+    test_legacy_current_gains(true);
     test_parameters();
     puts("storage tests passed");
 }

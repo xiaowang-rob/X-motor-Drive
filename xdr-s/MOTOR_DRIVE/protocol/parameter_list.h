@@ -63,13 +63,13 @@ typedef enum
     PARAM_UNDERVOLTAGE_THRESHOLD = 0x42, /* 欠压阈值 */
     PARAM_OVERVOLTAGE_THRESHOLD = 0x43, /* 过压阈值 */
     PARAM_OVERTEMP_THRESHOLD = 0x44, /* 过温阈值 */
-    PARAM_PRO_TOLERANCE = 0x45, /* 保护超限容忍度 */
-    PARAM_PRO_TOLERANCE_TIME_MS = 0x46, /* 保护超限容忍时间 */
     PARAM_CAN_RATE = 0x47, /* CAN速率 */
     PARAM_CAN_ID = 0x48, /* CAN ID */
     PARAM_CAN_MODE = 0x49, /* CAN模式 */
     PARAM_FW_DUTY_THRESHOLD = 0x4A, /* 弱磁触发阈值 */
     PARAM_FW_CURRENT_RATIO = 0x4B, /* 弱磁电流上限比例 */
+    PARAM_CURRENT_FEEDFORWARD = 0x4C, /* 电流环前馈 */
+    PARAM_MOTOR_MAX_CURRENT = 0x4D, /* 电机最大电流 */
     PARAM_ALL = 0xFF, /* 全部参数；写入时仅发送此 ID 表示应用全部已写入参数，重置时表示全部重置，不携带 value */
 } eParameter;
 
@@ -133,6 +133,13 @@ typedef enum
     CAN_ANSWER = 1, /* 响应模式 */
 } eCanMode;
 
+typedef enum
+{
+    CURRENT_FF_OFF = 0, /* 关闭 */
+    CURRENT_FF_L = 1, /* 电感解耦 */
+    CURRENT_FF_FLUX = 2, /* 电感解耦和反电势 */
+} eCurrentFeedforward;
+
 typedef struct
 {
     uint8_t motor_type;
@@ -192,16 +199,16 @@ typedef struct
     float undervoltage_threshold;
     float overvoltage_threshold;
     float overtemp_threshold;
-    float pro_tolerance;
-    float pro_tolerance_time_ms;
     uint8_t can_rate;
     uint32_t can_id;
     uint8_t can_mode;
     float fw_duty_threshold;
     float fw_current_ratio;
+    uint8_t current_feedforward;
+    float motor_max_current;
 } tParameter;
 
-#define PARAM_NUM 0x4C
+#define PARAM_NUM 0x4E
 
 #define PARAM_FIELDS(X) \
     X(PARAM_MOTOR_TYPE, motor_type, FLD_U8, 0u) \
@@ -258,14 +265,14 @@ typedef struct
     X(PARAM_FWLKI, fwlki, FLD_F32, 0.0f) \
     X(PARAM_ACCELERATION_LIMIT, acceleration_limit, FLD_F32, 0.0f) \
     X(PARAM_DECELERATION_LIMIT, deceleration_limit, FLD_F32, 0.0f) \
-    X(PARAM_UNDERVOLTAGE_THRESHOLD, undervoltage_threshold, FLD_F32, 20.0f) \
-    X(PARAM_OVERVOLTAGE_THRESHOLD, overvoltage_threshold, FLD_F32, 26.0f) \
+    X(PARAM_UNDERVOLTAGE_THRESHOLD, undervoltage_threshold, FLD_F32, 12.0f) \
+    X(PARAM_OVERVOLTAGE_THRESHOLD, overvoltage_threshold, FLD_F32, 25.2f) \
     X(PARAM_OVERTEMP_THRESHOLD, overtemp_threshold, FLD_F32, 80.0f) \
-    X(PARAM_PRO_TOLERANCE, pro_tolerance, FLD_F32, 0.1f) \
-    X(PARAM_PRO_TOLERANCE_TIME_MS, pro_tolerance_time_ms, FLD_F32, 1.0f) \
     X(PARAM_CAN_RATE, can_rate, FLD_U8, 0u) \
     X(PARAM_CAN_ID, can_id, FLD_U32, 1u) \
     X(PARAM_CAN_MODE, can_mode, FLD_U8, 0u) \
     X(PARAM_FW_DUTY_THRESHOLD, fw_duty_threshold, FLD_F32, 0.95f) \
-    X(PARAM_FW_CURRENT_RATIO, fw_current_ratio, FLD_F32, 1.0f)
+    X(PARAM_FW_CURRENT_RATIO, fw_current_ratio, FLD_F32, 1.0f) \
+    X(PARAM_CURRENT_FEEDFORWARD, current_feedforward, FLD_U8, 0u) \
+    X(PARAM_MOTOR_MAX_CURRENT, motor_max_current, FLD_F32, 3.3f)
 #endif

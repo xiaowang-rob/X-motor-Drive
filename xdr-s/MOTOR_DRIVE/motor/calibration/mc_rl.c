@@ -38,6 +38,7 @@ static bool rl_activate(tMotorCtrl *motor, tMotorRlLimits limits,
         motor->sensor.current_alpha = 1.0f;
         tune->result = CAL_OK;
         tune->limits = limits;
+        tune->solve_pending = false;
         tune->diagnostic = diagnostic;
         tune->apply_allowed = apply_allowed;
         tune->state = MOTOR_RL_RUNNING;
@@ -108,6 +109,10 @@ static bool rl_spectral_start(tMotorCtrl *motor, float current, tMotorRlLimits l
     if (xmc_init(&tune->spectral, cfg) != XMC_OK)
         return false;
     xmc_start(&tune->spectral);
+    tune->sample_sin = 0.0f;
+    tune->sample_cos = 1.0f;
+    tune->r_tail_ticks = (uint32_t)(0.15f / motor->timing.dt);
+    tune->l_tail_ticks = (uint32_t)(RL_L_SETTLE_TAIL_S / motor->timing.dt);
     tune->diagnostic_limit = current;
     tune->spectral.debug.requested_limit_a = current;
     tune->spectral.debug.l_reference_limit_a = l_reference_limit;
@@ -134,6 +139,44 @@ void motor_rl_abort(tMotorCtrl *motor, eCalibrationResult result) {
     bsp_critical_exit(token);
 }
 
+static bool finish_transition(tMotorCtrl *motor, xmc_phase_t previous) {
+    tMotorRl *tune = &motor->rl;
+    xmc_t *spectral = &tune->spectral;
+    if (previous != spectral->phase && spectral->phase != XMC_R_MEASURE) {
+        // Restore the low-level gain after the zero-vector solve interval.
+        tune->diagnostic_gain = spectral->phase == XMC_R_SETTLE && spectral->r_keep_bias ?
+            tune->diagnostic_gain * spectral->r_handoff_gain : 0.0f;
+        tune->diagnostic_gain_locked = false;
+    }
+    if (xmc_finished(spectral)) {
+        const xmc_result_t *res = &spectral->res;
+        bool valid = res->r_valid && res->l0_valid;
+        tune->rl_vbus = motor->vbus;
+        motor_stop(motor);
+        tune->state = valid ? MOTOR_RL_DONE : MOTOR_RL_FAILED;
+        tune->result = valid ? CAL_OK :
+            (res->status == XMC_TIMEOUT ? CAL_TIMEOUT : CAL_INVALID_DATA);
+        return false;
+    }
+    return true;
+}
+
+// Foreground only. Interrupts stay enabled during fitting and matrix solves.
+// A protection trip during evaluation wins over a successful calibration.
+void motor_rl_poll(tMotorCtrl *motor) {
+    tMotorRl *tune = &motor->rl;
+    if (!tune->solve_pending)
+        return;
+    xmc_phase_t previous = tune->spectral.phase;
+    xmc_poll(&tune->spectral);
+    uint32_t token = bsp_critical_enter();
+    if (tune->state == MOTOR_RL_RUNNING && tune->solve_pending) {
+        finish_transition(motor, previous);
+        tune->solve_pending = false;
+    }
+    bsp_critical_exit(token);
+}
+
 bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
     tMotorRl *tune = &motor->rl;
     if (!(motor->vbus >= tune->limits.min_voltage)) {
@@ -151,7 +194,8 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         if (!(current <= limit)) {
             if (tune->diagnostic) {
                 tune->diagnostic_peak = current;
-                tune->diagnostic_overcurrent_phase = tune->spectral.tick == 0 ?
+                tune->diagnostic_overcurrent_phase = tune->solve_pending ? tune->spectral.debug.last_stage :
+                    tune->spectral.tick == 0 ?
                     XMC_IDLE : tune->spectral.phase;
                 tune->spectral.debug.last_stage = tune->diagnostic_overcurrent_phase;
                 tune->spectral.debug.peak_phase_a = current;
@@ -162,7 +206,7 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         }
         phase_peak = fmaxf(phase_peak, current);
     }
-    if (!motor->pwm.enabled)
+    if (!motor->pwm.enabled || tune->solve_pending)
         return true;
 
     // 去掉共模后，用与当前采样同一拍的相占空比重构 αβ 电压。
@@ -192,7 +236,7 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         if (resistance) {
             const float target = limit * (spectral->r_high ? 0.80f : 0.44f);
             // 搜索结束后留出 150 ms 沉降，采样窗内不再抬升激励。
-            const uint32_t settle_tail = (uint32_t)(0.15f / motor->timing.dt);
+            const uint32_t settle_tail = tune->r_tail_ticks;
             if (phase_peak > target) {
                 tune->diagnostic_gain *= 0.998f;
                 tune->diagnostic_gain_locked = true;
@@ -206,7 +250,7 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
             }
         } else if (previous == XMC_L750 || previous == XMC_L1000) {
             const float soft_limit = 0.68f * spectral->debug.l_reference_limit_a;
-            const uint32_t settle_tail = (uint32_t)(RL_L_SETTLE_TAIL_S / motor->timing.dt);
+            const uint32_t settle_tail = tune->l_tail_ticks;
             if (phase_peak > soft_limit) {
                 tune->diagnostic_gain *= 0.98f;
                 tune->diagnostic_gain_locked = true;
@@ -220,9 +264,13 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
                     RL_L_VOLTAGE_SLEW_V_PER_S * motor->timing.dt / reference);
             }
         }
-        xmc_sample_ab(spectral, (2.0f * i[0] - i[1] - i[2]) / 3.0f,
-                      (i[1] - i[2]) * MATH_INSQRT3, ua, ub);
-        // 窗口算完才解矩阵；本拍负责切换激励，避免主循环抢占累计器。
+        // This peak consumes the previous peak's current and applied CCRs.
+        float ref_sin = tune->sample_sin, ref_cos = tune->sample_cos;
+        tune->sample_sin = spectral->drive_sin;
+        tune->sample_cos = spectral->drive_cos;
+        xmc_sample_paired(spectral, (2.0f * i[0] - i[1] - i[2]) / 3.0f,
+                          (i[1] - i[2]) * MATH_INSQRT3, ua, ub, ref_sin, ref_cos);
+        // Only settling boundaries need synchronous excitation handoff.
         if (spectral->n >= spectral->n_end) {
             spectral->debug.last_stage = previous;
             spectral->debug.peak_phase_a = tune->diagnostic_peak;
@@ -234,23 +282,12 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
                 spectral->debug.l750.gain = tune->diagnostic_gain;
             else if (previous == XMC_L1000)
                 spectral->debug.l1000.gain = tune->diagnostic_gain;
+            if (previous == XMC_R_MEASURE || previous == XMC_L750 || previous == XMC_L1000) {
+                tune->solve_pending = true;
+                return true;
+            }
             xmc_poll(spectral);
-        }
-        if (previous != spectral->phase && spectral->phase != XMC_R_MEASURE) {
-            // 低偏置切到高偏置时延续实际励磁，避免转子在两次测量间松开。
-            tune->diagnostic_gain = spectral->phase == XMC_R_SETTLE && spectral->r_keep_bias ?
-                tune->diagnostic_gain * spectral->r_handoff_gain : 0.0f;
-            tune->diagnostic_gain_locked = false;
-        }
-        if (xmc_finished(spectral)) {
-            const xmc_result_t *res = &spectral->res;
-            bool valid = res->r_valid && res->l0_valid;
-            tune->rl_vbus = motor->vbus;
-            motor_stop(motor);
-            tune->state = valid ? MOTOR_RL_DONE : MOTOR_RL_FAILED;
-            tune->result = valid ? CAL_OK :
-                (res->status == XMC_TIMEOUT ? CAL_TIMEOUT : CAL_INVALID_DATA);
-            return false;
+            return finish_transition(motor, previous);
         }
         return true;
     }
@@ -287,24 +324,24 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
     return true;
 }
 
-bool motor_current_tune(tParameter *p, float vbus, float pwm_hz) {
-    if (!tune_positive(vbus) || !tune_positive(pwm_hz) ||
+bool motor_current_tune(tParameter *p, float pwm_hz) {
+    if (!tune_positive(pwm_hz) ||
         !tune_positive(p->motor_rs) || !tune_positive(p->motor_ld) ||
         !tune_positive(p->motor_lq) || !tune_positive(p->dclbw) ||
         !tune_positive(p->qclbw) || !tune_positive(p->clbw_coef) ||
         p->clbw_coef > 1.0f)
         return false;
 
-    const float scale = p->clbw_coef * MATH_SQRT3 / vbus;
-    p->dclkp = scale * p->dclbw * p->motor_ld;
-    p->dclki = scale * p->dclbw * p->motor_rs;
-    p->qclkp = scale * p->qclbw * p->motor_lq;
-    p->qclki = scale * p->qclbw * p->motor_rs;
-
-    // Preserve the RL filter design at the default 0.5 setting.
-    const float relative_bw = p->clbw_coef / 0.5f;
-    const float open_hz = relative_bw * fminf(p->dclbw, p->qclbw) / MATH_2PI;
-    const float filter_hz = fminf(4.0f * open_hz, pwm_hz / 8.0f);
+    // Bandwidth inputs are rad/s. Reserve phase for the one-frame feedback
+    // delay, half-frame PWM latch and the current filter.
+    const float ceiling = MATH_2PI * pwm_hz / 36.0f;
+    const float wd = fminf(p->clbw_coef * p->dclbw, ceiling);
+    const float wq = fminf(p->clbw_coef * p->qclbw, ceiling);
+    p->dclkp = wd * p->motor_ld;
+    p->dclki = wd * p->motor_rs;
+    p->qclkp = wq * p->motor_lq;
+    p->qclki = wq * p->motor_rs;
+    const float filter_hz = fminf(6.0f * fmaxf(wd, wq) / MATH_2PI, pwm_hz / 8.0f);
     p->cfalpha = -expm1f(-MATH_2PI * filter_hz / pwm_hz);
     return tune_positive(p->dclkp) && tune_positive(p->dclki) &&
            tune_positive(p->qclkp) && tune_positive(p->qclki) &&
@@ -336,10 +373,9 @@ bool motor_rl_apply(tMotorCtrl *motor, tParameter *param) {
         !tune_positive(p->motor_ld) || !tune_positive(p->motor_lq))
         return false;
 
-    p->clbw_coef = 0.5f;
-    p->dclbw = fminf(2.0f * p->motor_rs / p->motor_ld, MATH_2PI * pwm_hz / 10.0f);
-    p->qclbw = fminf(2.0f * p->motor_rs / p->motor_lq, MATH_2PI * pwm_hz / 10.0f);
-    if (!motor_current_tune(p, Vbus, pwm_hz))
+    p->dclbw = fminf(2.0f * p->motor_rs / p->motor_ld, MATH_2PI * pwm_hz / 20.0f);
+    p->qclbw = fminf(2.0f * p->motor_rs / p->motor_lq, MATH_2PI * pwm_hz / 20.0f);
+    if (!motor_current_tune(p, pwm_hz))
         return false;
 
     if (!motor_config(motor, &candidate))

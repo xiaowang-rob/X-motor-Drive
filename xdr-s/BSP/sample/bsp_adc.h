@@ -6,29 +6,17 @@
 #include "adc.h"
 #include "tim.h"
 
+tCurrentFrame bsp_adc_take_current(void);
+
 // ADC 采样配置
 #define CUR_ADC ADC1
 #define CUR_ADC_DMA DMA1
-#define CUR_ADC_DMA_CH LL_DMA_CHANNEL_1
-#define CUR_ADC_SEQ_LEN 3U
-#define CUR_ADC_TIM TIM1
-#define CUR_ADC_TIM_ARR (CUR_ADC_TIM->ARR) // PWM 周期计数值
-// 设置默认采样点
-#define CUR_SET_DEF_SP()                                                       \
-    {                                                                          \
-        CUR_ADC_TIM->CCR4 = CUR_ADC_TIM->ARR - 1;                              \
-    }
-// 设置采样点
-#define CUR_SET_SP(tic)                                                        \
-    {                                                                          \
-        CUR_ADC_TIM->CCR4 = tic;                                               \
-    }
-
+#ifndef XDR_CURRENT_OSR
+#define XDR_CURRENT_OSR 16
+#endif
+// 42.5 MHz ADC, 170 MHz TIM1, 2.5 + 12.5 clocks per sample.
+#define CUR_HALF_TICKS (30U * XDR_CURRENT_OSR)
 #define SENSE_CUR_GAIN 50.0f              // 电流换算 A/V = 1 / (1 mΩ × 20 V/V)
-#define ADC_T_SAMPLE_CUR (1.0f / 1000000) // 采样时间
-#define CURRENT_U_CH 0                    // 电流通道
-#define CURRENT_V_CH 1                    // 电流通道
-#define CURRENT_W_CH 2                    // 电流通道
 
 #define VT_ADC ADC3
 #define VT_ADC_DMA DMA1
@@ -40,8 +28,6 @@
 #define VBUS_CH 0 // PB0 / ADC3_IN12，规则序列第 1 项
 #define TEMP_CH 1 // PB1 / ADC3_IN1，规则序列第 2 项
 
-// 消费一次 ADC1 三通道 DMA 完成标志。
-bool bsp_adc_take_current_frame(void);
 #if XDR_PSIF_BENCH
 void bsp_adc_psif_vdc_irq(void);
 bool bsp_adc_psif_vdc(float *vdc, uint32_t *dwt);

@@ -2,6 +2,7 @@
 
 #include "bsp_flash.h"
 #include <stddef.h>
+#include <math.h>
 #include <string.h>
 
 #include "crc.h" // crc32（参数持久化校验）
@@ -97,17 +98,30 @@ typedef struct
     float undervoltage_threshold;
     float overvoltage_threshold;
     float overtemp_threshold;
-    float pro_tolerance;
-    float pro_tolerance_time_ms;
+    float old_margin, unused_delay;
     uint8_t can_rate;
     uint32_t can_id;
     uint8_t can_mode;
     /* 以下字段用于迁移赋值，不属于旧记录。 */
     float fw_duty_threshold;
     float fw_current_ratio;
+    uint8_t current_feedforward;
+    float motor_max_current;
 } tLegacyParameter;
 
-#define PARAM_BLOB_SIZE (sizeof(tParamHdr) + sizeof(tParameter))
+// A different CRC-covered length prevents old firmware from mistaking
+// the shorter S6 layout for the pre-S5 record with two obsolete floats.
+typedef struct {
+    tParameter value;
+    uint32_t schema, end;
+} tStoredParameter;
+enum {
+    OLD_CAN = offsetof(tParameter, can_rate) + 2 * sizeof(float),
+    OLD_S5 = offsetof(tParameter, motor_max_current) + 2 * sizeof(float),
+    OLD_S4 = offsetof(tParameter, current_feedforward) + 2 * sizeof(float),
+    OLD_BASE = offsetof(tParameter, fw_duty_threshold) + 2 * sizeof(float),
+};
+#define PARAM_BLOB_SIZE (sizeof(tParamHdr) + sizeof(tStoredParameter))
 
 static bool param_read_record(tStorage *storage, void *value, uint16_t size) {
     uint32_t len = sizeof(tParamHdr) + size;
@@ -135,7 +149,7 @@ static bool param_read_record(tStorage *storage, void *value, uint16_t size) {
     return true;
 }
 
-uint8_t field_read_raw(const tField *f, uint8_t *dst) {
+static uint8_t field_read_raw(const tField *f, uint8_t *dst) {
     if (!f || !f->ptr || !dst)
         return 0U;
 
@@ -144,7 +158,7 @@ uint8_t field_read_raw(const tField *f, uint8_t *dst) {
     return n;
 }
 
-bool field_write_raw(const tField *f, const uint8_t *src) {
+static bool field_write_raw(const tField *f, const uint8_t *src) {
     if (!f || !f->ptr || !src)
         return false;
 
@@ -160,61 +174,98 @@ bool param_init(tParamService *param) {
     memset(param->fields, 0, sizeof(param->fields));
 
 #define P_DESC(id, field, type, def) \
-    param->fields[id] = (tField){&param->value.field, type, (def)};
+    param->fields[id] = (tField){&param->value.field, type};
     PARAM_FIELDS(P_DESC)
 #undef P_DESC
     param->value = param_default; // 唯一默认值来源
 
-    /* 弱磁参数追加在结构末尾，上一版记录可直接覆盖公共前缀。 */
-    if (!param_read_record(&param->storage, &param->value, sizeof(tParameter)) &&
-        !param_read_record(&param->storage, &param->value,
-                           offsetof(tParameter, fw_duty_threshold))) {
+    param->legacy_current_pi = false;
+    tStoredParameter saved;
+    if (param_read_record(&param->storage, &saved, sizeof(saved)) &&
+        saved.schema == 6 && saved.end == 0x58445236U) {
+        param->value = saved.value;
+        return true;
+    }
+
+    // Keep all old wire IDs unchanged. Only historical Flash images contain
+    // the two removed slots before the CAN settings.
+    uint8_t old[OLD_S5];
+    float margin;
+    unsigned len = OLD_S5;
+    if (!param_read_record(&param->storage, old, len)) {
+        len = OLD_S4;
+        if (!param_read_record(&param->storage, old, len)) {
+            len = OLD_BASE;
+            if (!param_read_record(&param->storage, old, len))
+                len = 0;
+        }
+    }
+    if (len) {
+        memcpy(&param->value, old, offsetof(tParameter, can_rate));
+        memcpy(&margin, old + offsetof(tParameter, can_rate), sizeof(margin));
+        memcpy((uint8_t *)&param->value + offsetof(tParameter, can_rate),
+               old + OLD_CAN, len - OLD_CAN);
+    } else {
         tLegacyParameter legacy = {
             .fw_duty_threshold = param_default.fw_duty_threshold,
             .fw_current_ratio = param_default.fw_current_ratio,
         };
-        if (param_read_record(&param->storage, &legacy,
-                              offsetof(tLegacyParameter, fw_duty_threshold))) {
+        if (!param_read_record(&param->storage, &legacy,
+                               offsetof(tLegacyParameter, fw_duty_threshold)))
+            return true;
 #define P_MIGRATE(id, field, type, def) param->value.field = legacy.field;
-            PARAM_FIELDS(P_MIGRATE)
+        PARAM_FIELDS(P_MIGRATE)
 #undef P_MIGRATE
-            const uint8_t legacy_hall = 2U;
-            if (param->value.rotor_enc == legacy_hall)
-                param->value.rotor_enc = param_default.rotor_enc;
-            if (param->value.abs_pos_enc == legacy_hall)
-                param->value.abs_pos_enc = param_default.abs_pos_enc;
-        }
+        margin = legacy.old_margin;
+        if (param->value.rotor_enc == 2U)
+            param->value.rotor_enc = param_default.rotor_enc;
+        if (param->value.abs_pos_enc == 2U)
+            param->value.abs_pos_enc = param_default.abs_pos_enc;
     }
+    // One-time migration preserves the old trip point independently of
+    // subsequent edits to rated current.
+    param->value.motor_max_current = param->value.motor_rated_current *
+        (1.0f + fminf(1.0f, fmaxf(0.01f, margin)));
+    if (len == OLD_S5)
+        return true;
+    // Older normalized gains lack their calibration voltage. Never apply
+    // them as volts; app startup retunes from the saved motor parameters.
+    param->legacy_current_pi = true;
+    param->value.dclkp = param->value.dclki = 0.0f;
+    param->value.qclkp = param->value.qclki = 0.0f;
     return true;
 }
 // 保存参数到存储单元
-bool param_save(tParamService *param) {
+static bool save_record(tParamService *param, const tParameter *value) {
+    tStoredParameter saved = {.value = *value, .schema = 6, .end = 0x58445236U};
     uint8_t blob[PARAM_BLOB_SIZE];
     tParamHdr hdr = {
-        .size = (uint16_t)sizeof(tParameter),
-        .crc = crc32((const uint8_t *)&param->value, (uint32_t)sizeof(tParameter)),
+        .size = (uint16_t)sizeof(saved),
+        .crc = crc32((const uint8_t *)&saved, sizeof(saved)),
     };
     memcpy(blob, &hdr, sizeof(hdr));
-    memcpy(blob + sizeof(hdr), &param->value, sizeof(tParameter));
+    memcpy(blob + sizeof(hdr), &saved, sizeof(saved));
 
     return storage_append(&param->storage, blob, PARAM_BLOB_SIZE);
 }
-// 重置参数到默认值
+const tParameter *param_defaults(void) { return &param_default; }
+
+bool param_save(tParamService *param) {
+    return save_record(param, &param->value);
+}
+
 bool param_reset(tParamService *param) {
+    if (!save_record(param, &param_default))
+        return false;
     param->value = param_default;
-    return param_save(param);
+    param->legacy_current_pi = false;
+    return true;
 }
 
 // ---- 参数读写（走 field 引擎）----
-void param_set(tParamService *param, eParameter para, uint8_t *value) {
-    if ((unsigned)para >= PARAM_NUM || !param->fields[para].ptr) {
-        // TODO: 协议既有约定：越界 id = "参数应用 "
-        return;
-    }
-    if (!value)
-        return;
-
-    field_write_raw(&param->fields[para], value);
+void param_set(tParamService *param, eParameter para, const uint8_t *value) {
+    if ((unsigned)para < PARAM_NUM)
+        field_write_raw(&param->fields[para], value);
 }
 
 void param_get(const tParamService *param, eParameter para, uint8_t *value, uint8_t *len) {

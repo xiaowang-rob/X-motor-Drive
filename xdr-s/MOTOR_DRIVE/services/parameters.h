@@ -9,18 +9,18 @@
 typedef struct {
     void *ptr;    // 字段地址（&结构体.字段）
     uint8_t type; // eFieldType
-    float def;    // 默认值
 } tField;
 
 typedef struct {
     tParameter value;
     tStorage storage;
+    bool legacy_current_pi;
     tField fields[PARAM_NUM];
 } tParamService;
 
 // ---- 读写 / 持久化 ----
-// 写入一个参数（value 为该参数的原始字节；id 越界 = "应用并保存" 的协议约定）
-void param_set(tParamService *param, eParameter para, uint8_t *value);
+const tParameter *param_defaults(void);
+void param_set(tParamService *param, eParameter para, const uint8_t *value);
 
 // 读取一个参数（value 收原始字节，len 出长度；id 越界时 len=0）
 void param_get(const tParamService *param, eParameter para, uint8_t *value, uint8_t *len);

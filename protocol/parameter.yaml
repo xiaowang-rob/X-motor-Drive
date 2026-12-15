@@ -123,7 +123,7 @@ fields:
       name: d轴电流环Kp,
       id_name: PARAM_DCLKP,
       id: 0x0E,
-      unit: A/V,
+      unit: V/A,
       val_type: FLD_F32,
       default: 0.0,
     }
@@ -132,7 +132,7 @@ fields:
       name: d轴电流环Ki,
       id_name: PARAM_DCLKI,
       id: 0x0F,
-      unit: A/(V·s),
+      unit: V/(A·s),
       val_type: FLD_F32,
       default: 0.0,
     }
@@ -150,7 +150,7 @@ fields:
       name: q轴电流环Kp,
       id_name: PARAM_QCLKP,
       id: 0x11,
-      unit: A/V,
+      unit: V/A,
       val_type: FLD_F32,
       default: 0.0,
     }
@@ -159,7 +159,7 @@ fields:
       name: q轴电流环Ki,
       id_name: PARAM_QCLKI,
       id: 0x12,
-      unit: A/(V·s),
+      unit: V/(A·s),
       val_type: FLD_F32,
       default: 0.0,
     }
@@ -502,14 +502,14 @@ fields:
     id: 0x42
     unit: V
     val_type: FLD_F32
-    default: 20
+    default: 12.0
   - field: overvoltage_threshold
     name: 过压阈值
     id_name: PARAM_OVERVOLTAGE_THRESHOLD
     id: 0x43
     unit: V
     val_type: FLD_F32
-    default: 26
+    default: 25.2
   - field: overtemp_threshold
     name: 过温阈值
     id_name: PARAM_OVERTEMP_THRESHOLD
@@ -517,20 +517,6 @@ fields:
     unit: ℃
     val_type: FLD_F32
     default: 80
-  - field: pro_tolerance
-    name: 保护超限容忍度
-    id_name: PARAM_PRO_TOLERANCE
-    id: 0x45
-    unit: 0~1
-    val_type: FLD_F32
-    default: 0.1
-  - field: pro_tolerance_time_ms
-    name: 保护超限容忍时间
-    id_name: PARAM_PRO_TOLERANCE_TIME_MS
-    id: 0x46
-    unit: ms
-    val_type: FLD_F32
-    default: 1
   - field: can_rate
     name: CAN速率
     id_name: PARAM_CAN_RATE
@@ -580,3 +566,24 @@ fields:
     unit: "0~1"
     val_type: FLD_F32
     default: 1.0
+  - field: current_feedforward
+    name: 电流环前馈
+    id_name: PARAM_CURRENT_FEEDFORWARD
+    id: 0x4C
+    unit: ""
+    val_type: FLD_U8
+    default: 0
+    options:
+      enum_name: eCurrentFeedforward
+      comment: dq feedforward
+      items:
+        - { id_name: CURRENT_FF_OFF, comment: 关闭 }
+        - { id_name: CURRENT_FF_L, comment: 电感解耦 }
+        - { id_name: CURRENT_FF_FLUX, comment: 电感解耦和反电势 }
+  - field: motor_max_current
+    name: 电机最大电流
+    id_name: PARAM_MOTOR_MAX_CURRENT
+    id: 0x4D
+    unit: A
+    val_type: FLD_F32
+    default: 3.3

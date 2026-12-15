@@ -62,6 +62,13 @@ static void run_case(const char *name, float R, float L11, float L12,
         adc[1] = (uint16_t)(1986.0f + ib_p / cfg.i_lsb + 0.5f);
         adc[2] = (uint16_t)(1986.0f + ic_p / cfg.i_lsb + 0.5f);
 
+        if (cal.phase == XMC_R_MEASURE)
+            assert(fabsf(cal.drive_sin - sinf(cal.theta_r)) < 1e-6f);
+        if ((cal.phase == XMC_L750 || cal.phase == XMC_L1000) && cal.n >= cal.n_skip) {
+            float theta = cal.phase == XMC_L750 ? cal.theta_l : cal.theta_l2;
+            assert(fabsf(cal.drive_sin - sinf(theta)) < 1e-6f);
+            assert(fabsf(cal.drive_cos - cosf(theta)) < 1e-6f);
+        }
         xmc_isr_sample(&cal, adc);
         xmc_poll(&cal);
         xmc_get_voltage(&cal, &va, &vb);

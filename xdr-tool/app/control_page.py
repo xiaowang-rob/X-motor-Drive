@@ -1,6 +1,6 @@
 """同屏显示波形与手动控制，不连接设备。"""
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QTimer, QSignalBlocker
 from PyQt5.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import (
 )
 from qfluentwidgets import (
     BodyLabel,
+    CheckBox,
     ComboBox,
     DoubleSpinBox,
     FluentIcon as FIF,
@@ -29,55 +30,15 @@ from protocol import Didx, OBSDATA, eMotorState
 from app.ui_components import ContentPage, SectionCard, icon_action, preview_button
 from app.waveform_widget import CHANNEL_COLORS, CHANNEL_COUNT, WaveformWidget
 
-# 每个通道一份独立的可选信号表：三组互不影响，按需在各自组内增删。
-# 元组顺序对应界面从上到下的通道顺序；下拉名称来自 protocol 的 OBSDATA。
-WAVE_CHANNELS = (
-    (  # 通道 1：相电流与 dq 电流
-        Didx.DATA_CURRENT_U,
-        Didx.DATA_CURRENT_D, 
-        Didx.DATA_CURRENT,
-        Didx.DATA_DUTY,  
-        Didx.DATA_THETA_ELEC,
-        Didx.DATA_THETA_MECH,
-        Didx.DATA_VELOCITY,
-        Didx.DATA_VELOCITY_REF,
-        Didx.DATA_POSITION,
-        Didx.DATA_POSITION_REF,
-    ),
-    (  # 通道 2：电压与角度
-        Didx.DATA_CURRENT_V,
-        Didx.DATA_CURRENT_Q, 
-        Didx.DATA_DUTY,  
-        Didx.DATA_THETA_ELEC,
-        Didx.DATA_THETA_MECH,
-        Didx.DATA_VELOCITY,
-        Didx.DATA_VELOCITY_REF,
-        Didx.DATA_POSITION,
-        Didx.DATA_POSITION_REF,      
-    ),
-    (  # 通道 3：速度与位置
-        Didx.DATA_CURRENT_W,
-        Didx.DATA_CURRENT_D_REF,
-        Didx.DATA_CURRENT_Q_REF,
-        Didx.DATA_DUTY,  
-        Didx.DATA_THETA_ELEC,
-        Didx.DATA_THETA_MECH,
-        Didx.DATA_VELOCITY,
-        Didx.DATA_VELOCITY_REF,
-        Didx.DATA_POSITION,
-        Didx.DATA_POSITION_REF,  
-    ),
+# Keep the customer list explicit. New protocol signals are developer-only.
+CUSTOMER_CHANNELS = (
+    Didx.DATA_CURRENT, Didx.DATA_CURRENT_REF, Didx.DATA_VELOCITY,
+    Didx.DATA_VELOCITY_REF, Didx.DATA_POSITION, Didx.DATA_POSITION_REF,
+    Didx.DATA_DUTY, Didx.DATA_VBUS,
 )
-
-# 通道行数由波形控件决定；WAVE_CHANNELS 必须为每个通道各给一份可选列表。
 WAVE_CHANNEL_COUNT = CHANNEL_COUNT
-if len(WAVE_CHANNELS) != WAVE_CHANNEL_COUNT:
-    raise ValueError(
-        "WAVE_CHANNELS 需要 "
-        f"{WAVE_CHANNEL_COUNT} 组（每通道一组），当前 {len(WAVE_CHANNELS)} 组"
-    )
 
-# 控制模式来自 obsdata 的 eMotorState；顺序即左侧下拉和右侧顶部导航的顺序。
+
 MODE_PAGE_MODES = (
     ("开环模式", eMotorState.MOTOR_OPENLOOP),
     ("电流/力矩模式", eMotorState.MOTOR_CURRENT_MODE),
@@ -255,6 +216,10 @@ class ControlPage(ContentPage):
 
         self.channel_card = SectionCard("采样通道")
         self.channel_card.setFixedWidth(180)
+        self.channel_card.content.setSpacing(8)
+        self.developer_mode = CheckBox("开发者模式")
+        self.developer_mode.setToolTip("显示全部观测量，仅本次启动有效")
+        self.channel_card.content.addWidget(self.developer_mode)
         self.wave_ch, self.wave_badges = [], []
         self.wave_toggles, self.wave_values = [], []
         for index in range(1, WAVE_CHANNEL_COUNT + 1):
@@ -270,10 +235,7 @@ class ControlPage(ContentPage):
             combo = ComboBox()
             combo.setMinimumWidth(0)
             combo.setFixedHeight(32)
-            combo.addItem("未选择", userData=None)
-            for candidate in WAVE_CHANNELS[index - 1]:
-                meta = OBSDATA[candidate]
-                combo.addItem(meta.name, userData=candidate)
+            self._fill_channels(combo, CUSTOMER_CHANNELS)
             combo.setAccessibleName(f"通道 {index} 信号")
             select_row = QHBoxLayout()
             select_row.setContentsMargins(0, 0, 0, 0)
@@ -337,6 +299,7 @@ class ControlPage(ContentPage):
         self._wave_rows = [False] * WAVE_CHANNEL_COUNT
         self._latest_values = [None] * WAVE_CHANNEL_COUNT
         self._stream_loss = 0
+        self.developer_mode.toggled.connect(self._set_developer_mode)
         self._sync_wave_buttons()
         for row, combo in enumerate(self.wave_ch):
             combo.currentIndexChanged.connect(
@@ -616,6 +579,30 @@ class ControlPage(ContentPage):
 
     def get_mode(self):
         return self.current_mode
+
+    @staticmethod
+    def _fill_channels(combo, channels, selected=None):
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItem("未选择", userData=None)
+            for channel in channels:
+                combo.addItem(OBSDATA[channel].name, userData=channel)
+            combo.setCurrentIndex(channels.index(selected) + 1 if selected in channels else 0)
+
+    def _set_developer_mode(self, enabled):
+        channels = tuple(OBSDATA) if enabled else CUSTOMER_CHANNELS
+        before = self._selected_wave_channels()
+        for row, combo in enumerate(self.wave_ch):
+            selected = combo.currentData()
+            self._fill_channels(combo, channels, selected)
+            if selected is not None and selected not in channels:
+                self._wave_rows[row] = False
+                self.wave_canvas.clear_row(row)
+                self._latest_values[row] = None
+                self.wave_values[row].setText("--")
+        self._sync_wave_buttons()
+        if before != self._selected_wave_channels():
+            self._resubscribe()
 
     def _selected_wave_channels(self):
         """返回已选中且处于采样状态的行：(行号, 信号 ID)。"""

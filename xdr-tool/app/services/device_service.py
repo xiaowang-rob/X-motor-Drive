@@ -34,6 +34,8 @@ STATUS_CHANNELS = (
 
 # 周期性回包不进终端：数据流 1kHz、心跳 200ms，写进日志会拖垮界面。
 # 终端只保留重要 info 与下位机主动上报的日志。
+VOLTAGE_PI_FIELDS = {Pidx.PARAM_DCLKP, Pidx.PARAM_DCLKI, Pidx.PARAM_QCLKP,
+                     Pidx.PARAM_QCLKI, Pidx.PARAM_CURRENT_FEEDFORWARD}
 QUIET_COMMANDS = frozenset((CmdId.CMD_DATA_STREAM, CmdId.CMD_HEARTBEAT))
 
 # dfu-util 烧录超时保护：超时后终止进程，避免烧录按钮永久锁死。
@@ -52,6 +54,8 @@ class DeviceService(QObject):
 
         self.serial = SerialService(self)
         self.config_store = ConfigStore(CONFIG_DIR)
+        self._fixed_limits = False
+        self._voltage_pi = False
         self._connected = False
         self._timed_stream = True
         self._handshake = QTimer(self)
@@ -211,6 +215,8 @@ class DeviceService(QObject):
         self._stream_reply_timer.stop()
         self.control_page.reset_stream()
         self._clear_status()
+        self._fixed_limits = False
+        self._voltage_pi = False
         self.status.set_firmware_version("—")
         self.status.connect_but.setIcon(FIF.LINK)
         self.status.connect_but.setToolTip("连接设备")
@@ -222,6 +228,15 @@ class DeviceService(QObject):
 
     # ---------- 接收 ----------
     def _on_frame(self, cmd_id, payload):
+        if cmd_id == CmdId.CMD_FAULT_LOG:
+            text = self._decode_text(payload)
+            self._terminal(text)
+            self._host(text)
+            return
+        if cmd_id == CmdId.CMD_CORE_NRST:
+            ok = payload == bytes([FbId.FB_EXECUTE])
+            self._host("错误已清除" if ok else "清除失败，请检查故障和电机状态")
+            return
         name = self._cmd_names.get(cmd_id, f"0x{cmd_id:02X}")
         if cmd_id not in QUIET_COMMANDS:
             self._terminal(
@@ -251,6 +266,9 @@ class DeviceService(QObject):
             if cmd_id == CmdId.CMD_PARAM_READ:
                 if len(payload) >= 2:
                     meta, value = codec.unpack_param(payload)
+                    if not self._voltage_pi and meta.id in VOLTAGE_PI_FIELDS:
+                        self._host("旧固件的归一化增益不导入电压环参数")
+                        return
                     self.config_page.set_protocol_parameter(meta.id, value)
                     self._host(f"读取 {meta.name} = {value}")
                 return
@@ -324,8 +342,10 @@ class DeviceService(QObject):
                         self.serial.request_close("握手版本范围无效")
                         return
                     self._handshake.stop()
-                    self._connected = self.serial.confirm_handshake()
+                    self._fixed_limits = versions[0] >= 0x000300
+                    self._connected = self.serial.confirm_handshake(limit_flags=self._fixed_limits)
                     self._set_subscription()
+                self._voltage_pi = struct.unpack_from("<I", payload)[0] >= 0x000200
                 self.status.set_firmware_version(app)
                 self._host(f"固件版本 {app}，支持硬件版本 {hw_min} ~ {hw_max}")
                 return
@@ -348,7 +368,10 @@ class DeviceService(QObject):
         status_values = codec.unpack_heartbeat(payload)
         for channel_id, value in zip(STATUS_CHANNELS, status_values):
             self._update_observed(channel_id, value)
-        self.status.set_motor_output(*status_values[5:])
+        self.status.set_motor_output(*status_values[5:8])
+        flags = status_values[8] if len(status_values) > 8 else 0
+        labels = [label for bit, label in ((1, "电流"), (2, "速度"), (4, "位置")) if flags & bit]
+        self.status.update_status({"limits": "/".join(labels) if labels else "—"})
 
     def _drain_stream(self):
         if self._stream_pending is not None:
@@ -440,7 +463,26 @@ class DeviceService(QObject):
         steps = []
         ack = bytes([FbId.FB_EXECUTE])
         try:
+            values = {meta.id: value for meta, value in records}
+            rated = values.get(Pidx.PARAM_MOTOR_RATED_CURRENT)
+            maximum = values.get(Pidx.PARAM_MOTOR_MAX_CURRENT)
+            if maximum is not None and not self._fixed_limits:
+                raise ValueError("独立过流阈值需要 0.3.0 或更新的固件")
+            if rated is not None and not 0 < rated <= 60:
+                raise ValueError("额定电流应大于 0 且不超过 60 A")
+            if maximum is not None and not maximum > 0:
+                raise ValueError("电机最大电流应大于 0")
+            if values.get(Pidx.PARAM_UNDERVOLTAGE_THRESHOLD, 12) < 12 or values.get(Pidx.PARAM_OVERVOLTAGE_THRESHOLD, 30) > 30:
+                raise ValueError("电压保护阈值需在 12~30 V 内")
+            if not 0 < values.get(Pidx.PARAM_OVERTEMP_THRESHOLD, 80) <= 80:
+                raise ValueError("过温阈值应大于 0 且不超过 80 ℃")
+            if rated is not None and maximum is not None and maximum < rated:
+                raise ValueError("电机最大电流不能低于额定电流")
+            if values.get(Pidx.PARAM_UNDERVOLTAGE_THRESHOLD, 12) >= values.get(Pidx.PARAM_OVERVOLTAGE_THRESHOLD, 30):
+                raise ValueError("欠压阈值必须小于过压阈值")
             for meta, value in records:
+                if not self._voltage_pi and meta.id in VOLTAGE_PI_FIELDS:
+                    raise ValueError("电压型电流环需要 0.2.0 或更新的固件")
                 if meta.id == Pidx.PARAM_CLBW_COEF and not 0 < value <= 1:
                     raise ValueError("电流环带宽系数必须大于 0 且不超过 1")
                 raw = codec.pack_param(meta, value)
@@ -451,7 +493,10 @@ class DeviceService(QObject):
             return
         if not steps:
             return
-        self._refresh_gains = any(meta.id == Pidx.PARAM_CLBW_COEF for meta, _ in records)
+        self._refresh_gains = any(meta.id in (
+            Pidx.PARAM_CLBW_COEF, Pidx.PARAM_DCLBW, Pidx.PARAM_QCLBW,
+            Pidx.PARAM_MOTOR_RS, Pidx.PARAM_MOTOR_LD, Pidx.PARAM_MOTOR_LQ,
+        ) for meta, _ in records)
         steps.append((CmdId.CMD_PARAM_WRITE, codec.special_request("CMD_PARAM_WRITE", "apply"),
                       ack, "应用参数"))
         self._write_steps = steps[::-1]
@@ -486,6 +531,8 @@ class DeviceService(QObject):
             self._host("未连接，忽略：轮询读取全部参数")
             return
         params = sorted(PARAMETERS.values(), key=lambda item: item.id)
+        if not self._fixed_limits:
+            params = [meta for meta in params if meta.id != Pidx.PARAM_MOTOR_MAX_CURRENT]
         self._host(f"开始轮询读取 {len(params)} 个参数")
         for meta in params:
             self._send_payload(
@@ -806,6 +853,9 @@ class DeviceService(QObject):
         except Exception as error:
             self._host(f"加载配置失败：{error}")
             return
+        if announce and not any(values.get(PARAMETERS[key].id_name) for key in VOLTAGE_PI_FIELDS
+                                if key != Pidx.PARAM_CURRENT_FEEDFORWARD):
+            self._host("配置缺少电压型 PI 增益，需要有效的双轴带宽和 RL 参数或重新标定")
         applied = 0
         for id_name, value in values.items():
             meta = PARAM_BY_NAME.get(id_name)
@@ -856,8 +906,7 @@ class DeviceService(QObject):
         if action == "system_reset":
             self._send_empty(CmdId.CMD_SYSTEM_RESET, "系统复位")
         elif action == "core_reset":
-            self._send_empty(CmdId.CMD_CORE_NRST, "核心复位")
-            self._clear_status()
+            self._send_empty(CmdId.CMD_CORE_NRST, "清除错误")
         elif action == "flash_firmware":
             self._flash_firmware()
 
@@ -951,6 +1000,7 @@ class DeviceService(QObject):
                 "temperature": "—",
                 "state": "—",
                 "error": "—",
+                "limits": "—",
             }
         )
 

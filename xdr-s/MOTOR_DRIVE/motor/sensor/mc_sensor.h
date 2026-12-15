@@ -8,17 +8,19 @@ typedef struct {
     tRotor rotor;
     float is[3];
     tDq i_dq;
-    float sin, cos;
+    float sin, cos, transform_angle;
     float current_alpha;
     bool current_seeded;
     float angle_raw, angle, vel, zero;
-    float dt, kp_dt, ki_dt;
-    float  polepairs, offset;
+    float dt, innovation;
+    uint32_t last_time_us;
+    float polepairs;
     int32_t turns;
     bool seeded, encoder_enabled;
 } tMcSensor;
 
 void sensor_init(tMcSensor *s, const tParameter *p, float dt);
+void sensor_feedback(tMcSensor *s, const tMcSample *sample);
 void sensor_angle(tMcSensor *s, float raw);
 /* Park 使用缓存的正余弦。更新电角度后，调制使用新的正余弦。 */
 void sensor_current(tMcSensor *s, const float current[3]);

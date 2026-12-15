@@ -7,13 +7,26 @@
  *   - L  : true rotating vector at 750/1000 Hz, full alpha-beta matrix,
  *          eigenvalues, dual-frequency saliency consistency, axis gate.
  *
- * No Matlab / CMSIS dependency: plain C99 + math.h.  The caller owns the
+ * Host builds use C99 + math.h. STM32 uses the board math backend.  The caller owns the
  * ADC/DMA and the SVPWM; this module only returns (v_alpha, v_beta).
  */
 
 #include "xmotor_calib.h"
 #include <math.h>
 #include <string.h>
+#if defined(STM32G474xx)
+#include "bsp_math.h"
+#endif
+
+static inline void drive_basis(xmc_t *cal, float angle)
+{
+#if defined(STM32G474xx)
+    MATH_SIN_COS(angle, &cal->drive_sin, &cal->drive_cos);
+#else
+    cal->drive_sin = sinf(angle);
+    cal->drive_cos = cosf(angle);
+#endif
+}
 
 #define XMC_PI      3.14159265358979323846f
 #define XMC_2PI     6.28318530717958647692f
@@ -185,6 +198,11 @@ void xmc_start(xmc_t *cal)
     if (!cal || !cal->cfg) return;
     c = cal->cfg;
     cal->theta_r = cal->theta_l = cal->theta_l2 = 0.0f;
+    cal->step_r = XMC_2PI * c->f_r / c->fs;
+    cal->step_l = XMC_2PI * c->f_l / c->fs;
+    cal->step_l2 = XMC_2PI * c->f_l2 / c->fs;
+    cal->drive_sin = 0.0f;
+    cal->drive_cos = 1.0f;
     cal->tick = 0;
     cal->have_l750 = cal->have_l1000 = cal->r_retried = 0;
     cal->r_high = cal->r_keep_bias = false;
@@ -216,17 +234,24 @@ void xmc_isr_sample(xmc_t *cal, const uint16_t adc[3])
                   (ib - ic) / 1.7320508075688772f, cal->v_alpha, cal->v_beta);
 }
 
-static float resistance_excitation(const xmc_t *cal)
+static float resistance_excitation(xmc_t *cal)
 {
     float bias = cal->cfg->r_bias_fraction;
     float gain = cal->cfg->r_two_levels && !cal->r_high ? XMC_R_LOW_GAIN : 1.0f;
-    return gain * cal->v_r * (bias + (1.0f - bias) * sinf(cal->theta_r));
+    drive_basis(cal, cal->theta_r);
+    return gain * cal->v_r * (bias + (1.0f - bias) * cal->drive_sin);
 }
 
 void xmc_sample_ab(xmc_t *cal, float ialpha, float ibeta, float va, float vb)
 {
+    if (cal)
+        xmc_sample_paired(cal, ialpha, ibeta, va, vb, cal->drive_sin, cal->drive_cos);
+}
+
+void xmc_sample_paired(xmc_t *cal, float ialpha, float ibeta, float va, float vb,
+                       float ref_sin, float ref_cos)
+{
     if (!cal || !cal->cfg || cal->phase == XMC_IDLE || xmc_finished(cal)) return;
-    const xmc_cfg_t *c = cal->cfg;
     int measuring;
 
     measuring = (cal->phase == XMC_R_MEASURE ||
@@ -234,11 +259,9 @@ void xmc_sample_ab(xmc_t *cal, float ialpha, float ibeta, float va, float vb)
                  cal->phase == XMC_L1000);
 
     if (measuring && cal->n >= cal->n_skip && cal->n < cal->n_end) {
-        float th = (cal->phase == XMC_R_MEASURE) ? cal->theta_r :
-                   (cal->phase == XMC_L750)    ? cal->theta_l :
-                                                 cal->theta_l2;
-        float cs = cosf(th), sn = sinf(th);
-        float ur = cs, ui = -sn;                 /* e^{-j theta} */
+        // Demodulate with the exact basis used for the preceding drive.
+        float ur = ref_cos;
+        float ui = -ref_sin;
         cal->su_a_r += va * ur;  cal->su_a_i += va * ui;
         cal->su_b_r += vb * ur;  cal->su_b_i += vb * ui;
         cal->si_a_r += ialpha * ur; cal->si_a_i += ialpha * ui;
@@ -262,19 +285,21 @@ void xmc_sample_ab(xmc_t *cal, float ialpha, float ibeta, float va, float vb)
 
     /* generate the voltage for the NEXT PWM period */
     if (cal->phase == XMC_R_SETTLE || (cal->phase == XMC_R_MEASURE && cal->n < cal->n_end)) {
-        cal->theta_r = advance_phase(cal->theta_r, XMC_2PI * c->f_r / c->fs);
+        cal->theta_r = advance_phase(cal->theta_r, cal->step_r);
         float ramp = cal->phase == XMC_R_SETTLE && !cal->r_keep_bias ?
             fminf(1.0f, 2.0f * cal->n / cal->n_end) : 1.0f;
         cal->v_alpha = ramp * resistance_excitation(cal);
         cal->v_beta  = 0.0f;
     } else if ((cal->phase == XMC_L750) && cal->n < cal->n_end) {
-        cal->theta_l = advance_phase(cal->theta_l, XMC_2PI * c->f_l / c->fs);
-        cal->v_alpha = cal->v_l * cosf(cal->theta_l);
-        cal->v_beta  = cal->v_l * sinf(cal->theta_l);
+        cal->theta_l = advance_phase(cal->theta_l, cal->step_l);
+        drive_basis(cal, cal->theta_l);
+        cal->v_alpha = cal->v_l * cal->drive_cos;
+        cal->v_beta  = cal->v_l * cal->drive_sin;
     } else if ((cal->phase == XMC_L1000) && cal->n < cal->n_end) {
-        cal->theta_l2 = advance_phase(cal->theta_l2, XMC_2PI * c->f_l2 / c->fs);
-        cal->v_alpha = cal->v_l2 * cosf(cal->theta_l2);
-        cal->v_beta  = cal->v_l2 * sinf(cal->theta_l2);
+        cal->theta_l2 = advance_phase(cal->theta_l2, cal->step_l2);
+        drive_basis(cal, cal->theta_l2);
+        cal->v_alpha = cal->v_l2 * cal->drive_cos;
+        cal->v_beta  = cal->v_l2 * cal->drive_sin;
     } else {
         cal->v_alpha = cal->v_beta = 0.0f;
     }

@@ -180,6 +180,7 @@ fields:
         - { id_name: FAULT_POSITION_LIMIT, id: 16, comment: 位置超限 }
         - { id_name: FAULT_BUSCOM_RUN, id: 17, comment: 总线通讯异常 }
         - { id_name: FAULT_OBS_RUN, id: 18, comment: 观测器运行异常 }
+        - { id_name: FAULT_CURRENT_SAMPLE, id: 19, comment: 电流采样异常 }
   - {
       field: vbus,
       name: 母线电压,
@@ -205,3 +206,32 @@ fields:
       val_type: FLD_F32,
       default: 0.0,
     }
+  - { field: ctrl_max_us, name: 控制耗时峰值, id_name: DATA_CTRL_MAX_US, unit: μs, val_type: FLD_F32, default: 0.0 }
+  - { field: peak_max_us, name: 顶点至控制完成, id_name: DATA_PEAK_MAX_US, unit: μs, val_type: FLD_F32, default: 0.0 }
+  - { field: valley_max_us, name: 谷点至选相完成, id_name: DATA_VALLEY_MAX_US, unit: μs, val_type: FLD_F32, default: 0.0 }
+  - { field: voltage_d, name: D轴电压, id_name: DATA_VOLTAGE_D, unit: V, val_type: FLD_F32, default: 0.0 }
+  - { field: voltage_q, name: Q轴电压, id_name: DATA_VOLTAGE_Q, unit: V, val_type: FLD_F32, default: 0.0 }
+  - { field: voltage_use, name: 电压利用率, id_name: DATA_VOLTAGE_USE, unit: "%", val_type: FLD_F32, default: 0.0 }
+  - { field: current_saturated, name: 电流环饱和, id_name: DATA_CURRENT_SATURATED, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: adc1_raw, name: ADC1原始值, id_name: DATA_ADC1_RAW, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: adc2_raw, name: ADC2原始值, id_name: DATA_ADC2_RAW, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: zero_w1, name: W相 ADC1 零点, id_name: DATA_ZERO_W1, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: zero_v1, name: V相 ADC1 零点, id_name: DATA_ZERO_V1, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: zero_u2, name: U相 ADC2 零点, id_name: DATA_ZERO_U2, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: zero_v2, name: V相 ADC2 零点, id_name: DATA_ZERO_V2, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: sample_pair, name: 采样相组, id_name: DATA_SAMPLE_PAIR, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: sample_errors, name: 采样异常计数, id_name: DATA_SAMPLE_ERRORS, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: zero_noise, name: 零点噪声峰峰值, id_name: DATA_ZERO_NOISE, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: limit_flags, name: 限幅状态, id_name: DATA_LIMIT_FLAGS, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: enc_raw_angle, name: 编码器原始角, id_name: DATA_ENC_RAW_ANGLE, unit: "rad", val_type: FLD_F32, default: 0.0 }
+  - { field: enc_pll_angle, name: PLL机械角, id_name: DATA_ENC_PLL_ANGLE, unit: "rad", val_type: FLD_F32, default: 0.0 }
+  - { field: enc_error, name: PLL角度残差, id_name: DATA_ENC_ERROR, unit: "rad", val_type: FLD_F32, default: 0.0 }
+  - { field: enc_interval_us, name: 编码器采样间隔, id_name: DATA_ENC_INTERVAL_US, unit: "us", val_type: FLD_F32, default: 0.0 }
+  - { field: enc_errors, name: 编码器通信错误计数, id_name: DATA_ENC_ERRORS, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: enc_age_us, name: 编码器样本年龄, id_name: DATA_ENC_AGE_US, unit: "us", val_type: FLD_F32, default: 0.0 }
+  - { field: slot_motion_us, name: 运动规划时隙最大耗时, id_name: DATA_SLOT_MOTION_US, unit: "us", val_type: FLD_F32, default: 0.0 }
+  - { field: slot_measure_us, name: 测量时隙最大耗时, id_name: DATA_SLOT_MEASURE_US, unit: "us", val_type: FLD_F32, default: 0.0 }
+  - { field: slot_config_us, name: 配置时隙最大耗时, id_name: DATA_SLOT_CONFIG_US, unit: "us", val_type: FLD_F32, default: 0.0 }
+  - { field: slot_position_us, name: 位置时隙最大耗时, id_name: DATA_SLOT_POSITION_US, unit: "us", val_type: FLD_F32, default: 0.0 }
+  - { field: slot_velocity_us, name: 速度时隙最大耗时, id_name: DATA_SLOT_VELOCITY_US, unit: "us", val_type: FLD_F32, default: 0.0 }
+  - { field: slot_fast_us, name: 纯快环时隙最大耗时, id_name: DATA_SLOT_FAST_US, unit: "us", val_type: FLD_F32, default: 0.0 }

@@ -27,6 +27,35 @@ typedef enum
     DATA_VBUS = 0x13, /* 母线电压 */
     DATA_DRIVER_TEMP = 0x14, /* 驱动温度 */
     DATA_THETA_ELEC_REF = 0x15, /* 开环指令电角度 */
+    DATA_CTRL_MAX_US = 0x16, /* 控制耗时峰值 */
+    DATA_PEAK_MAX_US = 0x17, /* 顶点至控制完成 */
+    DATA_VALLEY_MAX_US = 0x18, /* 谷点至选相完成 */
+    DATA_VOLTAGE_D = 0x19, /* D轴电压 */
+    DATA_VOLTAGE_Q = 0x1A, /* Q轴电压 */
+    DATA_VOLTAGE_USE = 0x1B, /* 电压利用率 */
+    DATA_CURRENT_SATURATED = 0x1C, /* 电流环饱和 */
+    DATA_ADC1_RAW = 0x1D, /* ADC1原始值 */
+    DATA_ADC2_RAW = 0x1E, /* ADC2原始值 */
+    DATA_ZERO_W1 = 0x1F, /* W相 ADC1 零点 */
+    DATA_ZERO_V1 = 0x20, /* V相 ADC1 零点 */
+    DATA_ZERO_U2 = 0x21, /* U相 ADC2 零点 */
+    DATA_ZERO_V2 = 0x22, /* V相 ADC2 零点 */
+    DATA_SAMPLE_PAIR = 0x23, /* 采样相组 */
+    DATA_SAMPLE_ERRORS = 0x24, /* 采样异常计数 */
+    DATA_ZERO_NOISE = 0x25, /* 零点噪声峰峰值 */
+    DATA_LIMIT_FLAGS = 0x26, /* 限幅状态 */
+    DATA_ENC_RAW_ANGLE = 0x27, /* 编码器原始角 */
+    DATA_ENC_PLL_ANGLE = 0x28, /* PLL机械角 */
+    DATA_ENC_ERROR = 0x29, /* PLL角度残差 */
+    DATA_ENC_INTERVAL_US = 0x2A, /* 编码器采样间隔 */
+    DATA_ENC_ERRORS = 0x2B, /* 编码器通信错误计数 */
+    DATA_ENC_AGE_US = 0x2C, /* 编码器样本年龄 */
+    DATA_SLOT_MOTION_US = 0x2D, /* 运动规划时隙最大耗时 */
+    DATA_SLOT_MEASURE_US = 0x2E, /* 测量时隙最大耗时 */
+    DATA_SLOT_CONFIG_US = 0x2F, /* 配置时隙最大耗时 */
+    DATA_SLOT_POSITION_US = 0x30, /* 位置时隙最大耗时 */
+    DATA_SLOT_VELOCITY_US = 0x31, /* 速度时隙最大耗时 */
+    DATA_SLOT_FAST_US = 0x32, /* 纯快环时隙最大耗时 */
 } eObsData;
 
 typedef enum
@@ -52,6 +81,7 @@ typedef enum
     FAULT_POSITION_LIMIT = 16, /* 位置超限 */
     FAULT_BUSCOM_RUN = 17, /* 总线通讯异常 */
     FAULT_OBS_RUN = 18, /* 观测器运行异常 */
+    FAULT_CURRENT_SAMPLE = 19, /* 电流采样异常 */
 } eFault;
 
 typedef struct
@@ -77,9 +107,38 @@ typedef struct
     float *vbus;
     float *driver_temp;
     float *theta_elec_ref;
+    float *ctrl_max_us;
+    float *peak_max_us;
+    float *valley_max_us;
+    float *voltage_d;
+    float *voltage_q;
+    float *voltage_use;
+    float *current_saturated;
+    float *adc1_raw;
+    float *adc2_raw;
+    float *zero_w1;
+    float *zero_v1;
+    float *zero_u2;
+    float *zero_v2;
+    float *sample_pair;
+    float *sample_errors;
+    float *zero_noise;
+    float *limit_flags;
+    float *enc_raw_angle;
+    float *enc_pll_angle;
+    float *enc_error;
+    float *enc_interval_us;
+    float *enc_errors;
+    float *enc_age_us;
+    float *slot_motion_us;
+    float *slot_measure_us;
+    float *slot_config_us;
+    float *slot_position_us;
+    float *slot_velocity_us;
+    float *slot_fast_us;
 } tObsData;
 
-#define DATA_NUM 0x16
+#define DATA_NUM 0x33
 
 #define DATA_FIELDS(X) \
     X(DATA_CURRENT_U, current_u, FLD_F32) \
@@ -102,5 +161,34 @@ typedef struct
     X(DATA_FAULT, fault, FLD_U8) \
     X(DATA_VBUS, vbus, FLD_F32) \
     X(DATA_DRIVER_TEMP, driver_temp, FLD_F32) \
-    X(DATA_THETA_ELEC_REF, theta_elec_ref, FLD_F32)
+    X(DATA_THETA_ELEC_REF, theta_elec_ref, FLD_F32) \
+    X(DATA_CTRL_MAX_US, ctrl_max_us, FLD_F32) \
+    X(DATA_PEAK_MAX_US, peak_max_us, FLD_F32) \
+    X(DATA_VALLEY_MAX_US, valley_max_us, FLD_F32) \
+    X(DATA_VOLTAGE_D, voltage_d, FLD_F32) \
+    X(DATA_VOLTAGE_Q, voltage_q, FLD_F32) \
+    X(DATA_VOLTAGE_USE, voltage_use, FLD_F32) \
+    X(DATA_CURRENT_SATURATED, current_saturated, FLD_F32) \
+    X(DATA_ADC1_RAW, adc1_raw, FLD_F32) \
+    X(DATA_ADC2_RAW, adc2_raw, FLD_F32) \
+    X(DATA_ZERO_W1, zero_w1, FLD_F32) \
+    X(DATA_ZERO_V1, zero_v1, FLD_F32) \
+    X(DATA_ZERO_U2, zero_u2, FLD_F32) \
+    X(DATA_ZERO_V2, zero_v2, FLD_F32) \
+    X(DATA_SAMPLE_PAIR, sample_pair, FLD_F32) \
+    X(DATA_SAMPLE_ERRORS, sample_errors, FLD_F32) \
+    X(DATA_ZERO_NOISE, zero_noise, FLD_F32) \
+    X(DATA_LIMIT_FLAGS, limit_flags, FLD_F32) \
+    X(DATA_ENC_RAW_ANGLE, enc_raw_angle, FLD_F32) \
+    X(DATA_ENC_PLL_ANGLE, enc_pll_angle, FLD_F32) \
+    X(DATA_ENC_ERROR, enc_error, FLD_F32) \
+    X(DATA_ENC_INTERVAL_US, enc_interval_us, FLD_F32) \
+    X(DATA_ENC_ERRORS, enc_errors, FLD_F32) \
+    X(DATA_ENC_AGE_US, enc_age_us, FLD_F32) \
+    X(DATA_SLOT_MOTION_US, slot_motion_us, FLD_F32) \
+    X(DATA_SLOT_MEASURE_US, slot_measure_us, FLD_F32) \
+    X(DATA_SLOT_CONFIG_US, slot_config_us, FLD_F32) \
+    X(DATA_SLOT_POSITION_US, slot_position_us, FLD_F32) \
+    X(DATA_SLOT_VELOCITY_US, slot_velocity_us, FLD_F32) \
+    X(DATA_SLOT_FAST_US, slot_fast_us, FLD_F32)
 #endif

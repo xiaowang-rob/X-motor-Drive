@@ -1,5 +1,17 @@
 add_subdirectory(protocol)
 
+# TIM1 control and capture share a 25 us half-period, including in Debug.
+set(XDR_HOT_OPT "O2" CACHE STRING "Optimization of the TIM1 control path in Release")
+set_property(CACHE XDR_HOT_OPT PROPERTY STRINGS Os O2 O3)
+if(NOT XDR_HOT_OPT MATCHES "^(Os|O2|O3)$")
+    message(FATAL_ERROR "XDR_HOT_OPT must be Os, O2 or O3")
+endif()
+set_source_files_properties(
+        motor/calibration/mc_rl.c motor/calibration/xmotor_calib.c
+        motor/mc_motor.c motor/control/mc_controller.c motor/control/mc_motion.c
+        motor/control/mc_pwm.c motor/sensor/mc_sensor.c services/gate_drv.c abs/sample.c
+        PROPERTIES COMPILE_OPTIONS "-$<IF:$<CONFIG:Release>,${XDR_HOT_OPT},O2>")
+
 # ---------------------------------------------------------------------------
 # 抽象接口层：abs/ 里的设备抽象头 + utils/ 里的通用工具头。
 # BSP 与业务层都只依赖这里的声明，不直接依赖对方实现。
@@ -46,6 +58,12 @@ target_include_directories(motor_drive PUBLIC
 )
 
 target_link_libraries(motor_drive PUBLIC bsp protocol)
+# Limit IPO to the algorithm archive. Leave ISR entry points, HAL and USB
+# in separate translation units, and keep Debug free of LTO.
+option(XDR_MOTOR_LTO "Link-time optimization for Release motor algorithms" ON)
+if(XDR_MOTOR_LTO)
+    set_property(TARGET motor_drive PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+endif()
 target_compile_definitions(motor_drive PRIVATE $<$<NOT:$<CONFIG:Debug>>:NDEBUG>)
 
 # ---------------------------------------------------------------------------
@@ -67,7 +85,7 @@ add_library(motor_services STATIC
         services/gate_drv.c
         services/obsdata.c
         services/parameters.c
-        services/protection.c
+        services/fault_log.c
 )
 
 target_include_directories(motor_services PUBLIC

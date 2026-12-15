@@ -21,7 +21,7 @@ from app.parameter_input import ParameterInput
 from app.calibration_card import CalibrationCard
 from app.config_page import COMMUNICATION_PARAMS, MOTOR_PARAMS, PROTECTION_PAGES
 from app.control_page import (
-    ControlPage, MODE_PAGE_MODES, WAVE_CHANNEL_COUNT, WAVE_CHANNELS,
+    ControlPage, MODE_PAGE_MODES, WAVE_CHANNEL_COUNT, CUSTOMER_CHANNELS,
 )
 from app.services import payload_codec as codec
 from app.waveform_widget import WaveformWidget
@@ -78,6 +78,23 @@ class UITest(unittest.TestCase):
                 serial.request_close("模拟测试结束")
                 wait_for(lambda: not serial._busy and not serial.is_connected)
                 self.assertFalse(service._connected)
+
+    def test_limits_are_not_faults(self):
+        service = self.window.device_service
+        base = codec.pack_heartbeat([3, 0, 16, 35, 0]) + struct.pack("<fff", 3, 0.2, 3)
+        service._handle_heartbeat(base + b"\x07")
+        self.assertEqual(service.status.indicators["limits"].text(), "电流/速度/位置")
+        error = service.status.indicators["error"].text()
+        service._handle_heartbeat(base + b"\x00")
+        self.assertEqual(service.status.indicators["limits"].text(), "—")
+        self.assertEqual(service.status.indicators["error"].text(), error)
+
+    def test_legacy_firmware_rejects_voltage_gains(self):
+        service = self.window.device_service
+        with patch.object(service, "_connected", True), patch.object(service, "_write_locked", False), \
+                patch.object(service, "_voltage_pi", False), patch.object(service, "_send_payload") as send:
+            service._write_parameter(Pidx.PARAM_DCLKP, 0.2)
+            send.assert_not_called()
 
     def test_write_mismatch_never_applies(self):
         service = self.window.device_service
@@ -298,7 +315,8 @@ class UITest(unittest.TestCase):
         self.app.processEvents()
         page = w.control_page
         self.assertEqual(len(page.wave_ch), WAVE_CHANNEL_COUNT)
-        for combo, choices in zip(page.wave_ch, WAVE_CHANNELS):
+        choices = CUSTOMER_CHANNELS
+        for combo in page.wave_ch:
             self.assertEqual(combo.itemText(0), "未选择")
             self.assertEqual(combo.count(), len(choices) + 1)
             for index, channel_id in enumerate(choices, 1):
@@ -344,8 +362,9 @@ class UITest(unittest.TestCase):
     def test_pause_freezes_same_three_phase_frame(self):
         page = ControlPage()
         try:
-            for combo in page.wave_ch:
-                combo.setCurrentIndex(1)
+            page.developer_mode.setChecked(True)
+            for combo, channel in zip(page.wave_ch, (Didx.DATA_CURRENT_U, Didx.DATA_CURRENT_V, Didx.DATA_CURRENT_W)):
+                combo.setCurrentIndex(tuple(OBSDATA).index(channel) + 1)
             page._start_all_waves()
             for row, value in enumerate((-0.181, -4.503, 4.684)):
                 page.add_wave_batch([row], [value])
@@ -360,6 +379,36 @@ class UITest(unittest.TestCase):
                 self.assertEqual(page.wave_canvas._display[row][-1], value)
                 self.assertEqual(page.wave_values[row].text(), f"{value:.3f}")
                 self.assertEqual(page.wave_canvas.value_labels[row].toPlainText(), f"{value:.3f}")
+        finally:
+            page.deleteLater()
+
+    def test_developer_wave_channels(self):
+        page = ControlPage()
+        requests = []
+        page.action_requested.connect(lambda action, data: requests.append((action, data)))
+        try:
+            self.assertFalse(page.developer_mode.isChecked())
+            self.assertNotIn(Didx.DATA_PEAK_MAX_US, CUSTOMER_CHANNELS)
+            page.wave_ch[0].setCurrentIndex(1)
+            page._toggle_wave_row(0)
+            requests.clear()
+            page.developer_mode.setChecked(True)
+            self.assertFalse(requests)
+            for combo in page.wave_ch:
+                self.assertEqual(tuple(combo.itemData(i) for i in range(1, combo.count())), tuple(OBSDATA))
+            for row in (1, 2):
+                page.wave_ch[row].setCurrentIndex(tuple(OBSDATA).index(Didx.DATA_PEAK_MAX_US) + 1)
+            page._start_all_waves()
+            requests.clear()
+            page.developer_mode.setChecked(False)
+            self.assertEqual(requests, [("wave_start", {"channels": [(0, Didx.DATA_CURRENT)]})])
+            self.assertEqual(page._wave_rows, [True, False, False])
+            self.assertIsNone(page.wave_ch[1].currentData())
+            page.developer_mode.setChecked(True)
+            page.wave_ch[0].setCurrentIndex(tuple(OBSDATA).index(Didx.DATA_CURRENT_D) + 1)
+            requests.clear()
+            page.developer_mode.setChecked(False)
+            self.assertEqual(requests, [("wave_stop", None)])
         finally:
             page.deleteLater()
 

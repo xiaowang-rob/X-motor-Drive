@@ -7,7 +7,6 @@
 #include "bsp_mcu.h"
 #include "bsp_math.h"
 
-#define AS5047_RESOLUTION 16384U
 
 typedef enum {
     AS5047_PHASE_IDLE = 0,
@@ -93,7 +92,7 @@ static void as5047_callback(tBspEncSpiResult result, void *context) {
     uint16_t raw = (uint16_t)(frame & 0x3FFFU);
     tEncSample sample = {
         .ts_us = bsp_time_us(),
-        .angle_rad = (float)raw * (MATH_2PI / (float)AS5047_RESOLUTION),
+        .raw = raw,
         .angle_kind = BSP_ANGLE_MECHANICAL,
         .referenced = true,
     };
@@ -153,6 +152,7 @@ static bool as5047_read(void *dev, tEncSample *sample) {
     bool valid = inst->latest_valid;
     if (valid)
         *sample = inst->latest;
+    sample->errors = inst->error_count;
     __set_PRIMASK(primask);
     return valid;
 }

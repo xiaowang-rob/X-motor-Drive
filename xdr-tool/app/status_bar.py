@@ -22,7 +22,7 @@ from qfluentwidgets import (
 from app.ui_components import preview_button, SurfaceCard, style_console_line
 
 # 上位机软件版本；固件版本由 CMD_CONNECT 回包回填。
-TOOL_VERSION = "0.1.0"
+TOOL_VERSION = "0.3.0"
 
 
 class FirmwareFileEdit(LineEdit):
@@ -151,6 +151,7 @@ class StatusBar(QWidget):
             ("voltage", "母线电压", "—"),
             ("temperature", "设备温度", "—"),
             ("state", "电机状态", "—"),
+            ("limits", "限幅", "—"),
             ("error", "错误", "—"),
         ]
         for index, (key, title, value) in enumerate(items):
@@ -168,7 +169,7 @@ class StatusBar(QWidget):
             self.indicators[key] = label
             status.addLayout(group, 1)
         self.system_reset_button = preview_button("系统复位")
-        self.reset_button = preview_button("核心复位")
+        self.reset_button = preview_button("清除错误")
         status.addWidget(self.system_reset_button)
         status.addWidget(self.reset_button)
         self.system_reset_button.clicked.connect(
@@ -234,6 +235,8 @@ class StatusBar(QWidget):
                 label = self.indicators[key]
                 display = str(value)
                 if label.text() != display:
+                    if key == "limits":
+                        label.setStyleSheet("color: #e59a25;" if display != "—" else "")
                     label.setText(display)
                 self.status_changed.emit(key, value)
 

@@ -256,6 +256,7 @@ class SerialService(QObject):
             self._send_queue = CommandQueue(maxsize=100)
             self._session += 1
             self._stream_errors = self._stream_overruns = self._stream_received = 0
+            self._heartbeat_format = b"\x01"
             self._last_heartbeat = time.monotonic()
             self._ready = False
             self.is_connected = True
@@ -388,7 +389,7 @@ class SerialService(QObject):
                 self._transport_failed.emit("心跳超时", self._session)
                 break
             if now >= deadline:
-                cmd_id, payload = CmdId.CMD_HEARTBEAT, b"\x01"
+                cmd_id, payload = CmdId.CMD_HEARTBEAT, self._heartbeat_format
                 deadline = now + period
             else:
                 try:
@@ -475,7 +476,8 @@ class SerialService(QObject):
             self._pending_decoder = None
         self._incoming.emit(cmd_id, payload, self._session)
 
-    def confirm_handshake(self):
+    def confirm_handshake(self, limit_flags=False):
+        self._heartbeat_format = b"\x02" if limit_flags else b"\x01"
         self._ready = self.is_connected and not self._closing
         return self._ready
 

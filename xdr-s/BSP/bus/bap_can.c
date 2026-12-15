@@ -94,6 +94,8 @@ static bool can_bus_open(void *dev, uint32_t std_id) {
         return false;
     if (!can_config_filter(can, std_id))
         return false;
+    // FIFO draining must be preemptible by TIM1 (priority 0).
+    HAL_NVIC_SetPriority(FDCAN2_IT0_IRQn, 2U, 0U);
     if (HAL_FDCAN_Start(can->hcan) != HAL_OK)
         return false;
     if (HAL_FDCAN_ActivateNotification(

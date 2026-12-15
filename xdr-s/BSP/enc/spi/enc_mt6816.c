@@ -7,7 +7,6 @@
 #include "bsp_mcu.h"
 #include "bsp_math.h"
 
-#define MT6816_RESOLUTION 16384U
 #define MT6816_CMD_HIGH 0x83ffU
 #define MT6816_CMD_LOW 0x84ffU
 typedef enum {
@@ -105,7 +104,7 @@ static void mt6816_callback(tBspEncSpiResult result, void *context) {
     const uint16_t raw = frame >> 2;
     tEncSample sample = {
         .ts_us = bsp_time_us(),
-        .angle_rad = (float)raw * (MATH_2PI / (float)MT6816_RESOLUTION),
+        .raw = raw,
         .angle_kind = BSP_ANGLE_MECHANICAL,
         .referenced = true,
     };
@@ -164,6 +163,7 @@ static bool mt6816_read(void *dev, tEncSample *sample) {
     bool valid = inst->latest_valid;
     if (valid)
         *sample = inst->latest;
+    sample->errors = inst->error_count;
     __set_PRIMASK(primask);
     return valid;
 }

@@ -39,6 +39,7 @@ MOTOR_PARAMS = (
     Pidx.PARAM_QCLKP,
     Pidx.PARAM_QCLKI,
     Pidx.PARAM_CFALPHA,
+    Pidx.PARAM_CURRENT_FEEDFORWARD,
 )
 
 OBSERVER_PAGES = (
@@ -120,8 +121,7 @@ PROTECTION_PAGES = (
     Pidx.PARAM_UNDERVOLTAGE_THRESHOLD,
     Pidx.PARAM_OVERVOLTAGE_THRESHOLD,
     Pidx.PARAM_OVERTEMP_THRESHOLD,
-    Pidx.PARAM_PRO_TOLERANCE,
-    Pidx.PARAM_PRO_TOLERANCE_TIME_MS,
+    Pidx.PARAM_MOTOR_MAX_CURRENT,
 )
 
 # 校准卡片配置：with_inputs 启用独立电流/速度输入，actions 为 (命令 ID, 按钮文字)。
@@ -149,7 +149,7 @@ CALIBRATIONS = {
         with_inputs=True,
         actions=((CmdId.CMD_OBS_TUNNING, "观测器校准"),),
         help_text=(
-            "按设备当前配置校准观测器。外置 SPI 编码器校准时，电机将空载正反各转约一圈。"
+            "按设备当前配置校准观测器。SPI 编码器校准时，电机将空载正反各转约一圈。"
             "请填写相电流上限和机械转速上限（rad/s）。其他观测器返回未实现。"
         ),
     ),

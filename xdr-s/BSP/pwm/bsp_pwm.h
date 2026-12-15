@@ -21,8 +21,23 @@
 #define POWER12V_GPIO_PIN GPIO_PIN_9 // 高电平使能
 
 // TIM1 更新中断转发及控制节拍注册。
+typedef struct {
+    uint32_t control_cycles, control_start;
+    uint16_t peak_delay, valley_delay, check_count;
+    uint8_t switching, down, in_control, slot;
+} tPwmTiming;
+extern volatile tPwmTiming pwm_timing;
+
+// Maxima of a single run, frozen after release. Units are core cycles.
+typedef struct {
+    uint32_t ctrl, peak, valley;
+    uint32_t slot[6];
+    bool running;
+} tPwmMaxima;
+extern volatile tPwmMaxima pwm_maxima;
+void pwm_timing_run(bool running);
 void bsp_pwm_irq(void);
-void pwm_register_callback(void (*up_cb)(void), void (*down_cb)(void));
+void pwm_register_callback(void (*control)(void), void (*valley)(void));
 
 // 驱动句柄
 const tPwmDevHandle *Get_MCU_PWMHandle(void);

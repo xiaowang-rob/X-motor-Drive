@@ -32,23 +32,24 @@ bool enc_init(tEncoder *enc, const tEncDevHandle *handle, void *cfg) {
     return true;
 }
 
-void enc_task(tEncoder *enc) {
-    if (!enc)
-        return;
-
-    if (!enc->handle->ops->read(enc->handle->dev, &enc->sample)) {
-        // 读取失败：滑动计数向失效方向走
-        enc->valid_counter = (enc->valid_counter < ENCODER_VALID_COUNT_MAX)
-                                 ? (uint16_t)(enc->valid_counter + 10U)
-                                 : ENCODER_VALID_COUNT_MAX;
+bool enc_task(tEncoder *enc) {
+    tEncSample next = {0};
+    bool valid = enc->handle->ops->read(enc->handle->dev, &next);
+    // SPI errors count completed failures, never foreground polls while DMA is busy.
+    uint32_t failures = next.errors - enc->sample.errors;
+    enc->sample.errors = next.errors;
+    if (failures) {
+        uint32_t score = enc->valid_counter + (failures > 11U ? 11U : failures) * 10U;
+        enc->valid_counter = score > ENCODER_VALID_COUNT_MAX ? ENCODER_VALID_COUNT_MAX : score;
         if (enc->valid_counter > ENCODER_ERR_VALID_LIMIT)
             enc->dstate = DEV_RUN_ERROR;
-        return;
     }
-
-    // 读取成功：计数向有效方向衰减
-    enc->valid_counter =
-        (enc->valid_counter > 0U) ? (uint16_t)(enc->valid_counter - 1U) : 0U;
+    if (!valid || (enc->sample.referenced && next.ts_us == enc->sample.ts_us))
+        return false;
+    enc->sample = next;
+    if (enc->valid_counter)
+        --enc->valid_counter;
     if (enc->valid_counter <= ENCODER_ERR_VALID_LIMIT)
         enc->dstate = DEV_RUNNING;
+    return true;
 }

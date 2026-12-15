@@ -67,7 +67,7 @@ commands:
       - { name: hw_version_max, type: FLD_U32, size: 4, offset: 8 }
   - id_name: CMD_HEARTBEAT
     id: "0xFB"
-    comment: 心跳状态与示波独立；空请求返回基础字段，单字节 0x01 请求追加三个 f32（电流 A、占空比 0~1、额定电流 A）
+    comment: 心跳状态与示波独立；空请求返回基础字段，单字节 0x01 请求追加三个 f32（电流 A、占空比 0~1、额定电流 A）；0x02 再追加限幅位图 u8（电流 1、速度 2、位置 4）
     request: []
     response:
       - { name: state, type: FLD_U8, size: 1, offset: 0 }
@@ -77,7 +77,7 @@ commands:
       - { name: motor_temp, type: FLD_U8, unit: °C, size: 1, offset: 5 }
   - id_name: CMD_CORE_NRST
     id: "0xFD"
-    comment: 核心复位
+    comment: 清除错误，保持电机释放
     request: []
     response: feedback
   - id_name: CMD_SYSTEM_RESET
@@ -427,3 +427,10 @@ commands:
         max_count: 5
         size: null
         offset: 1
+  - id_name: CMD_FAULT_LOG
+    id: "0xCB"
+    comment: 首次故障锁存时上报现场文本
+    kind: event
+    request: []
+    response:
+      - { name: text, type: STRING, encoding: utf-8, size: null, offset: 0 }

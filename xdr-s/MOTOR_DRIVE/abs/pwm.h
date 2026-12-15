@@ -5,9 +5,6 @@
 
 typedef struct {
     uint16_t pwm_arr;
-    uint16_t ticTs;
-    uint16_t ticTn;
-    uint16_t ticTd;
 } tPwmCfg;
 // 驱动接口（板级实现）；handle 为驱动实例
 typedef struct {

@@ -8,11 +8,21 @@
 #include "control/mc_pwm.h"
 #include "sensor/mc_sensor.h"
 
+enum {
+    MC_SLOT_MOTION,
+    MC_SLOT_MEASURE,
+    MC_SLOT_CONFIG,
+    MC_SLOT_POSITION,
+    MC_SLOT_VELOCITY,
+    MC_SLOT_FAST
+};
+
 typedef struct {
     /* 服务层负责采样与 PWM 同步，以及反馈监管。回调不可重入 motor。 */
     void (*read_sample)(tMcSample *sample);
     void (*write_pwm)(const tPwm *pwm);
     void (*set_enable)(bool enabled);
+    bool (*can_enable)(void);
 } tMotorOps;
 
 /* 应用持有实例，可直接读取反馈。跨中断读取同一拍的多个字段时使用临界区。
@@ -55,10 +65,13 @@ bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 // 保留三方向扫幅入口供对照验证。
 bool motor_rl_sweep_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 bool motor_rl_diagnostic_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
+void motor_rl_poll(tMotorCtrl *motor);
 void motor_rl_abort(tMotorCtrl *motor, eCalibrationResult result);
-bool motor_current_tune(tParameter *param, float vbus, float pwm_hz);
+bool motor_current_tune(tParameter *param, float pwm_hz);
 bool motor_rl_apply(tMotorCtrl *motor, tParameter *param);
 /* 每 dt 调用一次，单一周期入口，不得并发/重入。 */
 void motor_tick(tMotorCtrl *motor);
+enum { LIMIT_CURRENT = 1, LIMIT_SPEED = 2, LIMIT_POSITION = 4 };
+uint8_t motor_limit_flags(const tMotorCtrl *m);
 
 #endif

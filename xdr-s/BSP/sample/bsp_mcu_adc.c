@@ -1,5 +1,6 @@
-// ADC1/TIM1 采集三相电流，ADC3/TIM2 采集母线电压和温度。
+// ADC12/TIM1 采集三相电流，ADC3/TIM2 采集母线电压和温度。
 #include "bsp_adc.h"
+#include "bsp_pwm.h"
 
 static const uint8_t TEMP_TABLE[256] = {
     120, 120, 120, 120, 120, 120, 120, 120, 120, 115, 110, 106, 102, 99, 96, 93,
@@ -20,12 +21,13 @@ static const uint8_t TEMP_TABLE[256] = {
     5,   5,   5,   5,   5,   5,   5,   5,   5,   4,   4,   4,   4,   4,  4,  4,
 };
 typedef struct MCU_ADC_DEVICE {
-    volatile uint16_t cur_adc_buf[CUR_ADC_SEQ_LEN];
+    volatile uint32_t cdr;
+    tCurrentPair armed;
     volatile uint16_t vt_adc_buf[VT_ADC_SEQ_LEN];
 } tMcuAdcDev;
 static tMcuAdcDev mcu_adc;
 
-static const float current_scale = 3.3f * SENSE_CUR_GAIN / 4095.0f;
+
 /* ADC3 右对齐 12 位。母线用完整结果，温度表使用 8 位索引。 */
 #define VT_ADC_FULL_SCALE 4095.0f
 static const float vbus_scale = 3.3f * SENSE_VBUS_GAIN / VT_ADC_FULL_SCALE;
@@ -98,6 +100,7 @@ static bool vt_open(volatile uint16_t *adc_buf) {
     LL_DMA_SetDataLength(VT_ADC_DMA, VT_ADC_DMA_CH, VT_ADC_SEQ_LEN);
     LL_DMA_ClearFlag_GI4(VT_ADC_DMA);
 #if XDR_PSIF_BENCH
+    NVIC_SetPriority(DMA1_Channel4_IRQn, NVIC_EncodePriority(NVIC_GetPriorityGrouping(), 1U, 0U));
     LL_DMA_EnableIT_TC(VT_ADC_DMA, VT_ADC_DMA_CH);
 #endif
     LL_DMA_EnableChannel(VT_ADC_DMA, VT_ADC_DMA_CH);
@@ -106,26 +109,61 @@ static bool vt_open(volatile uint16_t *adc_buf) {
     return true;
 }
 
-static bool current_open(volatile uint16_t *adc_buf) {
-    // 保持 U/V/W 单次顺序采样，覆盖旧 CubeMX 初始化中的 16 倍过采样。
-    LL_ADC_SetOverSamplingScope(CUR_ADC, LL_ADC_OVS_DISABLE);
-    if (LL_ADC_GetOverSamplingScope(CUR_ADC) != LL_ADC_OVS_DISABLE)
+static void current_config(ADC_TypeDef *adc) {
+    LL_ADC_REG_SetSequencerLength(adc, LL_ADC_REG_SEQ_SCAN_DISABLE);
+    LL_ADC_REG_SetDMATransfer(adc, LL_ADC_REG_DMA_TRANSFER_NONE);
+    // ES0430 2.7.6: avoid shifted slave data with a single CDR DMA.
+    LL_ADC_REG_SetOverrun(adc, LL_ADC_REG_OVR_DATA_OVERWRITTEN);
+    LL_ADC_SetOverSamplingDiscont(adc, LL_ADC_OVS_REG_CONT);
+#if XDR_CURRENT_OSR == 1
+    LL_ADC_SetOverSamplingScope(adc, LL_ADC_OVS_DISABLE);
+#else
+    LL_ADC_SetOverSamplingScope(adc, LL_ADC_OVS_GRP_REGULAR_CONTINUED);
+#if XDR_CURRENT_OSR == 8
+    LL_ADC_ConfigOverSamplingRatioShift(adc, LL_ADC_OVS_RATIO_8, LL_ADC_OVS_SHIFT_RIGHT_3);
+#elif XDR_CURRENT_OSR == 16
+    LL_ADC_ConfigOverSamplingRatioShift(adc, LL_ADC_OVS_RATIO_16, LL_ADC_OVS_SHIFT_RIGHT_4);
+#else
+#error Unsupported XDR_CURRENT_OSR
+#endif
+#endif
+}
+
+static void select_pair(tCurrentPair pair) {
+    LL_ADC_REG_SetSequencerRanks(ADC1, LL_ADC_REG_RANK_1,
+                                 pair == PAIR_UV ? LL_ADC_CHANNEL_2 : LL_ADC_CHANNEL_3);
+    LL_ADC_REG_SetSequencerRanks(ADC2, LL_ADC_REG_RANK_1,
+                                 pair == PAIR_VW ? LL_ADC_CHANNEL_2 : LL_ADC_CHANNEL_1);
+}
+
+static bool current_open(tMcuAdcDev *dev) {
+    if (LL_ADC_IsEnabled(ADC2))
         return false;
-    if (!adc_enable(CUR_ADC))
+    LL_ADC_DisableDeepPowerDown(ADC2);
+    LL_ADC_EnableInternalRegulator(ADC2);
+    HAL_Delay(1);
+    LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_1, LL_ADC_SAMPLINGTIME_2CYCLES_5);
+    LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_2, LL_ADC_SAMPLINGTIME_2CYCLES_5);
+    current_config(ADC1);
+    current_config(ADC2);
+    dev->armed = PAIR_UW;
+    select_pair(dev->armed);
+    LL_ADC_SetMultimode(ADC12_COMMON, LL_ADC_MULTI_DUAL_REG_SIMULT);
+    LL_ADC_SetMultiDMATransfer(ADC12_COMMON, LL_ADC_MULTI_REG_DMA_UNLMT_RES12_10B);
+    if (!adc_enable(ADC2) || !adc_enable(ADC1))
         return false;
-    LL_DMA_DisableChannel(CUR_ADC_DMA, CUR_ADC_DMA_CH);
-    LL_DMA_SetMode(CUR_ADC_DMA, CUR_ADC_DMA_CH, LL_DMA_MODE_CIRCULAR);
-    LL_DMA_SetPeriphAddress(
-        CUR_ADC_DMA,
-        CUR_ADC_DMA_CH,
-        LL_ADC_DMA_GetRegAddr(CUR_ADC, LL_ADC_DMA_REG_REGULAR_DATA));
-    LL_DMA_SetMemoryAddress(CUR_ADC_DMA, CUR_ADC_DMA_CH, (uint32_t)adc_buf);
-    LL_DMA_SetDataLength(CUR_ADC_DMA, CUR_ADC_DMA_CH, CUR_ADC_SEQ_LEN);
-    LL_DMA_ClearFlag_GI1(CUR_ADC_DMA);
-    LL_DMA_EnableChannel(CUR_ADC_DMA, CUR_ADC_DMA_CH);
-    CUR_SET_DEF_SP();
-    LL_ADC_REG_StartConversion(CUR_ADC);
-    LL_TIM_EnableCounter(CUR_ADC_TIM);
+    LL_DMA_DisableChannel(DMA1, LL_DMA_CHANNEL_1);
+    LL_DMA_SetMode(DMA1, LL_DMA_CHANNEL_1, LL_DMA_MODE_CIRCULAR);
+    LL_DMA_SetPeriphSize(DMA1, LL_DMA_CHANNEL_1, LL_DMA_PDATAALIGN_WORD);
+    LL_DMA_SetMemorySize(DMA1, LL_DMA_CHANNEL_1, LL_DMA_MDATAALIGN_WORD);
+    LL_DMA_SetPeriphAddress(DMA1, LL_DMA_CHANNEL_1, (uint32_t)&ADC12_COMMON->CDR);
+    LL_DMA_SetMemoryAddress(DMA1, LL_DMA_CHANNEL_1, (uint32_t)&dev->cdr);
+    LL_DMA_SetDataLength(DMA1, LL_DMA_CHANNEL_1, 1U);
+    LL_DMA_ClearFlag_GI1(DMA1);
+    LL_DMA_EnableChannel(DMA1, LL_DMA_CHANNEL_1);
+    TIM1->CCR4 = TIM1->ARR - CUR_HALF_TICKS;
+    LL_ADC_REG_StartConversion(ADC1);
+    LL_TIM_EnableCounter(TIM1);
     return true;
 }
 
@@ -135,30 +173,72 @@ static bool sample_open(void *dev) {
     tMcuAdcDev *adc = (tMcuAdcDev *)dev;
     if (__get_IPSR() != 0U || LL_ADC_IsEnabled(CUR_ADC))
         return false;
-    if (!vt_open(adc->vt_adc_buf) || !current_open(adc->cur_adc_buf))
+    if (!vt_open(adc->vt_adc_buf) || !current_open(adc))
         return false;
 
     return true;
 }
 
-static void sample_point(void *dev, uint32_t tick) {
-    (void)dev;
-    CUR_SET_SP(tick);
+// The circular DMA owns CDR until TC. Consume once at the following
+// valley, before changing the pair and before the next fixed trigger.
+tCurrentFrame bsp_adc_take_current(void) {
+    tCurrentFrame frame = {.pair = mcu_adc.armed, .status = FRAME_MISSING};
+    if (LL_DMA_IsActiveFlag_TE1(DMA1)) frame.status = FRAME_DMA;
+    else if (LL_ADC_IsActiveFlag_OVR(ADC1)) frame.status = FRAME_OVR1;
+    else if (LL_ADC_IsActiveFlag_OVR(ADC2)) frame.status = FRAME_OVR2;
+    else if (LL_DMA_IsActiveFlag_TC1(DMA1)) {
+        frame.word = mcu_adc.cdr;
+        LL_DMA_ClearFlag_TC1(DMA1);
+        frame.status = FRAME_VALID;
+    }
+    return frame;
 }
 
-bool bsp_adc_take_current_frame(void) {
-    if (!LL_DMA_IsActiveFlag_TC1(CUR_ADC_DMA))
-        return false;
-    LL_DMA_ClearFlag_TC1(CUR_ADC_DMA);
-    return true;
-}
-
-static bool sample_current(void *dev, float raw[3]) {
-    tMcuAdcDev *adc = (tMcuAdcDev *)dev;
-    raw[0] = (adc->cur_adc_buf[CURRENT_U_CH] & 0xfffU) * current_scale;
-    raw[1] = (adc->cur_adc_buf[CURRENT_V_CH] & 0xfffU) * current_scale;
-    raw[2] = (adc->cur_adc_buf[CURRENT_W_CH] & 0xfffU) * current_scale;
-    return true;
+static tFrameStatus arm(void *dev, tCurrentPair next) {
+    tMcuAdcDev *adc = dev;
+    if (LL_DMA_IsActiveFlag_TE1(DMA1)) return FRAME_DMA;
+    if (LL_ADC_IsActiveFlag_OVR(ADC1)) return FRAME_OVR1;
+    if (LL_ADC_IsActiveFlag_OVR(ADC2)) return FRAME_OVR2;
+    if (!LL_ADC_REG_IsConversionOngoing(ADC1)) return FRAME_STOPPED;
+    // Reserve time for channel switching before the fixed OC4 edge.
+    const bool switching = next != adc->armed;
+    const uint32_t trigger = TIM1->CCR4;
+    const uint32_t cnt = TIM1->CNT;
+    const bool down = LL_TIM_GetDirection(TIM1) != LL_TIM_COUNTERDIRECTION_UP;
+    pwm_timing.check_count = (uint16_t)cnt;
+    pwm_timing.switching = switching;
+    pwm_timing.down = down;
+    if (down || LL_TIM_IsActiveFlag_UPDATE(TIM1) || cnt + 1024U >= trigger ||
+        (switching && cnt >= TIM1->ARR / 2U))
+        return FRAME_LATE;
+    LL_DMA_ClearFlag_TC1(DMA1);
+    if (switching) {
+        LL_ADC_REG_StopConversion(ADC1);
+        unsigned timeout = 128U;
+        while ((ADC1->CR | ADC2->CR) & (ADC_CR_ADSTART | ADC_CR_ADSTP))
+            if (!--timeout) return FRAME_TIMEOUT;
+        // ES0430 2.7.10: ADSTP may make the first conversion read channel 0.
+        // ADDIS/ADEN inserts the hardware dummy conversion on both ADCs.
+        LL_ADC_Disable(ADC1);
+        LL_ADC_Disable(ADC2);
+        timeout = 128U;
+        while ((ADC1->CR | ADC2->CR) & (ADC_CR_ADEN | ADC_CR_ADDIS))
+            if (!--timeout) return FRAME_TIMEOUT;
+        select_pair(next);
+        LL_ADC_ClearFlag_ADRDY(ADC1);
+        LL_ADC_ClearFlag_ADRDY(ADC2);
+        LL_ADC_Enable(ADC2);
+        LL_ADC_Enable(ADC1);
+        timeout = 128U;
+        while (!LL_ADC_IsActiveFlag_ADRDY(ADC2) || !LL_ADC_IsActiveFlag_ADRDY(ADC1))
+            if (!--timeout) return FRAME_TIMEOUT;
+        if (LL_TIM_GetDirection(TIM1) != LL_TIM_COUNTERDIRECTION_UP ||
+            LL_TIM_IsActiveFlag_UPDATE(TIM1) || TIM1->CNT + 128U >= trigger)
+            return FRAME_TIMEOUT;
+        LL_ADC_REG_StartConversion(ADC1);
+        adc->armed = next;
+    }
+    return FRAME_VALID;
 }
 
 static bool sample_vt(void *dev, float *vbus, uint8_t *temp) {
@@ -192,8 +272,7 @@ static bool sample_vt(void *dev, float *vbus, uint8_t *temp) {
 
 const tSampleOps sen_mcu_ops = {
     .open = sample_open,
-    .set_sample_point = sample_point,
-    .get_cur_raw = sample_current,
+    .arm = arm,
     .get_vt = sample_vt,
 };
 

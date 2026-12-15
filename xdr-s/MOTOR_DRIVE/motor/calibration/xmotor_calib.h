@@ -149,9 +149,10 @@ typedef struct {
     uint32_t n_half;        /* half-window boundary                       */
     uint64_t tick;          /* total samples (time base)                  */
     float theta_r, theta_l, theta_l2;
+    float step_r, step_l, step_l2;
+    float drive_sin, drive_cos; // reference used to generate the preceding voltage
     float v_alpha, v_beta;
     float v_r, v_l, v_l2;   /* excitation amplitudes [V]                  */
-    float amp_r, amp_l, amp_l2;
     /* accumulators: real/imag sums for Ua,Ub,Ia,Ib at the active frequency */
     float su_a_r, su_a_i, su_b_r, su_b_i;
     float si_a_r, si_a_i, si_b_r, si_b_i;
@@ -189,6 +190,8 @@ void xmc_start(xmc_t *cal);
 void xmc_isr_sample(xmc_t *cal, const uint16_t adc[3]);
 
 /* 校正后的电流 A 和对应上一 PWM 周期的电压 V。 */
+void xmc_sample_paired(xmc_t *cal, float ialpha, float ibeta, float va, float vb,
+                       float ref_sin, float ref_cos);
 void xmc_sample_ab(xmc_t *cal, float ialpha, float ibeta, float ua, float ub);
 
 /* Alpha-beta voltage command for the next PWM period. */

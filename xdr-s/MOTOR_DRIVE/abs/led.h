@@ -37,7 +37,7 @@ typedef struct {
 typedef struct {
     const tLedDevHandle *handle;
     eIndicator_state state;
-    uint32_t cycle_start_ms;
+    uint32_t cycle_start_ms, last_update_ms;
     bool started;
 } tLed;
 

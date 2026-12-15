@@ -4,10 +4,11 @@
 #include <stdbool.h>
 #include "devices.h"
 #include "cmd_list.h"
+#include "parameter_list.h"
 // 固件版本号
 #define FW_VERSION_MAJOR 0
-#define FW_VERSION_MINOR 1
-#define FW_VERSION_PATCH 1
+#define FW_VERSION_MINOR 3
+#define FW_VERSION_PATCH 0
 
 // 支持的硬件
 #define HW_BOARD_NAME "XDr-S"
@@ -22,12 +23,8 @@
 
 bool app_main_init(void);
 
+bool app_config_valid(const tParameter *p);
 bool app_main_config(void);
-
-eCalibrationResult app_observer_cal_start(float current, float velocity);
-void app_enc_cal_abort(eCalibrationResult result);
-bool app_enc_cal_finished(eCalibrationResult *result);
-bool app_enc_cal_apply(void);
 
 #if XDR_PSIF_BENCH
 typedef struct {

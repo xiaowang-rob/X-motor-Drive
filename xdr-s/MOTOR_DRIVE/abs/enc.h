@@ -43,7 +43,8 @@ typedef enum {
 } eBspAngleKind;
 
 typedef struct {
-    uint16_t raw; // 保留 SPI 码值；其他模式为计数/Hall状态
+    uint32_t errors; // Cumulative driver failures
+    uint32_t raw; // 保留 SPI 码值；其他模式为计数/Hall状态
     uint32_t ts_us;
     float angle_rad; // [0,2pi)，含义由 angle_kind 指明
     eBspAngleKind angle_kind;
@@ -80,6 +81,6 @@ typedef struct {
 bool enc_init(tEncoder *enc, const tEncDevHandle *handle, void *cfg);
 
 // 周期任务：读取一次角度并更新状态
-void enc_task(tEncoder *enc);
+bool enc_task(tEncoder *enc);
 
 #endif // __ENC_H

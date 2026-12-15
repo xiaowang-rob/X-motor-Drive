@@ -23,8 +23,8 @@
 
 // 板电气参数
 #define MAX_CURRENT 60
-#define MAX_VOLTAGE 34
-#define MIN_VOLTAGE 8
+#define MAX_VOLTAGE 30
+#define MIN_VOLTAGE 12
 #define MAX_TEMPERATURE 80
 
 #define TIC_PWM 4249 //PWM arr

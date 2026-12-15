@@ -3,29 +3,25 @@
 
 #include "device_status.h"
 
-// ============================================================
-// sample.h — 电流/电压/温度采样业务对象（abs）
-//
-// 接口形态：类型化 DevHandle（ops + dev），由 init 显式注入。
-//
-// 吃原始码 → 输出物理量：
-//   - 三相电流：原始码 - 零点（EMA 跟踪）× 换算系数
-//   - Vbus：原始码 × 换算系数
-//   - 驱动板温度：板载 NTC 采样码经 Vbus 归一后查表
-//
-// 典型调用：PWM 中断里每周期 sample_update(s, 电机是否空闲)；
-// 空闲阶段自动累积零点（校准），运行阶段输出电流。
-// ============================================================
+// Pair names refer to physical shunts. CDR low half is ADC1, high half ADC2.
+typedef enum { PAIR_UW, PAIR_VW, PAIR_UV } tCurrentPair;
+typedef enum {
+    FRAME_MISSING, FRAME_VALID, FRAME_ERROR, FRAME_LATE, FRAME_DMA,
+    FRAME_OVR1, FRAME_OVR2, FRAME_STOPPED, FRAME_TIMEOUT, FRAME_PAIR,
+    FRAME_RAIL, FRAME_WINDOW, FRAME_PWM_LATE, FRAME_ZERO
+} tFrameStatus;
 
-#define SENSE_IDLE_K 0.002f // 零点 EMA 系数
+typedef struct { tFrameStatus status; tCurrentPair pair; uint32_t word; } tCurrentFrame;
 
-// 驱动接口（板级实现）；handle 为驱动实例
+static inline tCurrentPair sample_pair(uint8_t sector) {
+    if (sector == 1 || sector == 6) return PAIR_VW;
+    if (sector == 4 || sector == 5) return PAIR_UV;
+    return PAIR_UW;
+}
+
 typedef struct {
     bool (*open)(void *handle); // 启动采样前端
-    void (*set_sample_point)(void *handle,
-                             uint32_t tic); // 电流采样点在 PWM 周期内的位置
-    bool (*get_cur_raw)(void *handle,
-                        float raw[3]); // 取最新一帧三相电流(未零点处理)
+    tFrameStatus (*arm)(void *dev, tCurrentPair next);
     bool (*get_vt)(void *handle, float *vbus, uint8_t *temp); // 取 Vbus/温度
 } tSampleOps;
 
@@ -38,9 +34,19 @@ typedef struct {
 typedef struct {
     const tSampleDevHandle *handle; // 驱动句柄，由 init 注入
     eDeviceStatus dstate;           // 设备状态
-    // 电流零点（码域，EMA 跟踪）
-    float cur_zero[3];
-    bool zero_ready;
+    float zero[4]; // ADC1 W,V and ADC2 U,V in counts
+    uint8_t count[4], zero_mask;
+    uint16_t low[4], high[4], noise[4], idle_ticks;
+    uint32_t sum[4], errors;
+    volatile bool zero_ready;
+    volatile bool valid;
+    uint8_t misses;
+    uint32_t sequence;
+    uint32_t raw;
+    tCurrentPair pair, scheduled;
+    tFrameStatus reason;
+    bool was_idle;
+    float amps_per_count;
 
     // 结果缓存（供 FOC 中断读取）
     float cur[3];        // A
@@ -53,9 +59,8 @@ typedef struct {
 // 启动对象：显式传入 BSP 导出的类型化句柄；缓冲由调用方提供。
 bool sample_init(tSample *s, const tSampleDevHandle *handle);
 
-// 设置电流采样点在 PWM 周期内的位置（转发给驱动）
-void sample_set_sample_point(tSample *s, uint32_t tic);
-// 更新 空闲时EMA电流零点跟随 使能时停止跟随
-void sample_update(tSample *s, bool motor_idle);
+void sample_update(tSample *s);
+tFrameStatus sample_arm(tSample *s, tCurrentPair next);
+tFrameStatus sample_capture(tSample *s, tCurrentFrame frame, bool idle);
 
-#endif // __SAMPLE_H
+#endif

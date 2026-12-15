@@ -15,6 +15,7 @@ void pi_init(tPI *pi, float kp, float ki, float dt,
 
 void pi_reset(tPI *pi);
 
+float pi_limited(tPI *p, float ref, float fb, bool hold);
 float pi_update(tPI *pi, float reference, float feedback);
 
 
@@ -31,6 +32,7 @@ void pid_init(tPID *pid, float kp, float ki, float kd, float alpha,
 
 void pid_reset(tPID *pid);
 
+float pid_limited(tPID *p, float ref, float fb, bool hold, float feedforward);
 float pid_update(tPID *pid, float reference, float feedback);
 
 

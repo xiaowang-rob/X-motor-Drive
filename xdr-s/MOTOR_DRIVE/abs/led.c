@@ -52,6 +52,10 @@ void led_set_state(tLed *led, eIndicator_state state) {
 void led_task(tLed *led) {
 
     uint32_t now = bsp_time_ms();
+    // Recompute at 100 Hz; state changes still take effect immediately.
+    if (led->started && now - led->last_update_ms < 10U)
+        return;
+    led->last_update_ms = now;
     if (!led->started) {
         led->cycle_start_ms = now;
         led->started = true;

@@ -1,4 +1,5 @@
 #include "mc_command.h"
+#include <math.h>
 
 tCmdCfg cmd_default(eMotorState mode, const tParameter *p) {
     tCmdCfg cfg = {.mode = mode};
@@ -12,12 +13,35 @@ tCmdCfg cmd_default(eMotorState mode, const tParameter *p) {
 bool cmd_config_valid(const tCmdCfg *cmd, const tParameter *p) {
     if (!mc_mode_is_active(cmd->mode))
         return false;
+    if (cmd->mode == MOTOR_MIT_MODE &&
+        (!isfinite(cmd->config.mit.kp) || !isfinite(cmd->config.mit.kd)))
+        return false;
     if (cmd->mode == MOTOR_OPENLOOP)
         return true;
+    if (!(p->dclkp > 0 || p->dclki > 0 || p->qclkp > 0 || p->qclki > 0))
+        return false;
     if (p->sensorless != SENSORLESS_NONE || p->rotor_enc == ENC_NONE)
         return false;
     if (cmd->mode == MOTOR_MIT_MODE ||
         (cmd->mode == MOTOR_CURRENT_MODE && cmd->config.torque_control))
         return p->motor_ke > 0.0f;
     return true;
+}
+
+bool cmd_value_valid(const tCmdValue *cmd) {
+    switch (cmd->mode) {
+    case MOTOR_OPENLOOP:
+        return isfinite(cmd->value.openloop.value) && isfinite(cmd->value.openloop.duty);
+    case MOTOR_CURRENT_MODE:
+        return isfinite(cmd->value.current);
+    case MOTOR_SPEED_MODE:
+        return isfinite(cmd->value.vel);
+    case MOTOR_POSITION_MODE:
+        return isfinite(cmd->value.position.pos);
+    case MOTOR_MIT_MODE:
+        return isfinite(cmd->value.mit.pos) && isfinite(cmd->value.mit.vel) &&
+               isfinite(cmd->value.mit.tau_ff);
+    default:
+        return false;
+    }
 }

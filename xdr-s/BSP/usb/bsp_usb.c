@@ -59,8 +59,10 @@ bool bsp_usb_start(bool dfu_mode) {
     LL_RCC_SetUSBClockSource(LL_RCC_USB_CLKSOURCE_HSI48);
     __HAL_RCC_USB_CLK_ENABLE();
     /* USB 回调在主循环运行。中断只处理外设事件。 */
-    NVIC_SetPriority(USB_HP_IRQn, 3);
-    NVIC_SetPriority(USB_LP_IRQn, 3);
+    // A raw priority of 3 is still preemption level 0 under PRIORITYGROUP_2.
+    const uint32_t priority = NVIC_EncodePriority(NVIC_GetPriorityGrouping(), 3U, 0U);
+    NVIC_SetPriority(USB_HP_IRQn, priority);
+    NVIC_SetPriority(USB_LP_IRQn, priority);
     NVIC_ClearPendingIRQ(USB_HP_IRQn);
     NVIC_ClearPendingIRQ(USB_LP_IRQn);
 

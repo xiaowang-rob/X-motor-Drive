@@ -9,7 +9,6 @@
 //
 // 实现 abs/pwm.h 的 tGateOps。
 // ============================================================
-#include "bsp_adc.h"
 #include "bsp_mcu.h"
 #include "bsp_pwm.h"
 
@@ -27,10 +26,27 @@ tMcuPwm mcu_pwm = {
     .pwr_pin = POWER12V_GPIO_PIN,
 };
 // PWM 节拍回调（由 pwm_register_callback 注入）
-static void (*pwm_up_callback)(void) = NULL;
-static void (*pwm_down_callback)(void) = NULL;
+static void (*control_callback)(void) = NULL;
+static void (*valley_callback)(void) = NULL;
 
 // ---------- 功率级节拍中断 ----------
+
+volatile tPwmTiming pwm_timing;
+volatile tPwmMaxima pwm_maxima;
+
+void pwm_timing_run(bool running) {
+    if (running != pwm_maxima.running) {
+        if (running)
+            pwm_maxima = (tPwmMaxima){.running = true};
+        else
+            pwm_maxima.running = false;
+    }
+}
+
+static inline void record_max(volatile uint32_t *maximum, uint32_t elapsed) {
+    if (elapsed > *maximum)
+        *maximum = elapsed;
+}
 
 void bsp_pwm_irq(void) {
     if (!LL_TIM_IsActiveFlag_UPDATE(mcu_pwm.htim) ||
@@ -39,16 +55,36 @@ void bsp_pwm_irq(void) {
     LL_TIM_ClearFlag_UPDATE(mcu_pwm.htim);
     // 中心对齐：更新事件后 DIR=0 为下溢，DIR=1 为上溢。
     if (LL_TIM_GetDirection(mcu_pwm.htim) == LL_TIM_COUNTERDIRECTION_UP) {
-        if (pwm_down_callback)
-            pwm_down_callback();
-    } else if (pwm_up_callback) {
-        pwm_up_callback();
+        pwm_timing.valley_delay = (uint16_t)TIM1->CNT;
+        uint32_t start = DWT->CYCCNT;
+        if (valley_callback)
+            valley_callback();
+        if (pwm_maxima.running)
+            record_max(&pwm_maxima.valley, pwm_timing.valley_delay + (DWT->CYCCNT - start));
+        return;
+    }
+    if (!control_callback) return;
+    pwm_timing.peak_delay = (uint16_t)(TIM1->ARR - TIM1->CNT);
+    uint32_t start = DWT->CYCCNT;
+    pwm_timing.control_start = start;
+    pwm_timing.slot = UINT8_MAX;
+    pwm_timing.in_control = true;
+    control_callback();
+    pwm_timing.in_control = false;
+    uint32_t elapsed = DWT->CYCCNT - start;
+    pwm_timing.control_cycles = elapsed;
+    if (pwm_maxima.running) {
+        uint8_t slot = pwm_timing.slot;
+        if (slot < sizeof(pwm_maxima.slot) / sizeof(pwm_maxima.slot[0]))
+            record_max(&pwm_maxima.slot[slot], elapsed);
+        record_max(&pwm_maxima.ctrl, elapsed);
+        record_max(&pwm_maxima.peak, pwm_timing.peak_delay + elapsed);
     }
 }
 
-void pwm_register_callback(void (*up_cb)(void), void (*down_cb)(void)) {
-    pwm_up_callback = up_cb;
-    pwm_down_callback = down_cb;
+void pwm_register_callback(void (*control)(void), void (*valley)(void)) {
+    control_callback = control;
+    valley_callback = valley;
     LL_TIM_ClearFlag_UPDATE(mcu_pwm.htim);
     LL_TIM_EnableIT_UPDATE(mcu_pwm.htim);
 }
@@ -59,9 +95,7 @@ static void mcu_pwm_open(void *dev, tPwmCfg *cfg) {
     tMcuPwm *pwm = (tMcuPwm *)dev;
     if (!pwm)
         return;
-    cfg->pwm_arr = PWM_ARR, cfg->ticTd = GATE_T_DIED * PWM_FREQ * PWM_ARR;
-    cfg->ticTn = GATE_T_NOISE * PWM_FREQ * PWM_ARR;
-    cfg->ticTs = ADC_T_SAMPLE_CUR * PWM_FREQ * PWM_ARR;
+    cfg->pwm_arr = PWM_ARR;
 }
 
 static void gate_drv_power(void *dev, bool on) {

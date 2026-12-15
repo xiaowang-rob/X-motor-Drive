@@ -30,6 +30,7 @@ typedef struct {
 } tCmdValue;
 
 tCmdCfg cmd_default(eMotorState mode, const tParameter *param);
+bool cmd_value_valid(const tCmdValue *cmd);
 bool cmd_config_valid(const tCmdCfg *cmd, const tParameter *param);
 
 #endif

@@ -5,8 +5,8 @@
 typedef enum
 {
     CMD_CONNECT = 0xF0, /* 设置连接状态并返回应用版本和支持的硬件版本范围 */
-    CMD_HEARTBEAT = 0xFB, /* 心跳状态与示波独立；空请求返回基础字段，单字节 0x01 请求追加三个 f32（电流 A、占空比 0~1、额定电流 A） */
-    CMD_CORE_NRST = 0xFD, /* 核心复位 */
+    CMD_HEARTBEAT = 0xFB, /* 心跳状态与示波独立；空请求返回基础字段，单字节 0x01 请求追加三个 f32（电流 A、占空比 0~1、额定电流 A）；0x02 再追加限幅位图 u8（电流 1、速度 2、位置 4） */
+    CMD_CORE_NRST = 0xFD, /* 清除错误，保持电机释放 */
     CMD_SYSTEM_RESET = 0xFC, /* 系统复位 */
     CMD_RL_TUNNING = 0xE1, /* RL校准 */
     CMD_PSIF_TUNNING = 0xE2, /* Psif校准 */
@@ -32,6 +32,7 @@ typedef enum
     CMD_SET_LIMIT_POS = 0xBE, /* 以当前位置设置极限位置 */
     CMD_ASK_DEVICE_MESSAGE = 0xA8, /* 查询设备信息 */
     CMD_DATA_STREAM = 0xCA, /* 示波数据流主动上报；0xA1 扩展订阅在 values 后追加小端 u32 序号及 u32 发送调度毫秒计数 */
+    CMD_FAULT_LOG = 0xCB, /* 首次故障锁存时上报现场文本 */
 } eCmdId;
 
 typedef enum

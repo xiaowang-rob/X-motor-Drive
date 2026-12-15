@@ -2,6 +2,8 @@
 #define __ENC_MANAGER_H
 
 #include "enc.h"
+#include "mc_motor.h"
+#include "gate_drv.h"
 #include "parameters.h"
 #include "tune_common.h"
 
@@ -51,25 +53,47 @@ typedef struct {
         float theta_offset; // 机械零点偏移 rad，等价周期为 2π/p
     } out;
 } tEncCal_ctx;
+eTuneOneState enc_cal_finish(tEncCal_ctx *ctx);
 void enc_cal_init(tEncCal_ctx *ctx, tEncCal_cfg cfg);
 eTuneOneState enc_cal_update(tEncCal_ctx *ctx, float pos, float id);
 
 typedef struct {
     tEncoder enc;
     bool enc_active; // 编码器激活
+    eEncList active_type;
     eSpiEncList active_spi_chip;
     tEncSample raw_sample; // 已发布的 SPI 原始角，供 PWM 节拍使用
     tEncCal_ctx calibration;
 
     float theta_offset; //安装角度偏移
     int positive_drive; //正方向
-    float theta_e; // 电角度
+    tMotorCtrl *motor;
+    tGateDrv *gate;
+    tParameter *settings;
+    uint32_t interval_us, clock_us;
+    float rad_per_count;
+    struct {
+        volatile bool active, fit_pending;
+        eCalibrationResult result;
+        float limit, raw_prev, position;
+        uint32_t last_sample_us, last_command_us;
+        unsigned tick_div;
+    } cal;
     float theta_r; // 转子角度
 } tEncManager;
 
 
-bool em_init(tEncManager *em, tParameter *param);
+bool em_config_valid(const tParameter *p);
+bool em_init(tEncManager *em, tParameter *param, tMotorCtrl *motor, tGateDrv *gate);
+eCalibrationResult em_cal_start(tEncManager *em, float current, float velocity);
+void em_cal_abort(tEncManager *em, eCalibrationResult result);
+bool em_cal_finished(tEncManager *em, eCalibrationResult *result);
+bool em_cal_apply(tEncManager *em);
+void em_cal_tick(tEncManager *em);
 
+
+bool em_feedback_ready(const tEncManager *em);
+void em_read_sample(const tEncManager *em, tMcSample *out);
 void em_loop_task(tEncManager *em);
 
 void em_apply_calibration(tEncManager *em, const tParameter *param);
