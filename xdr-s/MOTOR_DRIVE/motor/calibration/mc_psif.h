@@ -23,7 +23,7 @@ typedef struct {
     uint32_t tick_cnt, elapsed_ticks, samples;
     tLS1D ls;
     struct {
-        float psi_f, ke;
+        float psi_f, ke, kt; // Wb, phase peak V/(mechanical rad/s), N m/peak A
     } out;
 } tTune_psif_ctx;
 void tune_psif_init(tTune_psif_ctx *ctx, tTune_psif_cfg cfg);

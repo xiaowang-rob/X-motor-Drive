@@ -1,5 +1,6 @@
 """参数配置中心：协议驱动的参数卡片与固定校准栏。"""
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QStackedWidget
 from qfluentwidgets import CaptionLabel, FluentIcon as FIF, HorizontalSeparator, PushButton, StrongBodyLabel
 from qfluentwidgets.components.navigation import SegmentedWidget
@@ -23,6 +24,7 @@ MOTOR_PARAMS = (
     Pidx.PARAM_MOTOR_TYPE,
     Pidx.PARAM_MOTOR_POLEPAIRS,
     Pidx.PARAM_MOTOR_KV,
+    Pidx.PARAM_MOTOR_MAX_CURRENT,
     Pidx.PARAM_MOTOR_RATED_CURRENT,
     Pidx.PARAM_MOTOR_RS,
     Pidx.PARAM_MOTOR_LD,
@@ -31,6 +33,7 @@ MOTOR_PARAMS = (
     Pidx.PARAM_MOTOR_KE,
     Pidx.PARAM_MOTOR_J,
     Pidx.PARAM_MOTOR_B,
+    Pidx.PARAM_CURRENT_FEEDFORWARD,
     Pidx.PARAM_CLBW_COEF,
     Pidx.PARAM_DCLBW,
     Pidx.PARAM_DCLKP,
@@ -39,7 +42,6 @@ MOTOR_PARAMS = (
     Pidx.PARAM_QCLKP,
     Pidx.PARAM_QCLKI,
     Pidx.PARAM_CFALPHA,
-    Pidx.PARAM_CURRENT_FEEDFORWARD,
 )
 
 OBSERVER_PAGES = (
@@ -121,7 +123,6 @@ PROTECTION_PAGES = (
     Pidx.PARAM_UNDERVOLTAGE_THRESHOLD,
     Pidx.PARAM_OVERVOLTAGE_THRESHOLD,
     Pidx.PARAM_OVERTEMP_THRESHOLD,
-    Pidx.PARAM_MOTOR_MAX_CURRENT,
 )
 
 # 校准卡片配置：with_inputs 启用独立电流/速度输入，actions 为 (命令 ID, 按钮文字)。
@@ -132,16 +133,13 @@ CALIBRATIONS = {
         with_inputs=True,
         actions=(
             (CmdId.CMD_RL_TUNNING, "RL校准"),
-            (CmdId.CMD_RL_DIAGNOSTIC, "RL频域诊断"),
-            (CmdId.CMD_MECH_TUNNING, "机械校准"),
+            (CmdId.CMD_RL_DIAGNOSTIC, "RL参数诊断"),
         ),
         help_text=(
             "-------RL 校准-------\n"
-            "频域测量 Rs 与 L0，通过后应用电机参数和电流环增益。\n电流输入为相电流上限，请在电机与驱动器允许范围内设置。\n"
-            "-------RL 频域诊断-------\n测量 Rs 和 L0，结果仅显示，校准电流为硬上限。\n"
-            "-------机械 校准-------\n"
-            "测量转动惯量J与阻尼B。\n测量会跑电流模式，挂负载测量，不能有位置限制，"
-            "请按实际电机状态填写校准电流/速度后执行。"
+            "测量 Rs 和 L0，两项均合格后应用电机参数和电流环增益。\n20 kHz、3～5 A 且预估激励电压足够时采用阶梯测阻，其余情况采用频域测阻。\n电流输入为相电流上限，请在电机与驱动器允许范围内设置。\n"
+            "-------RL 参数诊断-------\n测量 Rs 和 L0，结果仅显示，校准电流为硬上限。\n"
+            "请先固定转子。完成后核对读回的参数，再保存到设备。"
         ),
     ),
     "observer": CalibrationSpec(
@@ -149,18 +147,13 @@ CALIBRATIONS = {
         with_inputs=True,
         actions=((CmdId.CMD_OBS_TUNNING, "观测器校准"),),
         help_text=(
-            "按设备当前配置校准观测器。SPI 编码器校准时，电机将空载正反各转约一圈。"
-            "请填写相电流上限和机械转速上限（rad/s）。其他观测器返回未实现。"
+            "SPI 编码器校准时，电机将正反各转约一圈。请确保空载且转轴可自由旋转。\n"
+            "校准电流（A）为相电流上限，不能超过电机额定电流或驱动器允许电流。\n"
+            "校准速度（rad/s）为机械转速上限。\n"
+            "在允许范围内，适当提高校准电流、降低扫描速度通常有助于减小跟随误差，"
+            "提高校准精度。速度越低，校准耗时越长。\n"
+            "其他观测器暂不支持校准。"
         ),
-    ),
-    "ctrl": CalibrationSpec(
-        scope="PID校准",
-        with_inputs=True,
-        actions=(
-            (CmdId.CMD_PID_TUNNING, "PID校准"),
-            (CmdId.CMD_MIT_TUNNING, "MIT校准"),
-        ),
-        help_text=("PID 校准说明请在此编辑。\n" "MIT 校准说明请在此编辑。"),
     ),
 }
 
@@ -270,7 +263,11 @@ class ConfigPage(TabbedPage):
             self.action_buttons.append(button)
         actions.addStretch()
         body.addWidget(self.action_panel)
-        self.main_layout.addLayout(body, 1)
+        # 状态栏展开后保留配置页，空间不足时整组操作按钮仍可滚动访问。
+        self.body_scroll, viewport = self.add_scroll("config_body")
+        viewport.setAlignment(Qt.Alignment())
+        viewport.addLayout(body, 1)
+        self.main_layout.addWidget(self.body_scroll, 1)
 
         self._build_motor()
         self._build_observer()
@@ -308,11 +305,12 @@ class ConfigPage(TabbedPage):
         self.motor_calibration = CalibrationCard(CALIBRATIONS["motor"])
         layout.addWidget(self.motor_calibration)
         self.psif_calibration = CalibrationCard(CalibrationSpec(
-            scope="ψf 磁链诊断（USB）",
-            actions=(("psif_start", "正转测量"), ("psif_status", "查询"),
+            scope="ψf 磁链校准（USB）",
+            actions=(("psif_start", "正转校准"), ("psif_status", "查询"),
                      ("psif_stop", "停止")),
-            help_text="需要 PsifBench 实验固件。测量会驱动电机正转。"
-                      "请固定电机并确认轴端净空。结果仅显示，不写入参数。",
+            help_text="支持 14 极对、SPI 编码器、额定电流至少 2 A 的电机。先完成编码器与 RL 校准。"
+                      "请固定外壳，保持转子空载、轴端净空。正转目标最高约 215 rpm，期间保持 USB 连接。"
+                      "成功后磁链立即应用到 RAM，核对后手动保存。",
         ))
         layout.addWidget(self.psif_calibration)
 
@@ -352,15 +350,13 @@ class ConfigPage(TabbedPage):
         self.controller_nav.add_page("运动处理", page_with(self.motion_scroll))
         layout.addWidget(self.controller_nav, 1)
 
-        calibration_row = QHBoxLayout()
-        calibration_row.setSpacing(12)
-        self.ctrl_calibration = CalibrationCard(CALIBRATIONS["ctrl"])
-        calibration_row.addWidget(self.ctrl_calibration, 1)
-        layout.addLayout(calibration_row)
-
     def _build_communication(self):
         layout = self.add_tab("communication", "通讯")
         self.can_card = ScrollCard("CAN")
+        self.can_card.content.addWidget(CaptionLabel(
+            "节点 ID 为 0～15，同一总线不可重复。保存并重启后生效。\n"
+            "静默模式省略成功应答，响应模式返回执行结果。\n"
+            "状态反馈模式在接受控制目标后返回位置、速度、Iq 和故障码。"))
         self.can_card.add_protocol_fields(*COMMUNICATION_PARAMS)
         layout.addWidget(self.can_card, 1)
         self.rs485_card = PlainCard("RS485")

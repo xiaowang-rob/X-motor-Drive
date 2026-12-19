@@ -41,6 +41,7 @@ typedef struct {
     bool duty_locked;
     float pos_start, pos_origin, theta_e_acc, theta_e_raw;
     tLS1D ls_fwd, ls_bwd;
+    struct { float mean, m2; } residual[2][2]; // sweep, negative encoder direction
     struct {
         eEncCalFitFailure failure;
         float slope_fwd, slope_bwd;
@@ -54,6 +55,7 @@ typedef struct {
     } out;
 } tEncCal_ctx;
 eTuneOneState enc_cal_finish(tEncCal_ctx *ctx);
+void enc_cal_accum(tEncCal_ctx *ctx, bool reverse, float x, float y);
 void enc_cal_init(tEncCal_ctx *ctx, tEncCal_cfg cfg);
 eTuneOneState enc_cal_update(tEncCal_ctx *ctx, float pos, float id);
 
@@ -65,7 +67,6 @@ typedef struct {
     tEncSample raw_sample; // 已发布的 SPI 原始角，供 PWM 节拍使用
     tEncCal_ctx calibration;
 
-    float theta_offset; //安装角度偏移
     int positive_drive; //正方向
     tMotorCtrl *motor;
     tGateDrv *gate;

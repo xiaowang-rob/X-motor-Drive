@@ -13,6 +13,10 @@ typedef struct {
         bool pvt_enable;
         struct { float kp, kd; } mit;
     } config;
+    // Optional per-run speed mode caps. Zero inherits the configured limits.
+    float speed_current_cap, acceleration_cap;
+    bool flux_calibration;
+    bool bypass_ripple;
 } tCmdCfg;
 
 typedef struct {

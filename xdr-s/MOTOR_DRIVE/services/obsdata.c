@@ -19,5 +19,12 @@ void dm_data_get(const tObsDataService *dm, eObsData data, uint8_t *val, uint8_t
         return;
 
     *len = field_value_type_size(dm->slots[data].type);
-    memcpy(val, dm->slots[data].ptr, *len);
+    // The ISR can update a float between byte loads in nano-libc memcpy.
+    // Snapshot the aligned field once before writing the unaligned payload.
+    if (dm->slots[data].type == FLD_F32) {
+        float snapshot = *(const volatile float *)dm->slots[data].ptr;
+        memcpy(val, &snapshot, sizeof snapshot);
+    } else {
+        memcpy(val, dm->slots[data].ptr, *len);
+    }
 }

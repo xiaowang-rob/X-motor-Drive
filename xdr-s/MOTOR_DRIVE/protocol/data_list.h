@@ -56,6 +56,12 @@ typedef enum
     DATA_SLOT_POSITION_US = 0x30, /* 位置时隙最大耗时 */
     DATA_SLOT_VELOCITY_US = 0x31, /* 速度时隙最大耗时 */
     DATA_SLOT_FAST_US = 0x32, /* 纯快环时隙最大耗时 */
+    DATA_CAN_BUS_OFF = 0x33, /* CAN Bus-Off 次数 */
+    DATA_CAN_TX_DROP = 0x34, /* CAN 发送入队失败次数 */
+    DATA_CAN_TX_CANCEL = 0x35, /* CAN 发送取消请求次数 */
+    DATA_CAN_RX_LOST = 0x36, /* CAN 硬件接收溢出事件 */
+    DATA_CAN_RX_FULL = 0x37, /* CAN 软件队列满丢帧数 */
+    DATA_CAN_TIMEOUT = 0x38, /* CAN 控制超时释放次数 */
 } eObsData;
 
 typedef enum
@@ -82,6 +88,8 @@ typedef enum
     FAULT_BUSCOM_RUN = 17, /* 总线通讯异常 */
     FAULT_OBS_RUN = 18, /* 观测器运行异常 */
     FAULT_CURRENT_SAMPLE = 19, /* 电流采样异常 */
+    FAULT_VT_SAMPLE = 20, /* 母线电压或温度采样异常 */
+    FAULT_PARAM_STORAGE = 21, /* 参数存储异常，请核对后保存并重启 */
 } eFault;
 
 typedef struct
@@ -136,9 +144,15 @@ typedef struct
     float *slot_position_us;
     float *slot_velocity_us;
     float *slot_fast_us;
+    float *can_bus_off;
+    float *can_tx_drop;
+    float *can_tx_cancel;
+    float *can_rx_lost;
+    float *can_rx_full;
+    float *can_timeout;
 } tObsData;
 
-#define DATA_NUM 0x33
+#define DATA_NUM 0x39
 
 #define DATA_FIELDS(X) \
     X(DATA_CURRENT_U, current_u, FLD_F32) \
@@ -190,5 +204,11 @@ typedef struct
     X(DATA_SLOT_CONFIG_US, slot_config_us, FLD_F32) \
     X(DATA_SLOT_POSITION_US, slot_position_us, FLD_F32) \
     X(DATA_SLOT_VELOCITY_US, slot_velocity_us, FLD_F32) \
-    X(DATA_SLOT_FAST_US, slot_fast_us, FLD_F32)
+    X(DATA_SLOT_FAST_US, slot_fast_us, FLD_F32) \
+    X(DATA_CAN_BUS_OFF, can_bus_off, FLD_F32) \
+    X(DATA_CAN_TX_DROP, can_tx_drop, FLD_F32) \
+    X(DATA_CAN_TX_CANCEL, can_tx_cancel, FLD_F32) \
+    X(DATA_CAN_RX_LOST, can_rx_lost, FLD_F32) \
+    X(DATA_CAN_RX_FULL, can_rx_full, FLD_F32) \
+    X(DATA_CAN_TIMEOUT, can_timeout, FLD_F32)
 #endif

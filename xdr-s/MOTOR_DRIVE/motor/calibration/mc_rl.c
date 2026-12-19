@@ -1,5 +1,9 @@
 #include "mc_motor.h"
 #include "bsp_critical.h"
+#include "rs_bench.h"
+#if XDR_DISCRETE_PI
+#include "mc_discrete_pi.h"
+#endif
 
 #define RL_DUTY_MAX 0.5f             // 留出同幅值 HFI 叠加所需调制余量
 #define RS_WINDOW_MS 16.0f            // 12 个窗口构成单程线性扫幅
@@ -81,6 +85,18 @@ bool motor_rl_sweep_start(tMotorCtrl *motor, float current, tMotorRlLimits limit
     return rl_activate(motor, limits, false, true);
 }
 
+static void rs_begin(tMotorRl *t, float current) {
+    rs_trace = (tRsTrace){.limit = current};
+    rs_fit = (tRsFit){0};
+    rs_drive = (tRsDrive){0};
+#if XDR_RS_BENCH
+    rs_windows[0].count = rs_windows[1].count = 0;
+#endif
+    t->staircase = true;
+    t->rs_hold_bus = 0;
+    t->diagnostic_gain = 1;
+}
+
 static bool rl_spectral_start(tMotorCtrl *motor, float current, tMotorRlLimits limits,
                               bool apply_allowed) {
     if (!rl_can_start(motor, current, limits))
@@ -119,8 +135,50 @@ static bool rl_spectral_start(tMotorCtrl *motor, float current, tMotorRlLimits l
     tune->diagnostic_gain = tune->diagnostic_peak = 0.0f;
     tune->diagnostic_gain_locked = false;
     tune->diagnostic_overcurrent_phase = XMC_IDLE;
+    tune->staircase = false;
+#if XDR_RS_BENCH
+    tune->rs_only = false;
+    tune->low_axis = 0;
+#endif
+    if (current >= 3 && current <= 5 && motor->timing.dt == 0.00005f &&
+        0.75f * current * cfg->rs_est <= 0.65f)
+        rs_begin(tune, current);
     return rl_activate(motor, limits, true, apply_allowed);
 }
+
+#if XDR_RS_BENCH
+bool motor_low_rs_start(tMotorCtrl *motor, unsigned axis, tMotorRlLimits limits) {
+    const float limit = 1.5f;
+    if (!axis || axis > 6 || !rl_can_start(motor, limit, limits) ||
+        motor->timing.dt != .00005f)
+        return false;
+    tMotorRl *t = &motor->rl;
+    rs_begin(t, limit);
+    t->rs_only = true;
+    t->low_axis = axis;
+    t->low_command = 0;
+    t->spectral = (xmc_t){0};
+    t->diagnostic_peak = 0;
+    t->diagnostic_limit = limit;
+    t->diagnostic_overcurrent_phase = XMC_IDLE;
+    return rl_activate(motor, limits, true, false);
+}
+
+bool motor_rs_bench_start(tMotorCtrl *motor, float current, tMotorRlLimits limits) {
+    if (!rl_can_start(motor, current, limits) || current < 3 || current > 5 ||
+        motor->timing.dt != 0.00005f)
+        return false;
+    tMotorRl *t = &motor->rl;
+    rs_begin(t, current);
+    t->rs_only = true;
+    t->low_axis = 0;
+    t->spectral = (xmc_t){0};
+    t->diagnostic_peak = 0;
+    t->diagnostic_limit = current;
+    t->diagnostic_overcurrent_phase = XMC_IDLE;
+    return rl_activate(motor, limits, true, false);
+}
+#endif
 
 bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits) {
     return rl_spectral_start(motor, current, limits, true);
@@ -168,9 +226,23 @@ void motor_rl_poll(tMotorCtrl *motor) {
     if (!tune->solve_pending)
         return;
     xmc_phase_t previous = tune->spectral.phase;
-    xmc_poll(&tune->spectral);
+    if (tune->staircase) {
+        if (!rs_bench_fit()) {
+            motor_rl_abort(motor, CAL_INVALID_DATA);
+            return;
+        }
+        float span = rs_trace.points[rs_fit.last-1].u - rs_trace.points[rs_fit.first-1].u;
+        if (!(span > 0)) {
+            motor_rl_abort(motor, CAL_INVALID_DATA);
+            return;
+        }
+        xmc_start_l(&tune->spectral, rs_fit.ohm, rs_fit.rms_v/span, rs_fit.direction);
+    } else {
+        xmc_poll(&tune->spectral);
+    }
     uint32_t token = bsp_critical_enter();
     if (tune->state == MOTOR_RL_RUNNING && tune->solve_pending) {
+        tune->staircase = false;
         finish_transition(motor, previous);
         tune->solve_pending = false;
     }
@@ -210,26 +282,74 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         return true;
 
     // 去掉共模后，用与当前采样同一拍的相占空比重构 αβ 电压。
-    float uv, uw, vw, voltage_step = 0.0f;
+    float ua, ub, voltage_step = 0.0f;
     if (sample->pwm_period != 0U) {
         const uint16_t *compare = sample->pwm_compare;
         voltage_step = motor->vbus / sample->pwm_period;
-        uv = ((int)compare[0] - (int)compare[1]) * voltage_step;
-        uw = ((int)compare[0] - (int)compare[2]) * voltage_step;
-        vw = ((int)compare[1] - (int)compare[2]) * voltage_step;
+        const float uv = ((int)compare[0] - (int)compare[1]) * voltage_step;
+        const float uw = ((int)compare[0] - (int)compare[2]) * voltage_step;
+        const float vw = ((int)compare[1] - (int)compare[2]) * voltage_step;
+        ua = (uv + uw) / 3.0f;
+        ub = vw * MATH_INSQRT3;
     } else {
-        const float *duty = motor->pwm.duty;
-        uv = (duty[0] - duty[1]) * motor->vbus;
-        uw = (duty[0] - duty[2]) * motor->vbus;
-        vw = (duty[1] - duty[2]) * motor->vbus;
+        // Without compare feedback the previous duty scales with the new bus.
+        const float ratio = motor->pwm.vbus > 0 ? motor->vbus / motor->pwm.vbus : 0;
+        ua = motor->pwm.voltage.alpha * ratio;
+        ub = motor->pwm.voltage.beta * ratio;
     }
-    float ua = (uv + uw) / 3.0f;
-    float ub = vw * MATH_INSQRT3;
     if (tune->diagnostic) {
         const float *i = motor->sensor.is;
         xmc_t *spectral = &tune->spectral;
         xmc_phase_t previous = spectral->phase;
         tune->diagnostic_peak = fmaxf(tune->diagnostic_peak, phase_peak);
+        if (tune->staircase) {
+            rs_trace.peak = tune->diagnostic_peak;
+            if (!sample->pwm_period) {
+                motor_rl_abort(motor, CAL_SAMPLE_SYNC);
+                return false;
+            }
+#if XDR_RS_BENCH
+            rs_record(sample);
+#endif
+            // Freeze modulation only. CCR reconstruction and protection use live Vbus.
+            if (!rs_drive.tick)
+                tune->rs_hold_bus = 0;
+            if (rs_drive.tick == 4000)
+                tune->rs_hold_bus = motor->vbus;
+            if (tune->rs_hold_bus && fabsf(motor->vbus-tune->rs_hold_bus) > 0.03f*tune->rs_hold_bus) {
+                motor_rl_abort(motor, CAL_INVALID_DATA);
+                return false;
+            }
+            bool running;
+#if XDR_RS_BENCH
+            if (tune->low_axis) {
+                unsigned phase = (tune->low_axis-1U)/2U;
+                float sign = tune->low_axis & 1U ? 1.f : -1.f;
+                float x = phase ? -.5f*sign : sign;
+                float y = phase ? (phase==1 ? sign : -sign)*MATH_SQRT3_2 : 0.f;
+                running = rs_tick(x*ua+y*ub, sign*i[phase], &tune->low_command, true);
+                spectral->v_alpha = x*tune->low_command;
+                spectral->v_beta = y*tune->low_command;
+            } else
+#endif
+                running = rs_tick(ua, i[0], &spectral->v_alpha, false);
+            if (running)
+                return true;
+            if (rs_trace.count != 14) {
+                motor_rl_abort(motor, CAL_INVALID_DATA);
+                return false;
+            }
+#if XDR_RS_BENCH
+            if (tune->rs_only) {
+                motor_stop(motor);
+                tune->state = MOTOR_RL_DONE;
+                tune->result = CAL_OK;
+                return false;
+            }
+#endif
+            tune->solve_pending = true;
+            return true;
+        }
         // 先在硬上限以下按实测电流锁住增益。回退可以在采样窗内继续，
         // 解调始终使用实际 PWM 重构的电压。
         const bool resistance = previous == XMC_R_SETTLE || previous == XMC_R_MEASURE;
@@ -325,7 +445,7 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
 }
 
 bool motor_current_tune(tParameter *p, float pwm_hz) {
-    if (!tune_positive(pwm_hz) ||
+    if (!p || !tune_positive(pwm_hz) ||
         !tune_positive(p->motor_rs) || !tune_positive(p->motor_ld) ||
         !tune_positive(p->motor_lq) || !tune_positive(p->dclbw) ||
         !tune_positive(p->qclbw) || !tune_positive(p->clbw_coef) ||
@@ -337,15 +457,25 @@ bool motor_current_tune(tParameter *p, float pwm_hz) {
     const float ceiling = MATH_2PI * pwm_hz / 36.0f;
     const float wd = fminf(p->clbw_coef * p->dclbw, ceiling);
     const float wq = fminf(p->clbw_coef * p->qclbw, ceiling);
-    p->dclkp = wd * p->motor_ld;
-    p->dclki = wd * p->motor_rs;
-    p->qclkp = wq * p->motor_lq;
-    p->qclki = wq * p->motor_rs;
+#if XDR_DISCRETE_PI
+    const float ki_d = wd * p->motor_rs, ki_q = wq * p->motor_rs;
+    const float kp_d = mc_discrete_kp(ki_d, p->motor_rs, p->motor_ld, pwm_hz);
+    const float kp_q = mc_discrete_kp(ki_q, p->motor_rs, p->motor_lq, pwm_hz);
+#else
+    const float kp_d = wd * p->motor_ld, ki_d = wd * p->motor_rs;
+    const float kp_q = wq * p->motor_lq, ki_q = wq * p->motor_rs;
+#endif
     const float filter_hz = fminf(6.0f * fmaxf(wd, wq) / MATH_2PI, pwm_hz / 8.0f);
-    p->cfalpha = -expm1f(-MATH_2PI * filter_hz / pwm_hz);
-    return tune_positive(p->dclkp) && tune_positive(p->dclki) &&
-           tune_positive(p->qclkp) && tune_positive(p->qclki) &&
-           tune_positive(p->cfalpha);
+    const float alpha = -expm1f(-MATH_2PI * filter_hz / pwm_hz);
+    if (!tune_positive(kp_d) || !tune_positive(ki_d) ||
+        !tune_positive(kp_q) || !tune_positive(ki_q) || !tune_positive(alpha))
+        return false;
+    p->dclkp = kp_d;
+    p->dclki = ki_d;
+    p->qclkp = kp_q;
+    p->qclki = ki_q;
+    p->cfalpha = alpha;
+    return true;
 }
 
 bool motor_rl_apply(tMotorCtrl *motor, tParameter *param) {

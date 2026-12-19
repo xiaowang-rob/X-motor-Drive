@@ -2,6 +2,9 @@
 #define __BSP_UART_H
 
 #include "uart_com.h"
+#include <stdbool.h>
+
+bool bsp_uart_tx_idle(void);
 
 // ---------- 本板配置 ----------
 #define MCU_UART USART2

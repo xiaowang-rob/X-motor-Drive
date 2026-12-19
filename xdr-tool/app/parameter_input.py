@@ -6,6 +6,42 @@ from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QWidget, QHBoxLayout, QSizePolicy
 from qfluentwidgets import BodyLabel, ComboBox, LineEdit, FluentIcon as FIF
 
+from protocol import Pidx
+
+# 界面单位与倍率。协议、预设和业务信号始终使用原始单位。
+DISPLAY_UNITS = {
+    "Ω": ("mΩ", 1000),
+    "H": ("µH", 1_000_000),
+    "Wb": ("mWb", 1000),
+    # d/q 轴共用毫伏。Ki 分母的秒也换成毫秒，倍率抵消。
+    "V/A": ("mV/A", 1000),
+    "V/(A·s)": ("mV/(A·ms)", 1),
+}
+
+# 速度环输入为 rad/s，弱磁环输入为占空比差值，两者输出均为 A。
+GAIN_UNITS = {
+    Pidx.PARAM_VLKP: "A/(rad/s)",
+    Pidx.PARAM_VLKI: "A/rad",
+    Pidx.PARAM_FWLKP: "A",
+    Pidx.PARAM_FWLKI: "A/s",
+}
+
+
+def display_unit(protocol_id, unit):
+    return DISPLAY_UNITS.get(unit, (GAIN_UNITS.get(protocol_id, unit), 1))
+
+
+def display_value(value, scale=1):
+    return f"{value * scale:.6g}"
+
+
+def parameter_text(meta, value):
+    if meta.val_type != "FLD_F32":
+        return str(value)
+    unit, scale = display_unit(meta.id, meta.unit)
+    return f"{display_value(value, scale)} {unit}".strip()
+
+
 VAL_TYPE_TO_UI = {
     "FLD_U8": "uint8",
     "FLD_U16": "uint16",
@@ -65,6 +101,10 @@ class ParameterInput(QWidget):
         if data_type == "bool" and options is None:
             options = [("否", False), ("是", True)]
 
+        self._scale = 1
+        self._original = None
+        if data_type == "float32" and options is None:
+            unit, self._scale = display_unit(self.protocol_id, unit)
         self.label = BodyLabel(f"{name}（{unit}）" if unit else name)
         self.set_label_width(
             self.DEFAULT_LABEL_WIDTH if label_width is None else label_width
@@ -105,6 +145,7 @@ class ParameterInput(QWidget):
         if options is not None:
             self.editor.currentIndexChanged.connect(self._edited)
         else:
+            self.editor.textEdited.connect(self._invalidate_original)
             self.editor.editingFinished.connect(self._edited)
         if default is not None:
             self.set_value(default)
@@ -135,6 +176,8 @@ class ParameterInput(QWidget):
                 if text in ("false", "0", "no", "否"):
                     return False
                 raise ValueError("请输入 true/false")
+            if value not in (0, 1):
+                raise ValueError("请输入布尔值 0 或 1")
             return bool(value)
         if self.data_type == "float32":
             result = float(value)
@@ -156,26 +199,43 @@ class ParameterInput(QWidget):
             raise ValueError(f"请输入 {low} 至 {high} 的整数")
         return result
 
+    def _invalidate_original(self, _):
+        self._original = None
+
     def value(self):
         if isinstance(self.editor, ComboBox):
             data = self.editor.currentData()
             if data is None:
                 raise ValueError("请选择有效选项")
             return self._convert(data)
-        return self._convert(self.editor.text())
+        text = self.editor.text()
+        if self.data_type == "float32":
+            if self._original is not None and text == display_value(self._original, self._scale):
+                return self._original
+            return self._convert(float(text) / self._scale)
+        return self._convert(text)
+
+    def validate_value(self, value):
+        value = self._convert(value)
+        if isinstance(self.editor, ComboBox) and self.editor.findData(value) < 0:
+            raise ValueError(f"未知选项：{value}")
+        return value
 
     def set_value(self, value):
         """回填数据，不发出写入请求或 value_changed。"""
-        value = self._convert(value)
+        value = self.validate_value(value)
         if isinstance(self.editor, ComboBox):
             index = self.editor.findData(value)
-            if index < 0:
-                raise ValueError(f"未知选项：{value}")
             blocked = self.editor.blockSignals(True)
             self.editor.setCurrentIndex(index)
             self.editor.blockSignals(blocked)
         else:
-            self.editor.setText(str(value))
+            if self.data_type == "float32":
+                # 回读后直接保存或写回时，保留未舍入的数值。
+                self._original = value
+                self.editor.setText(display_value(value, self._scale))
+            else:
+                self.editor.setText(str(value))
 
     def _edited(self, *_):
         try:
@@ -184,6 +244,8 @@ class ParameterInput(QWidget):
             self.editor.setToolTip(str(error))
             self.validation_failed.emit(self.protocol_id, str(error))
             return
+        if self.data_type == "float32" and isinstance(self.editor, LineEdit):
+            self.set_value(value)
         self.editor.setToolTip("")
         self.value_changed.emit(self.protocol_id, value)
 

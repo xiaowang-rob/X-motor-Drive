@@ -17,13 +17,14 @@ typedef struct {
     float imax, inv_kt, q_limit, velocity_limit;
     float fw_duty_threshold;
     float vref, qref;
-    float current_fb, duty_output;
-    tDq iref, duty, voltage;
-    float modulation_limit;
+    float current_fb, voltage_use;
+    tDq iref, voltage;
+    float voltage_limit;
     float ld, lq, flux;
     bool saturated;
-    tDq voltage_compensation_duty;
-    float hfi_duty_d;
+    tDq voltage_compensation;
+    float hfi_voltage_d;
+    float ripple_ff, ripple_weight;
 } tCtrl;
 
 void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
@@ -31,7 +32,7 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
 void ctrl_measure(tCtrl *c, tDq current);
 void ctrl_position_step(tCtrl *c, const tRef *ref, const tRotor *rotor);
 void ctrl_velocity_step(tCtrl *c, const tRef *ref, const tRotor *rotor);
-/* dq 占空比 1 对应 Vmax = Vbus/sqrt(3)。 */
-tDq ctrl_step(tCtrl *c, const tRef *ref, tDq current, float vbus, float omega_e);
+/* Input limit and dq output in volts. */
+tDq ctrl_step(tCtrl *c, const tRef *ref, tDq current, float limit, float omega_e);
 
 #endif

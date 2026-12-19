@@ -1,5 +1,6 @@
 // Host regression with fake SPI callbacks and a wrapping microsecond clock.
 #include "enc_manager.h"
+#include "bsp_math.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -22,7 +23,101 @@ const tEncDevHandle *Get_EncIntHandle(void) { return handles+3; }
 
 static bool permit(void) { return true; }
 static void enable(bool on) { assert(!on); }
-static void write_pwm(const tPwm *pwm) { assert(!pwm->enabled); }
+static void write_pwm(const tPwmFrame *frame) { assert(!frame); }
+
+static void test_fixed_pole_residual(void) {
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int bad = -1; bad <= 1; ++bad) {
+            tEncCal_ctx c = {.state=TO_RUNNING, .step=4,
+                .cfg={.pole_pairs_expected=14, .fit_max_mse=0.18f*0.18f}};
+            for (int dir = -1; dir <= 1; dir += 2) {
+                float slope = dir == bad ? 14.09f : 14.0f;
+                for (int i = 0; i < 512; ++i) {
+                    float x = (i + 0.5f) * MATH_2PI / 512;
+                    if (dir < 0) x = MATH_2PI - x;
+                    float y = sign * (14*MATH_PI + slope*(x-MATH_PI) + 0.16f*cosf(2*x));
+                    enc_cal_accum(&c, dir < 0, x, y);
+                }
+            }
+            eTuneOneState result = enc_cal_finish(&c);
+            assert(result == (bad ? TO_DATA_INVALID : TO_DONE));
+            assert(c.fit.failure == (bad ? ENC_CAL_FIT_RESIDUAL : ENC_CAL_FIT_NONE));
+            float expected = 0.0128f + 0.09f*0.09f*MATH_PI*MATH_PI/3;
+            assert(fabsf(c.fit.mse_fwd - (bad == 1 ? expected : 0.0128f)) < 0.00001f);
+            assert(fabsf(c.fit.mse_bwd - (bad == -1 ? expected : 0.0128f)) < 0.00001f);
+        }
+    }
+}
+
+static void test_commutation(tParameter settings) {
+    settings.motor_polepairs = 14;
+    settings.positive_dir = true;
+    settings.rotor_enc = ENC_SPI;
+    settings.sensorless = SENSORLESS_NONE;
+    tMotorCtrl m = {.param=settings, .mode=MOTOR_IDLE};
+    tGateDrv gate = {0};
+    tEncManager em = {.settings=&settings, .gate=&gate, .motor=&m,
+                      .raw_sample={.referenced=true, .angle_rad=0.1f}};
+    sensor_init(&m.sensor, &settings, 0.00005f);
+    sensor_angle(&m.sensor, 6.2f);
+    sensor_zero(&m.sensor);
+    sensor_angle(&m.sensor, 0.1f);
+    float pos = m.sensor.rotor.pos;
+    for (int sign=1; sign>=-1; sign-=2) {
+        for (int pole=0; pole<14; ++pole) {
+            tEncCal_ctx *c = &em.calibration;
+            *c = (tEncCal_ctx){.state=TO_RUNNING, .step=4,
+                .cfg={.pole_pairs_expected=14, .fit_max_mse=0.01f},
+                .pos_origin=0.365f + pole * MATH_2PI / 14};
+            for (int i=0; i<64; ++i) {
+                float x = i * 0.01f;
+                enc_cal_accum(c, false, x, sign*14*x + 0.02f);
+                enc_cal_accum(c, true, -x, -sign*14*x - 0.02f + MATH_2PI);
+            }
+            assert(enc_cal_finish(c)==TO_DONE);
+            assert(fabsf(c->fit.offset_delta_e + 0.04f)<1e-5f);
+            assert(fabsf(c->out.theta_offset - 0.365f)<2e-6f);
+            em.cal.result = CAL_OK;
+            gate.fault = FAULT_CURRENT_SAMPLE;
+            assert(!em_cal_apply(&em));
+            gate.fault = FAULT_NONE;
+            m.pwm.enabled = true;
+            assert(!em_cal_apply(&em));
+            m.pwm.enabled = false;
+            m.ripple_enabled=true;
+            m.ripple_slots[0]=24;
+            assert(em_cal_apply(&em));
+            assert(!m.ripple_enabled && !m.ripple_slots[0]);
+            assert(settings.positive_dir==(sign>0) && settings.theta_offset==m.param.theta_offset);
+            sensor_angle(&m.sensor, em.theta_r);
+            assert(fabsf(m.sensor.rotor.pos - sign*pos)<2e-6f);
+            assert(fabsf(MATH_ANGLE_PI(m.sensor.rotor.theta_e -
+                         14*(em.theta_r - sign*c->pos_origin)))<0.0001f);
+        }
+    }
+
+    // The legacy full-turn offset and its normalized value must commute identically.
+    for (int sign=-1; sign<=1; sign+=2) {
+        settings.positive_dir = sign > 0;
+        settings.theta_offset = 5.75f;
+        sensor_init(&m.sensor, &settings, 0.00005f);
+        em_apply_calibration(&em, &settings);
+        sensor_angle(&m.sensor, em.theta_r);
+        float legacy = MATH_ANGLE_2PI(sign * (0.1f - 5.75f)) * 14;
+        assert(fabsf(MATH_ANGLE_PI(m.sensor.rotor.theta_e - legacy)) < 2e-5f);
+        float before = m.sensor.rotor.pos;
+        settings.theta_offset = fmodf(5.75f, MATH_2PI/14);
+        sensor_apply_encoder(&m.sensor, &settings, false);
+        sensor_angle(&m.sensor, em.theta_r);
+        assert(m.sensor.rotor.pos == before);
+        assert(fabsf(MATH_ANGLE_PI(m.sensor.rotor.theta_e - legacy)) < 2e-5f);
+    }
+    tEncCal_ctx *bad = &em.calibration;
+    bad->state = TO_RUNNING;
+    bad->residual[1][1].mean += 1.0f;
+    assert(enc_cal_finish(bad)==TO_DATA_INVALID && bad->fit.failure==ENC_CAL_FIT_OFFSET);
+    assert(!em_cal_apply(&em));
+}
 
 int main(void) {
     tParameter defaults = {
@@ -32,6 +127,8 @@ int main(void) {
     };
     tMotorTiming timing = mc_timing_default(0.00005f);
     assert(mc_config_valid(&defaults, &timing) && em_config_valid(&defaults));
+    test_commutation(defaults);
+    test_fixed_pole_residual();
     defaults.rotor_enc = ENC_INT;
     defaults.enc_chip = ENC_AS5047;
     assert(!em_config_valid(&defaults));
@@ -53,7 +150,7 @@ int main(void) {
         assert(em_feedback_ready(&em));
         float expected = 1.57079633f + (i==1 ? 0.000002996f : 0);
         assert(fabsf(em.raw_sample.angle_rad-expected) < 1e-6f);
-        assert(fabsf(em.theta_r-(6.48318531f-expected)) < 1e-6f);
+        assert(fabsf(em.theta_r-(MATH_2PI-expected)) < 1e-6f);
         now = 50; frame.ts_us = 40;
         em_loop_task(&em);
         assert(em.interval_us==50);

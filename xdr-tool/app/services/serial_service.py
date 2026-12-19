@@ -35,7 +35,7 @@ from app.services.usb_transport import (
 
 KNOWN_DEVICE_NAMES = set(USB_DEVICES.values())
 MAX_PAYLOAD = 128
-MAX_BUFFERED_STREAM_FRAMES = 256
+MAX_BUFFERED_STREAM_FRAMES = 512  # 256 ms at 2 kHz
 AUTO_CONNECT = False  # 需要自动连接时改为 True
 HEARTBEAT_INTERVAL_MS = 200
 HEARTBEAT_TIMEOUT_S = 0.8
@@ -95,7 +95,7 @@ class SerialService(QObject):
         self._stream_lock = threading.Lock()
         self._stream_frames = deque(maxlen=MAX_BUFFERED_STREAM_FRAMES)
         self._stream_dropped = 0
-        self._stream_errors = self._stream_overruns = self._stream_received = 0
+        self._stream_gaps = self._stream_errors = self._stream_overruns = self._stream_received = 0
         self._reader_thread = None
         self._writer_thread = None
         self._buffer = bytearray()
@@ -255,7 +255,7 @@ class SerialService(QObject):
                 )
             self._send_queue = CommandQueue(maxsize=100)
             self._session += 1
-            self._stream_errors = self._stream_overruns = self._stream_received = 0
+            self._stream_gaps = self._stream_errors = self._stream_overruns = self._stream_received = 0
             self._heartbeat_format = b"\x01"
             self._last_heartbeat = time.monotonic()
             self._ready = False
@@ -345,11 +345,13 @@ class SerialService(QObject):
                     return False
                 count = payload[0]
                 suffix = payload[1 + count:]
-                if len(payload) < count + 1 or suffix not in (b"", b"\xa1"):
+                paired = suffix == codec.STREAM_PAIR and self.is_usb and count > 0
+                if len(payload) < count + 1 or (suffix not in (b"", codec.STREAM_TIMED) and not paired):
                     self.error.emit("示波订阅格式错误")
                     return False
                 try:
-                    self._pending_decoder = codec.StreamDecoder(payload[1:1 + count], bool(suffix))
+                    self._pending_decoder = codec.StreamDecoder(
+                        payload[1:1 + count], timed=bool(suffix), paired=paired)
                 except ValueError as error:
                     self.error.emit(str(error))
                     return False
@@ -437,7 +439,8 @@ class SerialService(QObject):
         with self._stream_lock:
             decoder = self._decoder
             return (self._stream_received, self._stream_overruns, self._stream_errors,
-                    decoder.sequence if decoder else None, decoder.tick_ms if decoder else None)
+                    decoder.sequence if decoder else None, decoder.tick_ms if decoder else None,
+                    self._stream_gaps)
 
     def _dispatch_frame(self, cmd_id, payload):
         self._last_rx = time.monotonic()
@@ -453,7 +456,7 @@ class SerialService(QObject):
                 return
             previous = decoder.missing
             try:
-                payload = decoder.decode(payload)
+                samples = decoder.decode_packet(payload)
             except (ValueError, struct.error):
                 with self._stream_lock:
                     self._stream_errors += 1
@@ -462,12 +465,15 @@ class SerialService(QObject):
                         self._stream_dropped += 1
                 return
             with self._stream_lock:
-                self._stream_received += 1
-                self._stream_dropped += decoder.missing - previous
-                if len(self._stream_frames) == self._stream_frames.maxlen:
-                    self._stream_dropped += 1
-                    self._stream_overruns += 1
-                self._stream_frames.append(payload)
+                self._stream_received += len(samples)
+                gap = decoder.missing - previous
+                self._stream_gaps += gap
+                self._stream_dropped += gap
+                for sample in samples:
+                    if len(self._stream_frames) == self._stream_frames.maxlen:
+                        self._stream_dropped += 1
+                        self._stream_overruns += 1
+                    self._stream_frames.append(sample)
             return
         if cmd_id == CmdId.CMD_DATA_STREAM_SET and self._pending_decoder is not None:
             # Frames on the wire before the subscription ACK use the old layout.
@@ -496,6 +502,9 @@ class SerialService(QObject):
             if len(self._buffer) < 3:
                 return
             length = self._buffer[2]
+            if length > MAX_PAYLOAD:
+                del self._buffer[0]
+                continue
             total = 5 + length
             if len(self._buffer) < total:
                 return

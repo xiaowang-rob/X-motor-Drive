@@ -185,6 +185,7 @@ void xmc_calibrate_zero(xmc_cfg_t *cfg, const uint16_t *samples, uint32_t n);
 
 /* Start the calibration sequence (enters the R settle phase). */
 void xmc_start(xmc_t *cal);
+void xmc_start_l(xmc_t *cal, float rs, float relative_residual, float consistency);
 
 /* 20 kHz ADC-trigger ISR hook.  adc[3] = raw codes U,V,W (IN1..IN3). */
 void xmc_isr_sample(xmc_t *cal, const uint16_t adc[3]);

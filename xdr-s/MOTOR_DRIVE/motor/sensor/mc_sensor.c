@@ -20,33 +20,61 @@ void sensor_init(tMcSensor *s, const tParameter *p, float dt) {
     s->cos = 1.0f;
     s->encoder_enabled = p->rotor_enc != ENC_NONE && p->sensorless == SENSORLESS_NONE;
     s->polepairs = p->motor_polepairs;
+    sensor_apply_encoder(s, p, false);
+}
+
+void sensor_apply_encoder(tMcSensor *s, const tParameter *p, bool reversed) {
+    // Only commutation uses the mounting offset. Preserve mechanical zero and turns.
+    s->commutation_offset = p->positive_dir ? p->theta_offset : -p->theta_offset;
+    s->current_seeded = false;
+    if (reversed) {
+        // Mirror the unwrapped coordinate, including the wrap of a nonzero raw angle.
+        s->turns = (int32_t)(-(int64_t)s->turns - (s->angle_raw != 0.0f));
+        s->zero = -s->zero;
+        s->angle_raw = MATH_ANGLE_2PI(-s->angle_raw);
+        s->angle = s->angle_raw;
+        s->vel = s->innovation = 0.0f;
+    }
 }
 
 static void update_angle(tMcSensor *s, float raw, float dt) {
-    if (!s->seeded) {
-        s->angle = raw;
-        s->vel = s->innovation = 0;
-        s->seeded = true;
-    } else {
+    // Preserve the nearest turn across PLL resets, assuming motion below half a turn.
+    if (s->seeded) {
         float delta = raw - s->angle_raw;
         if (delta < -MATH_PI)
             ++s->turns;
         else if (delta > MATH_PI)
             --s->turns;
-        // Predict then correct at the encoder timestamp (300 rad/s, damped PLL).
+    }
+    if (!s->seeded || dt == 0.0f) {
+        s->angle = raw;
+        s->vel = s->innovation = 0;
+        s->seeded = true;
+    } else {
+        // Predict and correct at the encoder timestamp.
+#if (XDR_PSIF_BENCH || defined(XDR_SPEED_ACCEPTANCE)) && defined(XDR_PLL_TRIAL)
+        const float omega = XDR_PLL_TRIAL;
+#else
+        // Keep the quieter observer for idle, direct position, torque and open-loop modes.
+        const float omega = (s->speed_mode || s->flux_calibration) ? 750.f : 300.f;
+#endif
         float prior = s->angle + s->vel * dt;
         float error = MATH_ANGLE_PI(raw - prior);
-        float g = 300.0f * dt;
+        float g = omega * dt;
         float k = g * (MATH_SQRT2 + g);
         float inv = 1.0f / (1.0f + k);
         s->innovation = error;
         s->angle = MATH_ANGLE_2PI(prior + k * inv * error);
-        s->vel += 300.0f * g * inv * error;
+        s->vel += omega * g * inv * error;
     }
     s->angle_raw = raw;
     s->rotor.pos = raw - s->zero + (float)s->turns * MATH_2PI;
     s->rotor.vel = s->vel;
     s->rotor.vel_e = s->vel * s->polepairs;
+}
+
+float sensor_electrical_angle(const tMcSensor *s, float angle, float age_s) {
+    return MATH_ANGLE_2PI((angle - s->commutation_offset) * s->polepairs + s->rotor.vel_e * age_s);
 }
 
 void sensor_feedback(tMcSensor *s, const tMcSample *sample) {
@@ -58,19 +86,17 @@ void sensor_feedback(tMcSensor *s, const tMcSample *sample) {
             return;
         uint32_t elapsed = sample->angle_time_us - s->last_time_us;
         if (!s->seeded || elapsed) {
-            if (elapsed > ENC_MAX_AGE_US)
-                s->seeded = false;
-            update_angle(s, sample->angle, elapsed * 1e-6f);
+            update_angle(s, sample->angle, elapsed > ENC_MAX_AGE_US ? 0.0f : elapsed * 1e-6f);
             s->last_time_us = sample->angle_time_us;
         }
-        // Extrapolate only the transform, never feed prediction back as a measurement.
-        theta = MATH_ANGLE_2PI(s->angle + s->vel * (sample->angle_age_us * 1e-6f));
+        // Anchor commutation to the measurement. Keep PLL phase private to the estimator.
+        theta = MATH_ANGLE_2PI(s->angle_raw + s->vel * (sample->angle_age_us * 1e-6f));
     } else {
         update_angle(s, sample->angle, s->dt);
-        theta = s->angle;
+        theta = s->angle_raw;
     }
     s->rotor.theta = theta;
-    s->rotor.theta_e = MATH_ANGLE_2PI(theta * s->polepairs);
+    s->rotor.theta_e = sensor_electrical_angle(s, theta, 0.0f);
 }
 
 void sensor_angle(tMcSensor *s, float raw) {

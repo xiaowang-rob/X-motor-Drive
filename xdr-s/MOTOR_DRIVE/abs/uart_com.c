@@ -102,44 +102,36 @@ bool uart_send(tUartDriver *uart, const tUart_Frame *frame) {
 
 bool uart_process_frame(tUartDriver *uart, tUart_Frame *frame) {
 
-    const uint16_t frame_cap = (uint16_t)UART_MAX_PKT_SIZE + 4U;
-
     uint8_t byte;
-    while (QUEUE_STATUS_OK == queue_static_dequeue(&uart->rx_queue, &byte)) {
+    while (queue_static_dequeue(&uart->rx_queue, &byte) == QUEUE_STATUS_OK) {
         if (!uart->in_frame) {
             if (byte == uart->pkt_head) {
                 uart->in_frame = true;
-                uart->rx_index = 0U;
+                uart->rx_index = 0;
             }
-            continue; // 未同步时丢弃非帧头字节
+            continue;
         }
-
-        // 帧尾（且已收到 id/len/crc 的最短长度）
-        if (byte == uart->pkt_tail && uart->rx_index >= 3U) {
-            uint16_t total =
-                (uint16_t)uart->frame_buf[1] + 3U; // id+len+payload+crc
-            uart->in_frame = false;
-
-            if (uart->rx_index != total || total > frame_cap)
-                continue; // 长度不符：丢弃
-
-            // 校验 id + len + payload
-            if (crc8(uart->frame_buf, (uint16_t)(total - 1U)) !=
-                uart->frame_buf[total - 1U])
-                continue; // CRC 错：丢弃
-
-            frame->id = uart->frame_buf[0];
-            frame->data_len = (uint8_t)(total - 3U);
-            memcpy(frame->data, &uart->frame_buf[2], frame->data_len);
-            uart->rstate = DEV_RUNNING;
-            return true;
+        // Binary payload and CRC may contain either delimiter. Only check
+        // the tail at the exact position specified by the length byte.
+        if (uart->rx_index == 1 && byte > UART_MAX_PKT_SIZE) {
+            uart->in_frame = byte == uart->pkt_head;
+            uart->rx_index = 0;
+            continue;
         }
-
-        if (uart->rx_index < frame_cap)
-            uart->frame_buf[uart->rx_index++] = byte;
-        else
-            uart->in_frame = false; // 超长：放弃本帧
+        uint8_t *buf = uart->frame_buf;
+        if (uart->rx_index < 2 || uart->rx_index < buf[1] + 3U) {
+            buf[uart->rx_index++] = byte;
+            continue;
+        }
+        uart->in_frame = byte == uart->pkt_head;
+        uart->rx_index = 0;
+        if (byte != uart->pkt_tail || crc8(buf, buf[1] + 2U) != buf[buf[1] + 2U])
+            continue;
+        frame->id = buf[0];
+        frame->data_len = buf[1];
+        memcpy(frame->data, buf + 2, frame->data_len);
+        uart->rstate = DEV_RUNNING;
+        return true;
     }
-
     return false;
 }

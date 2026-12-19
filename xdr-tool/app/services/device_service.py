@@ -9,6 +9,7 @@ from PyQt5.QtCore import QObject, QTimer, QProcess
 from qfluentwidgets import FluentIcon as FIF, MessageBox
 
 from protocol import (
+    CAN_NODE_MASK,
     CmdId,
     FbId,
     PARAMETERS,
@@ -19,6 +20,7 @@ from protocol import (
     eMotorState,
 )
 from app.dialogs import TextInputDialog
+from app.parameter_input import parameter_text
 from app.services.config_store import ConfigStore
 from app.services.serial_service import SerialService
 from app.services import payload_codec as codec
@@ -32,11 +34,10 @@ STATUS_CHANNELS = (
 )
 
 
-# 周期性回包不进终端：数据流 1kHz、心跳 200ms，写进日志会拖垮界面。
-# 终端只保留重要 info 与下位机主动上报的日志。
+# 心跳位图中的非故障警告，可按固件协议扩展。
+WARNING_FLAGS = {1: "电流满载", 2: "速度满载", 4: "位置限幅"}
 VOLTAGE_PI_FIELDS = {Pidx.PARAM_DCLKP, Pidx.PARAM_DCLKI, Pidx.PARAM_QCLKP,
                      Pidx.PARAM_QCLKI, Pidx.PARAM_CURRENT_FEEDFORWARD}
-QUIET_COMMANDS = frozenset((CmdId.CMD_DATA_STREAM, CmdId.CMD_HEARTBEAT))
 
 # dfu-util 烧录超时保护：超时后终止进程，避免烧录按钮永久锁死。
 FLASH_TIMEOUT_MS = 120_000
@@ -54,13 +55,19 @@ class DeviceService(QObject):
 
         self.serial = SerialService(self)
         self.config_store = ConfigStore(CONFIG_DIR)
+        self._restart_on_save = False
         self._fixed_limits = False
         self._voltage_pi = False
         self._connected = False
         self._timed_stream = True
+        self._paired_stream = self.serial.is_usb
         self._handshake = QTimer(self)
         self._handshake.setSingleShot(True)
         self._handshake.timeout.connect(lambda: self.serial.request_close("握手超时"))
+        self._reads = {}
+        self._read_timer = QTimer(self)
+        self._read_timer.setSingleShot(True)
+        self._read_timer.timeout.connect(lambda: self._cancel_reads("参数读取超时"))
         self._write_steps = []
         self._write_locked = False
         self._write_timer = QTimer(self)
@@ -130,7 +137,7 @@ class DeviceService(QObject):
         self.serial.disconnected.connect(self._on_disconnected)
         self.serial.frame_received.connect(self._on_frame)
         self.serial.log.connect(self._host)
-        self.serial.error.connect(self._host)
+        self.serial.error.connect(self._event)
 
         for page in self.pages:
             page.parameter_read_requested.connect(self._read_parameter)
@@ -187,8 +194,10 @@ class DeviceService(QObject):
         self.serial.request_open(entry)
 
     def _on_connected(self, entry):
+        self._restart_on_save = False
         self._handshake.start(1500)
         self._timed_stream = True
+        self._paired_stream = self.serial.is_usb
         self.status.connect_but.setIcon(FIF.CLOSE)
         self.status.connect_but.setToolTip("断开设备")
         self.status.connect_but.setAccessibleName("断开设备")
@@ -199,6 +208,7 @@ class DeviceService(QObject):
 
     def _on_disconnected(self, reason):
         self._handshake.stop()
+        self._cancel_reads()
         self._write_timer.stop()
         self._write_steps.clear()
         self._write_locked = False
@@ -224,7 +234,7 @@ class DeviceService(QObject):
         self.status.com_port.setEnabled(True)
         self._enable_controls()
         self._sync_connect_button()
-        self._host(f"已断开：{reason}")
+        self._event(f"已断开：{reason}")
 
     # ---------- 接收 ----------
     def _on_frame(self, cmd_id, payload):
@@ -235,14 +245,13 @@ class DeviceService(QObject):
             return
         if cmd_id == CmdId.CMD_CORE_NRST:
             ok = payload == bytes([FbId.FB_EXECUTE])
-            self._host("错误已清除" if ok else "清除失败，请检查故障和电机状态")
+            self._event("错误已清除" if ok else "清除失败，请检查故障和电机状态")
             return
         name = self._cmd_names.get(cmd_id, f"0x{cmd_id:02X}")
-        if cmd_id not in QUIET_COMMANDS:
-            self._terminal(
-                f"RX {name} ({cmd_id:#04x}) len={len(payload)} {payload.hex(' ')}"
-            )
         try:
+            if cmd_id == CmdId.CMD_SPEED_RIPPLE:
+                self.control_page.ripple_reply(payload)
+                return
             if cmd_id == CmdId.CMD_DATA_STREAM:
                 return
             if cmd_id == CmdId.CMD_HEARTBEAT:
@@ -264,13 +273,19 @@ class DeviceService(QObject):
                     return
 
             if cmd_id == CmdId.CMD_PARAM_READ:
-                if len(payload) >= 2:
+                if not self._reads or payload[:1] != bytes([next(iter(self._reads))]):
+                    return
+                try:
                     meta, value = codec.unpack_param(payload)
                     if not self._voltage_pi and meta.id in VOLTAGE_PI_FIELDS:
                         self._host("旧固件的归一化增益不导入电压环参数")
                         return
                     self.config_page.set_protocol_parameter(meta.id, value)
-                    self._host(f"读取 {meta.name} = {value}")
+                    self._host(f"读取 {meta.name} = {parameter_text(meta, value)}")
+                finally:
+                    if self._reads:
+                        self._reads.pop(next(iter(self._reads)))
+                        self._next_read()
                 return
 
             if cmd_id in (
@@ -279,9 +294,14 @@ class DeviceService(QObject):
                 CmdId.CMD_PARAM_RELOAD,
             ):
                 if payload:
-                    self._host(
-                        f"{name}：{'成功' if payload[0] == FbId.FB_EXECUTE else '失败'}"
-                    )
+                    ok = payload[0] == FbId.FB_EXECUTE
+                    if ok and cmd_id == CmdId.CMD_PARAM_RELOAD:
+                        self._load_config("default", announce=True)
+                    if ok and cmd_id != CmdId.CMD_PARAM_WRITE and self._restart_on_save:
+                        self.serial.request_close(f"{name}成功，设备重启后请手动连接")
+                        return
+                    report = self._host if ok and cmd_id == CmdId.CMD_PARAM_WRITE else self._event
+                    report(f"{name}：{'成功' if ok else '失败'}")
                 return
 
             if cmd_id == CmdId.CMD_RL_DIAGNOSTIC:
@@ -291,8 +311,8 @@ class DeviceService(QObject):
                     r_failure = {2: "交流电流不足", 3: "两半窗不一致", 4: "电阻或残差超限"}
                     r_quality = "有效" if flags & 1 else r_failure.get(r_status, f"未通过（{r_status}）")
                     l_quality = "有效" if flags & 2 else f"未通过（{l_status}）"
-                    self._host(
-                        f"RL 频域诊断  上限={limit:g} A，Rs={rs * 1000:.2f} mΩ / {r_quality}，"
+                    self._event(
+                        f"RL 参数诊断  上限={limit:g} A，Rs={rs * 1000:.2f} mΩ / {r_quality}，"
                         f"L0={l0 * 1e6:.1f} µH / {l_quality}，R 残差={resid:.1%}，峰值={peak:.2f} A"
                     )
                 elif failure:
@@ -300,7 +320,7 @@ class DeviceService(QObject):
                         stages = ("激励前", "R 建立", "R 测量", "L 等待", "L 750 Hz", "L 1000 Hz")
                         stage_name = stages[stage] if stage < len(stages) else str(stage)
                         failure += f"，阶段 {stage_name}，相电流 {peak:.2f} A，上限 {limit:g} A"
-                    self._host(f"RL 频域诊断失败：{failure}")
+                    self._event(f"RL 参数诊断失败：{failure}")
                 return
 
             if cmd_id == CmdId.CMD_PSIF_TUNNING and payload[1:2] == b"\xb6":
@@ -310,9 +330,9 @@ class DeviceService(QObject):
             if cmd_id in codec.CALIBRATION_FIELDS:
                 failure = codec.unpack_calibration_feedback(payload)
                 if failure is not None:
-                    self._host(f"{name} 失败：{failure}")
+                    self._event(f"{name} 失败：{failure}")
                 elif cmd_id == CmdId.CMD_RL_TUNNING:
-                    self._host("RL 校准完成，Rs、等效电感和电流环增益已应用，可核对后保存")
+                    self._event("RL 校准完成，Rs、等效电感和电流环增益已应用，可核对后保存")
                     for parameter in (
                         Pidx.PARAM_MOTOR_RS, Pidx.PARAM_MOTOR_LD, Pidx.PARAM_MOTOR_LQ,
                         Pidx.PARAM_CLBW_COEF, Pidx.PARAM_DCLBW, Pidx.PARAM_QCLBW,
@@ -321,11 +341,11 @@ class DeviceService(QObject):
                     ):
                         self._read_parameter(parameter)
                 elif cmd_id == CmdId.CMD_OBS_TUNNING:
-                    self._host("SPI 编码器校准完成，方向和零偏已应用，可核对后保存")
+                    self._event("SPI 编码器校准完成，方向和零偏已应用，可核对后保存")
                     self._read_parameter(Pidx.PARAM_THETA_OFFSET)
                     self._read_parameter(Pidx.PARAM_POSITIVE_DIR)
                 else:
-                    self._host(f"{name} 成功")
+                    self._event(f"{name} 成功")
                 return
 
             if cmd_id == CmdId.CMD_ASK_DEVICE_MESSAGE:
@@ -342,22 +362,23 @@ class DeviceService(QObject):
                         self.serial.request_close("握手版本范围无效")
                         return
                     self._handshake.stop()
+                    self._restart_on_save = versions[0] >= 0x000301
                     self._fixed_limits = versions[0] >= 0x000300
                     self._connected = self.serial.confirm_handshake(limit_flags=self._fixed_limits)
                     self._set_subscription()
                 self._voltage_pi = struct.unpack_from("<I", payload)[0] >= 0x000200
                 self.status.set_firmware_version(app)
-                self._host(f"固件版本 {app}，支持硬件版本 {hw_min} ~ {hw_max}")
+                self._event(f"固件版本 {app}，支持硬件版本 {hw_min} ~ {hw_max}")
                 return
 
             if payload and payload[0] in (FbId.FB_EXECUTE, FbId.FB_FAILURE):
                 result = "成功" if payload[0] == FbId.FB_EXECUTE else "失败"
-                self._host(f"{name}：{result}")
+                report = self._event if payload[0] == FbId.FB_FAILURE else self._host
+                report(f"{name}：{result}")
                 return
 
-            self._terminal(f"未处理回包：{name}")
         except (TypeError, ValueError, struct.error) as error:
-            self._host(f"解析 {name} 失败：{error}")
+            self._event(f"解析 {name} 失败：{error}")
 
     @staticmethod
     def _decode_text(payload):
@@ -370,8 +391,8 @@ class DeviceService(QObject):
             self._update_observed(channel_id, value)
         self.status.set_motor_output(*status_values[5:8])
         flags = status_values[8] if len(status_values) > 8 else 0
-        labels = [label for bit, label in ((1, "电流"), (2, "速度"), (4, "位置")) if flags & bit]
-        self.status.update_status({"limits": "/".join(labels) if labels else "—"})
+        labels = [label for bit, label in WARNING_FLAGS.items() if flags & bit]
+        self.status.update_status({"warnings": "/".join(labels) if labels else "—"})
 
     def _drain_stream(self):
         if self._stream_pending is not None:
@@ -380,16 +401,25 @@ class DeviceService(QObject):
         now = monotonic()
         since, initial = self._rate_start
         if now - since >= 0.5:
-            received, overruns, errors, seq, tick = self.serial.stream_stats()
+            received, overruns, errors, seq, tick, gaps = self.serial.stream_stats()
             rate = (received - initial) / (now - since)
             self._rate_start = (now, received)
+            self.control_page.set_stream_rate(rate)
+            mode = "A2 双采样" if self._paired_stream else "A1 单采样" if self._timed_stream else "基础格式"
             self.control_page.stream_status.setToolTip(
-                f"有效接收 {rate:.1f} 帧/秒\n本次连接缓存溢出 {overruns}，解码异常 {errors}"
+                f"{mode} · 有效接收 {rate:.1f} 点/秒/通道\n"
+                f"本次连接累计序号缺口 {gaps} 点（基础格式无法统计）\n"
+                f"电脑缓存溢出 {overruns} 点，解码异常 {errors} 包\n"
+                "横轴按接收点排列，缺点不占位"
                 + (f"\n设备序号 {seq}，调度时刻 {tick} ms" if seq is not None else ""))
         if dropped:
             self.control_page.record_stream_loss(dropped)
         if not frames or not self._stream_channels:
             return
+        if self.serial.is_usb and self._timed_stream and self.control_page.ripple_capture is not None:
+            from app.ripple import CHANNELS
+            if self._stream_channels == CHANNELS:
+                self.control_page.ripple_capture.extend(frames)
         for channel, values in zip(self._stream_channels, zip(*frames)):
             self.control_page.add_wave_batch(self._rows_by_channel[channel], values)
 
@@ -397,11 +427,15 @@ class DeviceService(QObject):
         if channel_id == Didx.DATA_MOTOR_STATE:
             self.status.update_status({"state": self._option_text(channel_id, value)})
         elif channel_id == Didx.DATA_FAULT:
-            self.status.update_status({"error": self._option_text(channel_id, value)})
+            fault = self._option_text(channel_id, value)
+            if value and fault != self.status.error:
+                self._terminal(f"电机故障：{fault}")
+            self.status.update_status({"error": fault})
         elif channel_id == Didx.DATA_VBUS:
             self.status.update_status({"voltage": f"{float(value):.2f} V"})
         elif channel_id == Didx.DATA_DRIVER_TEMP:
-            self.status.update_status({"temperature": f"{float(value):.1f} °C"})
+            text = "无效" if value == 255 else f"{float(value):.1f} °C"
+            self.status.update_status({"temperature": text})
 
     @staticmethod
     def _option_text(channel_id, value):
@@ -443,20 +477,42 @@ class DeviceService(QObject):
         self._host(f"{PARAMETERS[protocol_id].name}已填入 {value:.6g} rad，可核对后写入参数")
 
     def _read_parameter(self, protocol_id):
-        meta = PARAMETERS.get(protocol_id)
-        if not meta:
+        if protocol_id not in PARAMETERS or not self._connected:
             return
-        self._send_payload(
-            CmdId.CMD_PARAM_READ, codec.pack_param_read(meta), f"读取参数 {meta.name}"
-        )
+        if self._write_steps:
+            self._host("参数写入期间无法单独读取")
+            return
+        self._reads[protocol_id] = PARAMETERS[protocol_id]
+        if not self._read_timer.isActive():
+            self._next_read()
+
+    def _cancel_reads(self, reason=None):
+        self._read_timer.stop()
+        if reason and self._reads:
+            self._event(f"{reason}，尚有 {len(self._reads)} 项未确认")
+        self._reads.clear()
+
+    def _next_read(self):
+        # Keep one request outstanding, including refreshes after calibration.
+        self._read_timer.stop()
+        if not self._reads:
+            return
+        meta = next(iter(self._reads.values()))
+        if self._send_payload(CmdId.CMD_PARAM_READ, codec.pack_param_read(meta), f"读取参数 {meta.name}"):
+            self._read_timer.start(1500)
+        else:
+            self._cancel_reads("参数读取入队失败")
 
     def _abort_write(self, reason):
         self._write_timer.stop()
         self._write_steps.clear()
         self._write_locked = True
-        self._host(f"{reason}，设备可能已部分写入，请重连并核对参数")
+        self._event(f"{reason}，设备可能已部分写入，请重连并核对参数")
 
     def _start_write(self, records):
+        if self._reads:
+            self._host("正在读取参数，请稍后写入")
+            return
         if not self._connected or self._write_steps or self._write_locked:
             self._host("参数写入不可用，请检查连接及当前写入状态")
             return
@@ -464,6 +520,13 @@ class DeviceService(QObject):
         ack = bytes([FbId.FB_EXECUTE])
         try:
             values = {meta.id: value for meta, value in records}
+            node = values.get(Pidx.PARAM_CAN_ID, 0)
+            if type(node) is not int or not 0 <= node <= CAN_NODE_MASK:
+                raise ValueError(f"CAN 节点 ID 必须为 0～{CAN_NODE_MASK} 的整数")
+            for key in (Pidx.PARAM_CAN_RATE, Pidx.PARAM_CAN_MODE):
+                option = values.get(key, 0)
+                if type(option) is not int or not any(option == value for _, value in PARAMETERS[key].options):
+                    raise ValueError("CAN 速率和应答模式只能选择已有选项")
             rated = values.get(Pidx.PARAM_MOTOR_RATED_CURRENT)
             maximum = values.get(Pidx.PARAM_MOTOR_MAX_CURRENT)
             if maximum is not None and not self._fixed_limits:
@@ -489,7 +552,7 @@ class DeviceService(QObject):
                 steps.append((CmdId.CMD_PARAM_WRITE, raw, ack, "写入 " + meta.name))
                 steps.append((CmdId.CMD_PARAM_READ, codec.pack_param_read(meta), raw, "核对 " + meta.name))
         except (TypeError, ValueError, OverflowError, struct.error) as error:
-            self._host(f"参数预检失败：{error}")
+            self._event(f"参数预检失败：{error}")
             return
         if not steps:
             return
@@ -510,7 +573,7 @@ class DeviceService(QObject):
                 self._abort_write(description + "失败")
                 return
         if not self._write_steps:
-            self._host("参数回读一致，应用成功")
+            self._event("参数回读一致，应用成功")
             if self._refresh_gains:
                 for parameter in (Pidx.PARAM_CLBW_COEF, Pidx.PARAM_DCLKP, Pidx.PARAM_DCLKI,
                                   Pidx.PARAM_QCLKP, Pidx.PARAM_QCLKI, Pidx.PARAM_CFALPHA):
@@ -530,23 +593,22 @@ class DeviceService(QObject):
         if not self._connected:
             self._host("未连接，忽略：轮询读取全部参数")
             return
+        if self._reads or self._write_steps:
+            self._host("参数传输中，请稍后重试")
+            return
         params = sorted(PARAMETERS.values(), key=lambda item: item.id)
         if not self._fixed_limits:
             params = [meta for meta in params if meta.id != Pidx.PARAM_MOTOR_MAX_CURRENT]
         self._host(f"开始轮询读取 {len(params)} 个参数")
-        for meta in params:
-            self._send_payload(
-                CmdId.CMD_PARAM_READ,
-                codec.pack_param_read(meta),
-                f"读取参数 {meta.name}",
-            )
+        self._reads.update((meta.id, meta) for meta in params)
+        self._next_read()
 
     def _default_parameter(self, protocol_id):
         meta = PARAMETERS.get(protocol_id)
         if not meta:
             return
         self.config_page.set_protocol_parameter(protocol_id, meta.default)
-        self._host(f"{meta.name} 已恢复协议默认值：{meta.default}")
+        self._host(f"{meta.name} 已恢复协议默认值：{parameter_text(meta, meta.default)}")
 
     def _parameter_changed(self, protocol_id, value):
         # UI 本地变更不立即下发，由写入按钮/全部写入触发。
@@ -580,7 +642,6 @@ class DeviceService(QObject):
             self._send_empty(CmdId.CMD_PARAM_SAVE, "保存参数")
         elif action == "restore_defaults":
             self._reload_all_parameters()
-            self._load_config("default", announce=True)
         elif action == "calibrate":
             command = payload.get("command")
             if command in ("psif_start", "psif_status", "psif_stop"):
@@ -600,18 +661,18 @@ class DeviceService(QObject):
 
     def _psif_action(self, action):
         if not self._connected or not self.serial.is_usb:
-            self._host("ψf 诊断需要连接 XDr-S USB 实验固件")
+            self._host("ψf 校准需要通过 USB 连接 XDr-S")
             return
         if action == "psif_start" and self._psif_timer.isActive():
             return
         request = {
-            "psif_start": b"\xb6\x02\x01",
+            "psif_start": b"\xb6\x06",
             "psif_status": b"\xb6\x00",
             "psif_stop": b"\xb6\x03",
         }[action]
         if action == "psif_stop":
             self._psif_timer.stop()
-        if self._send_payload(CmdId.CMD_PSIF_TUNNING, request, "ψf 诊断"):
+        if self._send_payload(CmdId.CMD_PSIF_TUNNING, request, "ψf 校准"):
             if action == "psif_start":
                 self._psif_deadline = monotonic() + 0.35
                 self._psif_timer.start()
@@ -619,7 +680,7 @@ class DeviceService(QObject):
     def _poll_psif(self):
         if monotonic() >= self._psif_deadline:
             self._psif_action("psif_stop")
-            self._host("ψf 状态超时，已请求停止")
+            self._event("ψf 状态超时，已请求停止")
         elif not self.serial.send(CmdId.CMD_PSIF_TUNNING, b"\xb6\x00"):
             self._psif_action("psif_stop")
 
@@ -630,31 +691,37 @@ class DeviceService(QObject):
         psi, request, speed, frames, missed, peak, vdc, id_fb, iq_fb, _ = values
         if ack != FbId.FB_EXECUTE:
             self._psif_timer.stop()
-            self._host(f"ψf 请求被拒绝（校准状态 {result}）")
+            self._event(f"ψf 请求被拒绝（校准状态 {result}）")
             return
         if mode:
             self._psif_deadline = monotonic() + 0.35
             self._host(
-                f"ψf 测量 {stage + 1}/4，窗口 {windows}，"
+                f"ψf 第 {stage + 1} 档（最多 4 档），窗口 {windows}，"
                 f"ωe {speed:.1f} rad/s，iq {iq_fb:.2f}/{request:.2f} A"
             )
             return
         self._psif_timer.stop()
         states = ("已释放", "候选", "配置无效", "保护停机", "反馈无效",
-                  "测量超时", "拟合失败", "已中止")
+                  "测量超时", "拟合失败", "已中止", "扫速完成", "校准完成")
         reasons = ("", "相电流超限", "母线电压超限", "超速", "母线数据过期", "配对帧缺失")
         status = states[state] if state < len(states) else str(state)
         detail = reasons[reason] if reason < len(reasons) else str(reason)
-        if state == 1:
-            detail = f"{psi:.6g} Wb（未写入）"
+        if state == 9:
+            detail = f"{psi * 1000:.4f} mWb（已应用到 RAM，核对后可保存）"
+            self._read_parameter(Pidx.PARAM_MOTOR_PSIF)
+        elif state == 1:
+            detail = f"{psi:.6g} Wb（采集 {windows} 个窗口，未写入）"
         message = (
             f"ψf {status} {detail}，峰值 {peak:.2f} A，母线 {vdc:.2f} V，"
             f"id {id_fb:.2f} A，采样 {frames:.0f}，缺帧 {missed:.0f}"
         )
-        self._host(message)
-        self._terminal(message)
+        self._event(message)
 
     def _handle_control_action(self, action, payload):
+        if action == "ripple":
+            if not self.serial.is_usb or not self._send_payload(CmdId.CMD_SPEED_RIPPLE, payload, "低速补偿 RAM"):
+                self.control_page.ripple_reply(b"")
+            return
         if action == "send_target":
             channel = payload.get("channel")
             command, data = self._build_target_payload(
@@ -666,8 +733,6 @@ class DeviceService(QObject):
                 self._send_payload(
                     command, data, f"发送目标 {channel} = {payload.get('value')}"
                 )
-        elif action == "send_mit_config":
-            self._send_mit_config(payload)
         elif action == "wave_start":
             channels = payload.get("channels", [])
             self._wave_map = {int(row): int(channel_id) for row, channel_id in channels}
@@ -706,7 +771,7 @@ class DeviceService(QObject):
         return None, b""
 
     def _ctrl_config_payload(self, mode):
-        """CMD_CTRL_CONFIG 的 2 字节分支：模式 + 该模式的子控制字节。"""
+        """普通模式发送模式和子控制字节，MIT 另带刚度和阻尼。"""
         if mode == eMotorState.MOTOR_OPENLOOP:
             return codec.pack_ctrl_config(
                 mode, self.control_page.openloop_kind.currentData()
@@ -717,34 +782,26 @@ class DeviceService(QObject):
             )
         if mode in (eMotorState.MOTOR_SPEED_MODE, eMotorState.MOTOR_POSITION_MODE):
             return codec.pack_ctrl_config(mode, 0)
+        if mode == eMotorState.MOTOR_MIT_MODE:
+            kp = self.config_page.get_parameter(Pidx.PARAM_MIT_KP)
+            kd = self.config_page.get_parameter(Pidx.PARAM_MIT_KD)
+            if kp < 0 or kd < 0:
+                raise ValueError("刚度和阻尼必须非负")
+            return codec.pack_ctrl_config_mit(kp, kd)
         return None
-
-    def _send_mit_config(self, payload):
-        """MIT 配置分支携带 kp/kd，随后由目标命令继续下发位置。"""
-        kp = self._parameter_value(Pidx.PARAM_MIT_KP)
-        kd = self._parameter_value(Pidx.PARAM_MIT_KD)
-        self._send_payload(
-            CmdId.CMD_CTRL_CONFIG,
-            codec.pack_ctrl_config_mit(kp, kd),
-            f"MIT 配置 kp={kp:.3f} kd={kd:.3f}",
-        )
-        if payload.get("csv"):
-            self._host(f"CSV 轨迹需由固件侧实现：{payload.get('csv')}")
 
     def _send_enable_control(self):
         """使能：只发一次 CMD_CTRL_CONFIG 配置模式，不再补发目标值。"""
         mode = self.control_page.get_mode()
-        payload = self._ctrl_config_payload(mode)
+        try:
+            payload = self._ctrl_config_payload(mode)
+        except (KeyError, ValueError, TypeError, OverflowError, struct.error) as error:
+            self._event(f"控制参数无效，未使能：{error}")
+            return
         if payload is None:
             self._host("当前模式不支持使能，请选择控制模式")
             return
         self._send_payload(CmdId.CMD_CTRL_CONFIG, payload, "使能/配置控制模式")
-
-    def _parameter_value(self, protocol_id):
-        try:
-            return float(self.config_page.get_parameter(protocol_id))
-        except (KeyError, TypeError, ValueError):
-            return 0.0
 
     def _write_all_parameters(self):
         if not self._connected:
@@ -755,7 +812,7 @@ class DeviceService(QObject):
                        for p in self.config_page.parameters.values()
                        if not p.read_only and p.protocol_id in PARAMETERS]
         except (ValueError, TypeError) as error:
-            self._host(f"参数预检失败：{error}")
+            self._event(f"参数预检失败：{error}")
             return
         self._start_write(records)
 
@@ -774,8 +831,10 @@ class DeviceService(QObject):
         if not self._connected or self._stream_pending is not None or desired == self._stream_active_layout:
             return
         channels = tuple(dict.fromkeys(channel for _, channel in desired))[:codec.MAX_STREAM_CHANNELS]
-        if not self._send_payload(CmdId.CMD_DATA_STREAM_SET,
-                                  codec.pack_stream_set(channels) + (b"\xa1" if channels and self._timed_stream else b""),
+        request = codec.pack_stream_set(channels)
+        if channels and self._timed_stream:
+            request += codec.STREAM_PAIR if self._paired_stream else codec.STREAM_TIMED
+        if not self._send_payload(CmdId.CMD_DATA_STREAM_SET, request,
                                   f"订阅示波数据流 {len(channels)} 通道"):
             return
         self._stream_pending = (desired, channels)
@@ -795,13 +854,17 @@ class DeviceService(QObject):
         layout, channels = self._stream_pending
         self._stream_pending = None
         if channels and self._timed_stream and payload == bytes([FbId.FB_FAILURE]):
-            self._timed_stream = False
+            if self._paired_stream:
+                self._paired_stream = False
+                self._host("设备不支持双采样，回退到单采样示波")
+            else:
+                self._timed_stream = False
+                self._host("扩展示波订阅被拒绝，尝试基础格式")
             self._stream_active_layout = None
-            self._host("扩展示波订阅被拒绝，尝试基础格式")
             self._set_subscription()
             return
         if payload != bytes((FbId.FB_EXECUTE,)):
-            self._host("设备拒绝示波订阅")
+            self._event("设备拒绝示波订阅")
             self.control_page.set_stream_status("订阅未生效")
             self._stream_active_layout = None
             self._stream_channels = []
@@ -815,7 +878,9 @@ class DeviceService(QObject):
         if tuple(self._wave_map.items()) != layout:
             self._set_subscription()
         elif channels:
-            interval = 4 if self._timed_stream and not self.serial.is_usb else 1
+            interval = 0.5 if self._paired_stream else 1
+            if self._timed_stream and not self.serial.is_usb:
+                interval = 4
             self.control_page.wave_canvas.set_sample_interval(interval)
             self.control_page.set_stream_status("采样中")
             self._rate_start = (monotonic(), self.serial.stream_stats()[0])
@@ -843,13 +908,18 @@ class DeviceService(QObject):
                 continue
             try:
                 values[meta.id_name] = parameter.value()
-            except (TypeError, ValueError):
-                continue
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"{meta.name} 无效，未保存配置") from error
         return values
 
     def _load_config(self, name, announce=True):
         try:
             values = self.config_store.load(name)
+            # Validate the entire preset before changing any visible control.
+            for parameter in self.config_page.parameters.values():
+                meta = PARAMETERS.get(parameter.protocol_id)
+                if meta and meta.id_name in values:
+                    parameter.validate_value(values[meta.id_name])
         except Exception as error:
             self._host(f"加载配置失败：{error}")
             return
@@ -949,7 +1019,7 @@ class DeviceService(QObject):
         self._flash_process = process
         self._flash_timer.start(FLASH_TIMEOUT_MS)
         self.status.flash_but.setEnabled(False)
-        self._host(f"开始烧录 {Path(path).name}（{target}）")
+        self._event(f"开始烧录 {Path(path).name}（{target}）")
         process.start()
 
     def _read_flash_output(self, process):
@@ -957,30 +1027,30 @@ class DeviceService(QObject):
             return
         data = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace")
         for line in data.splitlines():
-            if line.strip():
+            if any(word in line.lower() for word in ("error", "fail", "cannot", "warning")):
                 self.terminal.append_log(line, source="烧录")
 
     def _flash_error(self, process, error):
         if process is not self._flash_process:
             return
         if error == QProcess.FailedToStart:
-            self._host("dfu-util 启动失败，请确认已安装并加入 PATH")
+            self._event("dfu-util 启动失败，请确认已安装并加入 PATH")
             self._finish_flash(process)
 
     def _flash_finished(self, process, code, exit_status):
         if process is not self._flash_process:
             return
         if exit_status == QProcess.NormalExit and code == 0:
-            self._host("烧录完成")
+            self._event("烧录完成")
         else:
-            self._host(f"烧录失败（退出码 {code}）")
+            self._event(f"烧录失败（退出码 {code}）")
         self._finish_flash(process)
 
     def _flash_timed_out(self):
         process = self._flash_process
         if process is None:
             return
-        self._host("烧录超时，已终止 dfu-util")
+        self._event("烧录超时，已终止 dfu-util")
         process.kill()
         self._finish_flash(process)
 
@@ -1000,7 +1070,7 @@ class DeviceService(QObject):
                 "temperature": "—",
                 "state": "—",
                 "error": "—",
-                "limits": "—",
+                "warnings": "—",
             }
         )
 
@@ -1013,12 +1083,22 @@ class DeviceService(QObject):
         if not self._connected:
             self._host(f"未连接，忽略：{description} ({name})")
             return False
+        if cmd_id == CmdId.CMD_DISABLE:
+            self._cancel_reads("释放中断了参数读取")
+        if (cmd_id in codec.CALIBRATION_FIELDS and
+                not (cmd_id == CmdId.CMD_PSIF_TUNNING and payload in (b"\xb6\x00", b"\xb6\x03")) and
+                (self._reads or self._write_steps or self._write_locked)):
+            self._host("参数传输未完成，校准未启动")
+            return False
+        if self._reads and cmd_id in (CmdId.CMD_PARAM_SAVE, CmdId.CMD_PARAM_RELOAD):
+            self._host("参数读取中，请稍后保存或重置")
+            return False
         if cmd_id == CmdId.CMD_DISABLE and self._write_steps:
             self._abort_write("释放中断了参数写入")
         if (self._write_steps or self._write_locked) and cmd_id in (
                 CmdId.CMD_PARAM_SAVE, CmdId.CMD_PARAM_RELOAD, CmdId.CMD_CTRL_CONFIG,
                 CmdId.CMD_OPENLOOP_CTRL, CmdId.CMD_CUR_TAU_CTRL, CmdId.CMD_PID_VEL_CTRL,
-                CmdId.CMD_PID_POS_CTRL, CmdId.CMD_MIT_CTRL):
+                CmdId.CMD_PID_POS_CTRL, CmdId.CMD_MIT_CTRL, CmdId.CMD_SPEED_RIPPLE):
             self._host("参数尚未核对完成，操作未发送")
             return False
         sent = self.serial.send(cmd_id, payload)
@@ -1030,6 +1110,11 @@ class DeviceService(QObject):
         return sent
 
     # ---------- 输出 ----------
+    def _event(self, text):
+        """关键事件保留在日志页，常规收发仅更新状态栏。"""
+        self._host(text)
+        self.terminal.append_host_log(text)
+
     def _host(self, text):
         self.status.set_host_text(str(text))
 

@@ -1,4 +1,7 @@
 #include "mc_motor.h"
+#include "../../services/gd_modulation.h"
+
+typedef struct { float duty[3]; bool enabled; } tMockPwm;
 #include "bsp_math.h"
 #include "bsp_critical.h"
 
@@ -13,21 +16,45 @@
 typedef struct {
     tMotorCtrl *motor;
     tMcSample sample;
-    tPwm written;
+    tMockPwm prepared, written;
     unsigned writes, enables, lock_calls, depth, interrupt_at_lock;
     bool enabled, interrupt_restart, blocked, trip_on_write;
 } tMock;
 
 static tMock *active_mock;
+#if XDR_RS_BENCH
+static bool inject_ripple;
+static float bus_step;
+#endif
 
 static void read_sample(tMcSample *sample) {
     tMock *h = active_mock;
     *sample = h->sample;
+#if XDR_RS_BENCH
+    if (bus_step && rs_trace.count == 5 && rs_windows[1].count >= 400)
+        sample->vbus += bus_step;
+    if (inject_ripple && rs_trace.count == 5 && rs_windows[1].count) {
+        float noise = rs_windows[1].count % 2 ? 0.33f : -0.33f;
+        sample->current[0] += noise;
+        sample->current[2] -= noise;
+    }
+#endif
+    sample->voltage_base = gd_voltage_base(sample->vbus);
 }
 
-static void write_pwm(const tPwm *pwm) {
+static tPwmFrame prepare_pwm(const tPwm *out) {
     tMock *h = active_mock;
-    h->written = *pwm;
+    assert(!h->depth && out->enabled);
+    h->prepared.enabled = true;
+    assert(gd_modulate(out->voltage, out->vbus, h->prepared.duty));
+    return (tPwmFrame){0};
+}
+
+static void write_pwm(const tPwmFrame *frame) {
+    tMock *h = active_mock;
+    assert(!frame || h->depth);
+    tMockPwm *pwm = &h->written;
+    *pwm = frame ? h->prepared : (tMockPwm){.duty={0.5f,0.5f,0.5f}};
     ++h->writes;
     if (h->trip_on_write && pwm->enabled) {
         h->trip_on_write = false;
@@ -101,6 +128,7 @@ static void fixture(tMotorCtrl *m, tMock *h, tParameter p) {
     active_mock = h;
     tMotorOps port = {
         .read_sample = read_sample,
+        .prepare_pwm = prepare_pwm,
         .write_pwm = write_pwm,
         .can_enable = can_enable,
         .set_enable = set_enable
@@ -121,6 +149,8 @@ static void run_config(tMotorCtrl *m, tCmdCfg cfg, tCmdValue cmd) {
     }
     motor_tick(m);
     assert(m->mode == cfg.mode && m->pwm.enabled);
+    assert(m->sensor.speed_mode == (cfg.mode == MOTOR_SPEED_MODE ||
+           (cfg.mode == MOTOR_POSITION_MODE && m->param.pos_pidmode == POS_PID_PVC)));
 }
 
 static void run(tMotorCtrl *m, tCmdValue cmd) {
@@ -128,7 +158,7 @@ static void run(tMotorCtrl *m, tCmdValue cmd) {
 }
 
 /* 用三相线电压重建 alpha/beta，独立验证最终 PWM 的物理输出。 */
-static tAb pwm_voltage(const tPwm *pwm, float bus) {
+static tAb pwm_voltage(const tMockPwm *pwm, float bus) {
     float mean = (pwm->duty[0] + pwm->duty[1] + pwm->duty[2]) / 3.0f;
     return (tAb){(pwm->duty[0] - mean) * bus,
                  (pwm->duty[1] - pwm->duty[2]) * bus / sqrtf(3.0f)};
@@ -174,8 +204,8 @@ static void test_current_transforms(void) {
     NEAR(sensor.i_dq.d, 1.0f, 1e-6);
     NEAR(sensor.i_dq.q, 0.0f, 1e-6);
 
-    tPwm pwm;
-    mc_pwm_modulate((tDq){0.5f, 0.0f}, sensor.sin, sensor.cos, pwm.duty);
+    tMockPwm pwm;
+    assert(gd_modulate(mc_inv_park((tDq){12 * MATH_INSQRT3, 0}, sensor.sin, sensor.cos), 24, pwm.duty));
     tAb applied = pwm_voltage(&pwm, 24.0f);
     NEAR(applied.alpha, 0.0f, 1e-6);
     NEAR(applied.beta, 12.0f * MATH_INSQRT3, 1e-6);
@@ -183,7 +213,7 @@ static void test_current_transforms(void) {
 
 /* 与独立的电压/角度参考比较。 */
 static void test_modulation_equivalence(void) {
-    tPwm pwm;
+    tMockPwm pwm;
     for (unsigned n = 0; n < 720; ++n) {
         float angle = (n * 0.5f + 0.13f) * MATH_PI / 180.0f;
         float dq_angle = (n * 1.5f + 0.21f) * MATH_PI / 180.0f;
@@ -191,7 +221,20 @@ static void test_modulation_equivalence(void) {
             float magnitude = radius * 0.25f;
             tDq u = {magnitude * cosf(dq_angle), magnitude * sinf(dq_angle)};
             float bus = n & 1 ? 12.0f : 48.0f;
-            mc_pwm_modulate(u, sinf(angle), cosf(angle), pwm.duty);
+            u.d *= bus * MATH_INSQRT3;
+            u.q *= bus * MATH_INSQRT3;
+            assert(gd_modulate(mc_inv_park(u, sinf(angle), cosf(angle)), bus, pwm.duty));
+            // Original normalized dq pathway, compared after TIM1 rounding.
+            float a = magnitude * cosf(angle + dq_angle) * MATH_INSQRT3;
+            float b = magnitude * sinf(angle + dq_angle) * MATH_INSQRT3;
+            float old[3] = {a, -0.5f*a + MATH_SQRT3_2*b, -0.5f*a - MATH_SQRT3_2*b};
+            float hi = fmaxf(old[0], fmaxf(old[1], old[2]));
+            float lo = fminf(old[0], fminf(old[1], old[2]));
+            for (unsigned j=0; j<3; ++j) {
+                long before = lroundf((old[j] + 0.5f - 0.5f*(hi+lo))*4249);
+                long after = lroundf(pwm.duty[j]*4249);
+                assert(before-after >= -1 && before-after <= 1);
+            }
             tAb v = pwm_voltage(&pwm, bus);
             float theta = angle + dq_angle;
             float base = bus / sqrtf(3.0f);
@@ -199,7 +242,9 @@ static void test_modulation_equivalence(void) {
             NEAR(v.beta, magnitude * base * sinf(theta), 3e-5);
         }
     }
-    mc_pwm_modulate((tDq){0}, 0, 1, pwm.duty);
+    assert(!gd_modulate((tAb){0}, 0, pwm.duty));
+    assert(!gd_modulate((tAb){NAN, 0}, 16, pwm.duty));
+    assert(gd_modulate((tAb){0}, 16, pwm.duty));
     for (unsigned i = 0; i < 3; ++i)
         NEAR(pwm.duty[i], 0.5f, 1e-7);
 }
@@ -230,6 +275,47 @@ static void test_sensor_coordinates(void) {
     assert(!s.seeded);
 }
 
+// 1 kHz encoder, 256 samples/revolution. Cross the 32-bit microsecond wrap
+// at speed, then recover from a gap longer than the estimator's age limit.
+static void test_encoder_long_run(void) {
+    tParameter p = parameters();
+    p.motor_polepairs = 14;
+    for (int dir = -1; dir <= 1; dir += 2) {
+        tMcSensor s;
+        sensor_init(&s, &p, .00005f);
+        s.speed_mode = true;
+        tMcSample sample = {.angle_timed=true, .angle_valid=true};
+        float speed = dir * MATH_2PI * (1000.f / 256.f);
+        float peak_error = 0;
+        unsigned end = 17200U * 256U;
+        for (unsigned k = 0; k <= end; ++k) {
+            unsigned phase = (dir > 0 ? k : 0U - k) & 255U;
+            sample.angle = phase * (MATH_2PI / 256.f);
+            sample.angle_time_us = k * 1000U;
+            sensor_feedback(&s, &sample);
+            if (!phase) assert(s.turns == dir * (int32_t)(k / 256));
+            if (k >= 100) {
+                float error = fabsf(s.rotor.vel - speed);
+                assert(isfinite(error) && error < .01f);
+                if (error > peak_error) peak_error = error;
+            }
+        }
+        printf("encoder %d turns, peak speed error %.6f rad/s\n", s.turns, peak_error);
+        float pos = s.rotor.pos;
+        sample.angle_valid = false;
+        sample.angle_time_us += ENC_MAX_AGE_US + 1U;
+        sample.angle = dir > 0 ? .15f : MATH_2PI - .15f;
+        sensor_feedback(&s, &sample);
+        assert(s.rotor.pos == pos);
+        sample.angle_valid = true;
+        sensor_feedback(&s, &sample);
+        assert(s.rotor.vel == 0.f);
+        NEAR(s.rotor.pos - pos, dir * .15f, .016);
+        sensor_zero(&s);
+        assert(!s.turns && !s.rotor.pos);
+    }
+}
+
 static void test_pid_and_mit(void) {
     tMotorTiming timing = mc_timing_default(0.0001f); /* MIT 实际更新周期 1 ms。 */
     tPID pid;
@@ -242,6 +328,21 @@ static void test_pid_and_mit(void) {
         NEAR(pi_update(&pi, 100, 0), 1, 1e-6);
     NEAR(pi.integral, 0, 1e-6);
     assert(pi_update(&pi, -1, 0) < 0);
+    // A step straddling either rail must use the remaining headroom only.
+    for (int sign=-1; sign<=1; sign+=2) {
+        pi_init(&pi, .1f, 2.f, .0005f, -2.f, 2.f);
+        float e = sign * 19.9f;
+        NEAR(pi_limited(&pi, e, 0, true), sign * 1.99f, 1e-6);
+        assert(pi.integral == 0);
+        for (int i=0; i<100; ++i)
+            NEAR(pi_update(&pi, e, 0), sign * 2.f, 1e-6);
+        NEAR(pi.integral, sign * .01f, 1e-6);
+        assert(sign * pi_update(&pi, -e, 0) < 0);
+        assert(sign * pi.integral < 0);
+    }
+    pi_init(&pi, .1f, 2.f, .0005f, -1.f, 0.f);
+    NEAR(pi_update(&pi, -9.95f, 0), -1.f, 1e-6);
+    NEAR(pi_update(&pi, 1.f, 0), 0.f, 1e-6);
     /* 离散系数在 init 固定，PI 的运行状态没有微分项。 */
     assert(sizeof(tPI) < sizeof(tPID));
     pi_init(&pi, 2, 4, 0.01f, -10, 10);
@@ -254,6 +355,18 @@ static void test_pid_and_mit(void) {
     NEAR(pid_update(&pid, 1, 0.1f), -3.124, 1e-5);
     pid_reset(&pid);
     NEAR(pid_update(&pid, 1, 0.1f), 1.836, 1e-5);
+
+    for (int sign = -1; sign <= 1; sign += 2) {
+        pid_init(&pid, 1.f, 10.f, 0.f, 1.f, .01f, -1.f, 1.f);
+        for (int j = 0; j < 100; ++j)
+            NEAR(pid_limited(&pid, sign*.75f, 0, false, sign*.2f), sign*1.f, 1e-6);
+        NEAR(pid.integral, sign*.05f, 1e-6);
+        pid_update(&pid, sign*2.f, 0);
+        NEAR(pid.integral, sign*.05f, 1e-6);
+        pid_limited(&pid, -sign*.75f, 0, true, 0);
+        NEAR(pid.integral, sign*.05f, 1e-6);
+        NEAR(pid_update(&pid, -sign*.75f, 0), -sign*.775f, 1e-6);
+    }
 
     tParameter p = parameters();
     tCtrl c;
@@ -281,35 +394,35 @@ static void test_current_limits_and_weakening(void) {
     tCmdCfg cfg = {.mode = MOTOR_SPEED_MODE, .config.fw_enable = true};
     ctrl_configure(&c, &p, &timing, &cfg);
     c.qref = p.motor_rated_current;
-    ctrl_step(&c, NULL, (tDq){0}, MATH_SQRT3, 0.0f);
+    ctrl_step(&c, NULL, (tDq){0}, 1.0f, 0.0f);
     NEAR(c.iref.d, 0, 1e-7);
-    c.duty = (tDq){1, 0};
+    c.voltage = (tDq){1, 0};
     ctrl_measure(&c, (tDq){3, 4});
     NEAR(MATH_HYPOT(c.iref.d, c.iref.q), p.motor_rated_current, 1e-7);
     NEAR(c.current_fb, 5.0f, 1e-7);
-    NEAR(c.duty_output, 1.0f, 1e-7);
+    NEAR(c.voltage_use, 1.0f, 1e-7);
     ctrl_velocity_step(&c, &(tRef){0}, &(tRotor){0});
-    tDq duty = ctrl_step(&c, NULL, (tDq){0}, MATH_SQRT3, 0.0f);
+    tDq volts = ctrl_step(&c, NULL, (tDq){0}, 1.0f, 0.0f);
     NEAR(c.iref.d, -0.05f * timing.dt * timing.medium_div, 1e-10);
     assert(hypotf(c.iref.d, c.iref.q) <= p.motor_rated_current + 1e-5);
-    assert(hypotf(duty.d, duty.q) <= 1.0f + 1e-5);
+    assert(hypotf(volts.d, volts.q) <= 1.0f + 1e-5);
 
     p.fw_duty_threshold = 0.8f;
     p.fw_current_ratio = 0.25f;
     p.fwlkp = 100.0f;
     ctrl_configure(&c, &p, &timing, &cfg);
-    c.duty_output = 0.75f;
+    c.voltage_use = 0.75f;
     ctrl_velocity_step(&c, &(tRef){0}, &(tRotor){0});
     NEAR(c.iref.d, 0.0f, 1e-7);
-    c.duty_output = 0.9f;
+    c.voltage_use = 0.9f;
     ctrl_velocity_step(&c, &(tRef){0}, &(tRotor){0});
     NEAR(c.iref.d, -p.motor_rated_current * p.fw_current_ratio, 1e-7);
 
     p.qclkp = p.dclkp = 1;
     cfg = (tCmdCfg){.mode = MOTOR_CURRENT_MODE};
     ctrl_configure(&c, &p, &timing, &cfg);
-    duty = ctrl_step(&c, &(tRef){.iq = 3}, (tDq){-3, 0}, MATH_SQRT3, 0.0f);
-    NEAR(hypotf(duty.d, duty.q), 1.0f, 1e-5);
+    volts = ctrl_step(&c, &(tRef){.iq = 3}, (tDq){-3, 0}, 1.0f, 0.0f);
+    NEAR(hypotf(volts.d, volts.q), 1.0f, 1e-5);
     assert(c.id.integral < 0 && c.iq.integral < 0);
 }
 
@@ -400,7 +513,7 @@ static void test_openloop_duty_limit(void) {
     tCmdValue cmd = {.mode = MOTOR_OPENLOOP};
     cmd.value.openloop.duty = 2.0f;
     run(&m, cmd);
-    tPwm initial = h.written;
+    tMockPwm initial = h.written;
     h.sample.vbus = 12.0f;
     motor_tick(&m);
     for (unsigned i = 0; i < 3; ++i)
@@ -413,7 +526,8 @@ static void test_openloop_duty_limit(void) {
             motor_tick(&m);
         tAb applied = pwm_voltage(&h.written, m.vbus);
         NEAR(hypotf(applied.alpha, applied.beta), 24 / sqrtf(3.0f), 1e-5);
-        NEAR(m.ctrl.duty.d, 1, 1e-7);
+        NEAR(gd_command_duty(&m.pwm), 1, 1e-6);
+        NEAR(m.ctrl.voltage.d, m.vbus * MATH_INSQRT3, 1e-6);
     }
 }
 
@@ -439,6 +553,173 @@ static void test_current_and_torque_command(void) {
     run_config(&m, cfg, cmd);
     NEAR(m.ctrl.iref.q, 2.0f, 1e-6);
     assert(m.ctrl.mode == MOTOR_CURRENT_MODE);
+}
+
+static void test_speed_enable(void) {
+    tMotorCtrl m;
+    tMock h;
+    tParameter p = parameters();
+    tCmdCfg cfg = cmd_default(MOTOR_SPEED_MODE, &p);
+    const float invalid[] = {-1.f, NAN, INFINITY};
+    fixture(&m, &h, p);
+    for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+        cfg.speed_current_cap = invalid[i];
+        assert(!motor_cmd_cfg(&m, &cfg));
+        cfg.speed_current_cap = 0;
+        cfg.acceleration_cap = invalid[i];
+        assert(!motor_cmd_cfg(&m, &cfg));
+        cfg.acceleration_cap = 0;
+    }
+    assert(m.mode == MOTOR_IDLE && !h.enabled);
+    assert(cmd_config_valid(&cfg, &p));
+    tParameter missing = p;
+    missing.dclkp = missing.dclki = 0;
+    assert(!cmd_config_valid(&cfg, &missing));
+    missing = p;
+    missing.qclkp = missing.qclki = 0;
+    assert(!cmd_config_valid(&cfg, &missing));
+    p.vlkp = p.vlki = 0;
+    fixture(&m, &h, p);
+    assert(!motor_cmd_cfg(&m, &cfg) && m.mode == MOTOR_IDLE && !h.enabled);
+    cfg.flux_calibration = true;
+    cfg.speed_current_cap = 2;
+    assert(!motor_cmd_cfg(&m, &cfg));
+    cfg.acceleration_cap = 10;
+    assert(motor_cmd_cfg(&m, &cfg));
+    motor_stop(&m);
+}
+
+static void test_speed_caps(void) {
+    tParameter p = parameters();
+    p.motor_rated_current = 5.f;
+    p.vlkp = .05f;
+    p.vlki = .01f;
+    p.acceleration_limit = 0;
+    tMotorTiming timing = mc_timing_default(.00005f);
+    tCmdCfg cfg = {.mode=MOTOR_SPEED_MODE, .speed_current_cap=2.f, .acceleration_cap=180.f/14};
+    tCtrl c;
+    tMcMotion motion;
+    ctrl_configure(&c,&p,&timing,&cfg);
+    motion_begin(&motion,&cfg,&p,&(tRotor){0},&timing);
+    assert(c.vel.maximum==2 && c.vel.minimum==-2 && c.vel.kp==p.vlkp);
+    NEAR(motion.accel_step,180.f/14*c.medium_dt,1e-6);
+    cfg.flux_calibration=true;
+    ctrl_configure(&c,&p,&timing,&cfg);
+    assert(c.vel.kp==.10f && c.vel.maximum==2 && p.vlkp==.05f && p.vlki==.01f);
+    NEAR(c.vel.ki_dt,.08f*c.medium_dt,1e-8);
+    cfg.flux_calibration=false;
+    p.acceleration_limit=3;
+    p.motor_rated_current=1;
+    ctrl_configure(&c,&p,&timing,&cfg);
+    motion_begin(&motion,&cfg,&p,&(tRotor){0},&timing);
+    assert(c.vel.maximum==1 && c.vel.kp==p.vlkp);
+    NEAR(motion.accel_step,3*c.medium_dt,1e-6);
+}
+
+static void test_ripple(void) {
+    tRippleMap map;
+    tRippleTerm terms[]={{24,.1f,0},{28,.05f,0}};
+    assert(ripple_build(&map,terms,2));
+    NEAR(ripple_current(&map,0,2),.15,1e-6);
+    NEAR(ripple_current(&map,MATH_2PI,-2),.15,1e-6);
+    NEAR(ripple_current(&map,0,.5f),.15,1e-6);
+    float weight=0;
+    for(int i=1;i<=40;i++)
+        NEAR(ripple_step(&map,0,.25f,.0005f,&weight),.15*i/40,1e-6);
+    NEAR(ripple_step(&map,0,-.25f,.0005f,&weight),.15,1e-6);
+    NEAR(ripple_step(&map,0,-12,.0005f,&weight),.075,1e-6);
+    assert(!ripple_step(&map,0,16,.0005f,&weight));
+    assert(!ripple_step(&map,0,0,.001f,&weight));
+    weight=1;
+    for(int i=19;i>=0;i--)
+        NEAR(ripple_step(&map,0,0,.001f,&weight),.15*i/20,1e-6);
+    assert(weight==0);
+    assert(!ripple_step(&map,0,NAN,.001f,&weight) && weight==0);
+    NEAR(ripple_current(&map,0,-12),.075,1e-6);
+    assert(!ripple_current(&map,0,16) && !ripple_current(&map,0,0));
+    assert(!ripple_current(&map,NAN,1));
+    NEAR(ripple_current(&map,MATH_2PI*(511.5f/512),4),
+         (map.ma[511]+map.ma[0])*.0005f,1e-5);
+    terms[1].order=24;
+    assert(!ripple_build(&map,terms,2));
+    terms[1].order=28;
+    terms[1].sine=NAN;
+    assert(!ripple_build(&map,terms,2));
+    tMotorCtrl m;
+    tMock h;
+    tParameter p=parameters();
+    p.acceleration_limit=0;
+    fixture(&m,&h,p);
+    tCmdValue cmd={.mode=MOTOR_SPEED_MODE,.value.vel=2};
+    run(&m,cmd);
+    motor_tick(&m);
+    float base=m.ctrl.qref;
+    assert(!m.ripple_enabled && base>0);
+    motor_stop(&m);
+    assert(motor_set_ripple(&m,&map));
+    map.ma[0]=201;
+    assert(!motor_set_ripple(&m,&map) && m.ripple.ma[0]==150);
+    run(&m,cmd);
+    motor_tick(&m);
+    NEAR(m.ctrl.qref,base+.15f*m.timing.dt*m.timing.medium_div*50,1e-6);
+    assert(!motor_set_ripple(&m,NULL));
+    motor_stop(&m);
+    assert(!m.sensor.speed_mode && !m.ctrl.ripple_weight && !m.ctrl.ripple_ff);
+    tCmdCfg cfg={.mode=MOTOR_SPEED_MODE,.bypass_ripple=true};
+    run_config(&m,cfg,cmd);
+    motor_tick(&m);
+    assert(m.ctrl.qref==base);
+    motor_stop(&m);
+    cfg.bypass_ripple=false;
+    cfg.speed_current_cap=.5f;
+    cmd.value.vel=2.49f; // First ramp step crosses the cap before integration.
+    run_config(&m,cfg,cmd);
+    motor_tick(&m);
+    assert(m.ctrl.qref==.5f && m.ctrl.vel.integral==0);
+    motor_stop(&m);
+    cfg.flux_calibration=true;
+    cfg.acceleration_cap=100;
+    run_config(&m,cfg,cmd);
+    motor_tick(&m);
+    assert(m.ctrl.ripple_ff==0);
+    motor_stop(&m);
+    cfg.flux_calibration=false;
+    cfg.config.fw_enable=true;
+    p.fwlkp=10;
+    p.fw_current_ratio=.6f;
+    p.fw_duty_threshold=.8f;
+    for(int sign=-1;sign<=1;sign+=2) {
+        tCtrl c;
+        ctrl_configure(&c,&p,&m.timing,&cfg);
+        c.voltage_use=1;
+        c.ripple_ff=sign*.15f;
+        ctrl_velocity_step(&c,&(tRef){.vel=sign*1.5f},&(tRotor){0});
+        NEAR(c.iref.d,-.3f,1e-6);
+        NEAR(c.qref,sign*.4f,1e-6);
+        assert(c.vel.integral==0);
+    }
+    assert(motor_set_ripple(&m,NULL) && !m.ripple_enabled);
+    assert(motor_set_ripple(&m,&m.ripple));
+    assert(motor_config(&m,&p) && !m.ripple_enabled);
+    uint8_t req[21]={2};
+    assert(!motor_ripple_request(&m,req,sizeof req));
+    uint8_t load[21]={1,24,100,0,206,255,28,50,0,0,0};
+    assert(!motor_ripple_request(&m,load,20));
+    assert(motor_ripple_request(&m,load,sizeof load));
+    assert(!m.ripple_enabled && m.ripple.ma[0]==150 && m.ripple.ma[16]==85);
+    assert(!memcmp(m.ripple_slots,load+1,20));
+    assert(motor_ripple_request(&m,req,sizeof req) && m.ripple_enabled);
+    load[6]=24;
+    assert(!motor_ripple_request(&m,load,sizeof load) && m.ripple_enabled);
+    load[6]=28;
+    run(&m,cmd);
+    assert(!motor_ripple_request(&m,load,sizeof load));
+    req[0]=3;
+    assert(!motor_ripple_request(&m,req,sizeof req));
+    motor_stop(&m);
+    assert(motor_ripple_request(&m,req,sizeof req) && !m.ripple_enabled);
+    assert(m.ripple_slots[0]==24);
+    assert(motor_config(&m,&p) && !m.ripple_slots[0]);
 }
 
 static void test_velocity_ramp(void) {
@@ -477,6 +758,57 @@ static void test_velocity_ramp(void) {
     motion_accept(&motion, &cmd, &p);
     motion_step(&motion);
     NEAR(motion.ref.vel, -0.25f, 1e-6);
+
+    // At 400 rad/s a 5e-6 rad/s increment is smaller than half a float ULP.
+    timing = mc_timing_default(.00005f);
+    p.velocity_limit = 500;
+    p.acceleration_limit = p.deceleration_limit = .01f;
+    for (int sign=-1; sign<=1; sign+=2) {
+        motion_begin(&motion,&cfg,&p,&(tRotor){.vel=sign*400.f},&timing);
+        motion_step(&motion);
+        assert(motion.ref.vel==sign*400.f);
+        cmd.value.vel=sign*600.f;
+        for (int i=0;i<2000;i++) {
+            motion_accept(&motion,&cmd,&p);
+            motion_step(&motion);
+        }
+        assert(motion.target_speed==sign*500.f);
+        NEAR(motion.ref.vel,sign*400.01,2e-5);
+        cmd.value.vel=0;
+        motion_accept(&motion,&cmd,&p);
+        for (int i=0;i<2000;i++) motion_step(&motion);
+        NEAR(motion.ref.vel,sign*400.f,2e-5);
+    }
+}
+
+static void test_speed_retarget(void) {
+    tParameter p=parameters();
+    p.velocity_limit=100;
+    p.acceleration_limit=100;
+    p.deceleration_limit=200;
+    tMotorTiming t=mc_timing_default(.00005f);
+    tCmdCfg cfg={.mode=MOTOR_SPEED_MODE,.speed_current_cap=2};
+    tMcMotion m;
+    tCtrl c;
+    tRotor stalled={0};
+    motion_begin(&m,&cfg,&p,&stalled,&t);
+    ctrl_configure(&c,&p,&t,&cfg);
+    motion_accept(&m,&(tCmdValue){.mode=MOTOR_SPEED_MODE,.value.vel=50},&p);
+    for(int i=0;i<4000;i++){
+        motion_step(&m);
+        ctrl_velocity_step(&c,&m.ref,&stalled);
+        assert(c.qref>=0 && c.qref<=2);
+    }
+    assert(c.qref==2 && m.ref.vel==50);
+    // A load release with overspeed must immediately request braking.
+    ctrl_velocity_step(&c,&m.ref,&(tRotor){.vel=65});
+    assert(c.qref<0);
+    motion_accept(&m,&(tCmdValue){.mode=MOTOR_SPEED_MODE,.value.vel=-20},&p);
+    for(int i=0;i<250;i++) motion_step(&m);
+    NEAR(m.ref.vel,25,1e-4);
+    motion_accept(&m,&(tCmdValue){.mode=MOTOR_SPEED_MODE},&p);
+    for(int i=0;i<251;i++) motion_step(&m);
+    assert(m.ref.vel==0 && m.speed_residual==0);
 }
 
 static void test_current_duty_compensation(void) {
@@ -484,14 +816,14 @@ static void test_current_duty_compensation(void) {
     tMotorTiming timing = mc_timing_default(0.00005f);
     tCtrl c;
     ctrl_configure(&c, &p, &timing, &(tCmdCfg){.mode = MOTOR_CURRENT_MODE});
-    c.voltage_compensation_duty = (tDq){0.2f, -0.3f};
-    c.hfi_duty_d = 0.1f;
-    tDq duty = ctrl_step(&c, &(tRef){0}, (tDq){0}, MATH_SQRT3, 0.0f);
-    NEAR(duty.d, 0.3f, 1e-6);
-    NEAR(duty.q, -0.3f, 1e-6);
-    c.hfi_duty_d = 1.0f;
-    duty = ctrl_step(&c, &(tRef){0}, (tDq){0}, MATH_SQRT3, 0.0f);
-    NEAR(hypotf(duty.d, duty.q), 1.0f, 1e-6);
+    c.voltage_compensation = (tDq){0.2f, -0.3f};
+    c.hfi_voltage_d = 0.1f;
+    tDq volts = ctrl_step(&c, &(tRef){0}, (tDq){0}, 1.0f, 0.0f);
+    NEAR(volts.d, 0.3f, 1e-6);
+    NEAR(volts.q, -0.3f, 1e-6);
+    c.hfi_voltage_d = 1.0f;
+    volts = ctrl_step(&c, &(tRef){0}, (tDq){0}, 1.0f, 0.0f);
+    NEAR(hypotf(volts.d, volts.q), 1.0f, 1e-6);
 }
 
 static void test_openloop_speed(void) {
@@ -529,7 +861,7 @@ static void test_first_closed_loop_angle_and_modes(void) {
     run(&m, (tCmdValue){.mode = MOTOR_CURRENT_MODE});
     NEAR(m.sensor.i_dq.d, 0, 1e-6);
     NEAR(m.sensor.i_dq.q, -1, 1e-6);
-    NEAR(m.ctrl.duty.d, 0, 1e-6);
+    NEAR(m.ctrl.voltage.d, 0, 1e-6);
     for (eMotorState mode = MOTOR_CURRENT_MODE; mode <= MOTOR_MIT_MODE; ++mode) {
         p = parameters();
         fixture(&m, &h, p);
@@ -716,8 +1048,12 @@ static void test_rl_runs_and_stops_in_motor_tick(void) {
     assert(!mock.enabled && mock.enables == enables);
 }
 
+#if XDR_RS_BENCH
+static bool nonlinear_drop;
+#endif
 static void run_spectral_rl(tMotorCtrl *motor, tMock *mock, float rs, float inductance) {
-    const float decay = expf(-rs * motor->timing.dt / inductance);
+    const float half_decay = expf(-0.5f * rs * motor->timing.dt / inductance);
+    float previous_steady[3] = {0};
     unsigned waiting = 0, frozen = 0;
     float applied[3] = {0.5f, 0.5f, 0.5f};
     for (unsigned tick = 0; tick < 300000 && motor->rl.state == MOTOR_RL_RUNNING; ++tick) {
@@ -733,12 +1069,27 @@ static void run_spectral_rl(tMotorCtrl *motor, tMock *mock, float rs, float indu
             // 注入 R 段固定桥臂压降，验证双偏置差分能消掉其截距。
             xmc_phase_t stage = motor->rl.spectral.phase;
             float loss = 0.0f;
+#if XDR_RS_BENCH
+            if (motor->rl.staircase) {
+                mock->sample.adc_sequence++;
+                mock->sample.adc_word = mock->sample.adc_sequence ^ 0x12345678u;
+                mock->sample.adc_pair = 1;
+                mock->sample.sampled_sector = 6;
+                float a = fmaxf(0, mock->sample.current[0]);
+                float drop = nonlinear_drop ? 0.20f*(1-expf(-a/0.65f)) : 0;
+                loss = fminf(0.03f + drop, fmaxf(0, (compare[0]-average)*scale));
+            }
+#endif
             if (stage == XMC_R_SETTLE || stage == XMC_R_MEASURE)
                 loss = fminf(0.03f, fmaxf(0.0f, (compare[0] - average) * scale));
             for (unsigned phase = 0; phase < 3; ++phase) {
                 const float v = (compare[phase] - average) * scale;
                 const float steady = (v - (phase == 0 ? loss : -0.5f * loss)) / rs;
-                mock->sample.current[phase] = decay * mock->sample.current[phase] + (1.0f - decay) * steady;
+                // Peak to valley uses the previous duty. Valley to peak uses the new duty.
+                float valley = half_decay * mock->sample.current[phase] +
+                               (1.0f - half_decay) * previous_steady[phase];
+                mock->sample.current[phase] = half_decay * valley + (1.0f - half_decay) * steady;
+                previous_steady[phase] = steady;
             }
         }
         motor_tick(motor);
@@ -754,6 +1105,198 @@ static void run_spectral_rl(tMotorCtrl *motor, tMock *mock, float rs, float indu
                 waiting = 0;
             }
         }
+    }
+}
+
+static void test_combined_rl_apply(void) {
+    const tMotorRlLimits limits = {.min_voltage=12, .max_voltage=30, .max_current=5};
+    for (int failure = 0; failure <= 2; ++failure) {
+        tMotorCtrl motor;
+        tMock mock;
+        tParameter p = parameters();
+        p.motor_rated_current = 5;
+        p.motor_rs = .09f;
+        p.motor_ld = p.motor_lq = 9.4e-6f;
+        fixture(&motor, &mock, p);
+        mock.sample.vbus = 16;
+        mock.sample.pwm_period = 4249;
+        assert(motor_rl_start(&motor, 5, limits) && motor.rl.staircase);
+        tParameter before = p;
+        if (failure == 1) { // No current response during the staircase.
+            for (int n = 0; n < 100000 && motor.rl.state == MOTOR_RL_RUNNING; ++n) {
+                motor_tick(&motor);
+                motor_rl_poll(&motor);
+            }
+        } else {
+            if (failure == 2) motor.rl.spectral_cfg.i_min_frac = 100;
+            run_spectral_rl(&motor, &mock, .08f, 9e-6f);
+        }
+        assert(!mock.enabled && motor.rl.state != MOTOR_RL_RUNNING);
+        assert(motor.rl.spectral.res.r_valid == (failure != 1));
+        if (failure) {
+            assert(!motor_rl_apply(&motor, &p));
+            assert(!memcmp(&before, &p, sizeof(p)));
+        } else {
+            assert(motor_rl_apply(&motor, &p));
+            NEAR(p.motor_rs, .08f, .001f);
+            NEAR(p.motor_ld, 9e-6f, .2e-6f);
+            assert(p.motor_ld == p.motor_lq && p.dclbw > 0);
+        }
+    }
+}
+
+static void check_rl_point(float rs, float inductance, int limit) {
+const tMotorRlLimits limits = {.min_voltage=12, .max_voltage=30, .max_current=5};
+    tMotorCtrl motor;
+    tMock mock;
+    tParameter p = parameters();
+    p.motor_rated_current = 5;
+    p.motor_rs = rs;
+    p.motor_ld = p.motor_lq = inductance;
+    fixture(&motor, &mock, p);
+    mock.sample.vbus = 16;
+    mock.sample.pwm_period = 4249;
+    assert(motor_rl_diagnostic_start(&motor, limit, limits));
+    assert(motor.rl.staircase);
+    run_spectral_rl(&motor, &mock, p.motor_rs, p.motor_ld);
+    const xmc_result_t *r = &motor.rl.spectral.res;
+    const xmc_t *cal = &motor.rl.spectral;
+    printf("RL %d A %.1f mOhm %.1f uH: %.4f mOhm, %.4f/%.4f uH\n",
+           limit, rs*1e3, inductance*1e6, r->Rs*1e3, r->L0*1e6, cal->debug.l1000.l0_h*1e6);
+    assert(motor.rl.state == MOTOR_RL_DONE && !mock.enabled && r->r_valid && r->l0_valid);
+    NEAR(r->Rs, p.motor_rs, 0.001f);
+    NEAR(r->L0, p.motor_ld, 0.02f * inductance);
+    assert(cal->have_l750 && cal->have_l1000);
+    // Imaginary part of the midpoint-sampled RL impedance divided by omega.
+    double b = exp(-0.5 * rs * motor.timing.dt / inductance);
+    for (int j = 0; j < 2; ++j) {
+        double w = MATH_2PI * (j ? cal->cfg->f_l2 : cal->cfg->f_l);
+        double angle = w * motor.timing.dt;
+        double expected = rs*b*(1+b)*sin(angle) / ((1-b)*(1+b*b+2*b*cos(angle))*w);
+        NEAR(j ? cal->debug.l1000.l0_h : cal->debug.l750.l0_h, expected, 0.01e-6);
+    }
+}
+
+#if XDR_RS_BENCH
+static void test_rs_replay(const char *path) {
+    tRsTrace data;
+    _Static_assert(sizeof data == 292, "V4.4.7 dump layout");
+    FILE *file = fopen(path, "rb");
+    assert(file && fread(&data, sizeof data, 1, file) == 1 && fgetc(file) == EOF);
+    fclose(file);
+    rs_trace = data;
+    assert(rs_bench_fit());
+    printf("RS_FIT %.0f %u %u %.6f %.6f %.6f %.6f\n", data.limit,
+           (unsigned)rs_fit.first, (unsigned)rs_fit.last, rs_fit.ohm*1000,
+           rs_fit.rms_v*1000, rs_fit.direction*100, rs_fit.spread*100);
+    rs_trace.count = 13;
+    assert(!rs_bench_fit() && !rs_fit.first);
+    rs_trace = data;
+    rs_trace.peak = data.limit;
+    assert(!rs_bench_fit());
+    rs_trace = data;
+    rs_trace.points[0].u = NAN;
+    assert(!rs_bench_fit());
+    rs_trace = data;
+    for (int k=0; k<14; ++k)
+        rs_trace.points[k].i = 1;
+    assert(!rs_bench_fit());
+}
+
+static void test_rs_staircase(void) {
+    tMotorCtrl m;
+    tMock mock;
+    tParameter p = parameters();
+    p.motor_rated_current = 5;
+    const tMotorRlLimits limits = {.min_voltage=12, .max_voltage=30, .max_current=5};
+    for (unsigned axis=1;axis<=6;++axis) {
+        fixture(&m,&mock,p);
+        mock.sample.vbus=16;
+        mock.sample.pwm_period=4249;
+        assert(!motor_low_rs_start(&m,0,limits) && !motor_low_rs_start(&m,7,limits));
+        assert(motor_low_rs_start(&m,axis,limits));
+        run_spectral_rl(&m,&mock,.09f,9.4e-6f);
+        assert(m.rl.state==MOTOR_RL_DONE && !mock.enabled && !motor_rl_apply(&m,&p));
+        assert(rs_trace.count==14 && rs_trace.peak<1.5f);
+        for(unsigned k=0;k<14;k++) {
+            tRsPoint point=rs_trace.points[k];
+            assert(point.u>0 && fabsf(point.i-point.target)<.05f);
+        }
+    }
+    for (int trial=0; trial<6; ++trial) {
+        int limit = 3 + trial%3;
+        nonlinear_drop = trial >= 3;
+        fixture(&m, &mock, p);
+        mock.sample.vbus = 16;
+        mock.sample.pwm_period = 4249;
+        assert(!motor_rs_bench_start(&m, 5.1f, limits));
+        assert(motor_rs_bench_start(&m, limit, limits));
+        run_spectral_rl(&m, &mock, 0.09f, 9.4e-6f);
+        assert(m.rl.state == MOTOR_RL_DONE && !mock.enabled && !motor_rl_apply(&m, &p));
+        assert(rs_trace.count == 14 && rs_trace.peak < limit);
+        assert(rs_windows[0].step == 14 && rs_windows[0].count == 800);
+        assert(rs_windows[1].step == 6 && rs_windows[1].count == 800);
+        bool valid = rs_bench_fit();
+        assert(valid == (!nonlinear_drop || limit != 3));
+        if (!nonlinear_drop) {
+            assert(rs_fit.first == 1 && rs_fit.last == 7);
+            NEAR(rs_fit.ohm, 0.09f, 0.00025f);
+        }
+        for (int k=0; k<14; ++k) {
+            tRsPoint pt = rs_trace.points[k];
+            printf("RS_POINT %d %d %d %.8f %.8f %.8f %.8f %.8f\n",
+                   nonlinear_drop, limit, k, pt.target, pt.u, pt.i, pt.ripple, pt.drift);
+        }
+    }
+    fixture(&m, &mock, p);
+    mock.sample.vbus = 16;
+    mock.sample.pwm_period = 4249;
+    assert(motor_rs_bench_start(&m, 5, limits));
+    inject_ripple = true;
+    bus_step = -0.08f;
+    run_spectral_rl(&m, &mock, 0.09f, 9.4e-6f);
+    inject_ripple = false;
+    bus_step = 0;
+    assert(!mock.enabled && m.rl.result == CAL_INVALID_DATA && rs_trace.count == 5);
+    assert(rs_trace.points[5].ripple > 0.30f && !rs_bench_fit());
+    assert(rs_windows[1].step == 6 && rs_windows[1].count == 800);
+    double sum = 0, sum2 = 0;
+    for (unsigned j=0; j<800; ++j) {
+        tRsFrame f = rs_windows[1].frames[j];
+        assert(f.vbus == (j < 400 ? 16.0f : 15.92f));
+        for (unsigned phase=0; phase<3; ++phase)
+            assert(f.compare[phase] == rs_windows[1].frames[0].compare[phase]);
+        assert(f.sequence == rs_windows[1].frames[0].sequence+j);
+        assert(f.adc == (f.sequence ^ 0x12345678u) && f.pair == 1 && f.sector == 6);
+        sum += f.current[0];
+        sum2 += f.current[0]*f.current[0];
+    }
+    NEAR(sum/800, rs_trace.points[5].i, 0.0001);
+    NEAR(sqrt(sum2/800-sum*sum/640000), rs_trace.points[5].ripple, 0.001);
+    fixture(&m, &mock, p);
+    mock.sample.vbus = 16;
+    mock.sample.pwm_period = 4249;
+    assert(motor_rs_bench_start(&m, 5, limits));
+    bus_step = 0.6f;
+    run_spectral_rl(&m, &mock, 0.09f, 9.4e-6f);
+    bus_step = 0;
+    assert(!mock.enabled && m.rl.result == CAL_INVALID_DATA && rs_trace.count == 5);
+    assert(motor_rs_bench_start(&m, 3, limits));
+    assert(!rs_windows[0].count && !rs_windows[1].count);
+    mock.sample.current[0] = 3.1f;
+    for (int i=0; i<50 && m.rl.state==MOTOR_RL_RUNNING; ++i)
+        motor_tick(&m);
+    assert(!mock.enabled && m.rl.result == CAL_OVERCURRENT);
+}
+#endif
+
+static void test_rl_current_sweep(void) {
+    const float resistances[] = {0.089f, 0.090f, 0.103f};
+    const float inductances[] = {8.9e-6f, 9.2e-6f, 9.4e-6f};
+    for (int limit = 4; limit <= 5; ++limit) {
+        for (unsigned i = 0; i < 3; ++i)
+            for (unsigned j = 0; j < 3; ++j)
+                check_rl_point(resistances[i], inductances[j], limit);
     }
 }
 
@@ -821,7 +1364,8 @@ static void test_rl_searches_above_low_impedance_prior(void) {
     const tMotorRlLimits limits = {
         .min_voltage = 14.0f, .max_voltage = 34.0f, .max_current = 12.0f,
     };
-    assert(motor_rl_diagnostic_start(&motor, 3.0f, limits));
+    assert(motor_rl_diagnostic_start(&motor, 2.5f, limits));
+    assert(!motor.rl.staircase);
     run_spectral_rl(&motor, &mock, 0.05f, 120e-6f);
     const xmc_debug_t *debug = &motor.rl.spectral.debug;
     assert(debug->r_low.gain > 1.0f && debug->r.gain > 1.0f);
@@ -859,7 +1403,7 @@ static void test_rl_applies_spectral_results(void) {
     assert(!motor_rl_apply(&motor, &p));
     assert(motor.param.motor_rs == p.motor_rs);
 
-    assert(motor_rl_start(&motor, 3.0f, limits));
+    assert(motor_rl_start(&motor, 2.5f, limits));
     memset(mock.sample.current, 0, sizeof(mock.sample.current));
     for (unsigned tick = 0; tick < 50000 && !motor.rl.solve_pending; ++tick)
         motor_tick(&motor);
@@ -948,8 +1492,71 @@ static void test_openloop_command_step(void) {
     }
 }
 
+static void test_psif_angle(void) {
+    tParameter p = parameters();
+    p.motor_polepairs = 14;
+    p.theta_offset = .13855776f;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        p.positive_dir = sign > 0;
+        tMcSensor s;
+        sensor_init(&s, &p, .00005f);
+        s.rotor.vel_e = sign * 300.f;
+        float raw = MATH_ANGLE_2PI(sign * (p.theta_offset + .1f));
+        float projected = sensor_electrical_angle(&s, raw, .0005f);
+        NEAR(projected, MATH_ANGLE_2PI(sign * 1.55f), 2e-5f);
+    }
+}
+
+static void test_encoder_velocity_step(void) {
+    tParameter p = parameters();
+    for (int speed_mode = 0; speed_mode <= 1; ++speed_mode)
+    for (int sign = -1; sign <= 1; sign += 2) {
+        tMcSensor s;
+        sensor_init(&s, &p, 0.00005f);
+        s.speed_mode = speed_mode;
+        tMcSample a = {.angle_timed=true, .angle_valid=true, .angle=3.0f};
+        sensor_feedback(&s, &a);
+        unsigned t90 = 0;
+        float peak = 0;
+        for (unsigned i = 1; i <= 1000; ++i) {
+            a.angle_time_us = i * 50;
+            a.angle = 3.0f + sign * 20.0f * a.angle_time_us * 1e-6f;
+            sensor_feedback(&s, &a);
+            float speed = sign * s.rotor.vel;
+            if (!t90 && speed >= 18.0f)
+                t90 = a.angle_time_us;
+            if (speed > peak)
+                peak = speed;
+        }
+        printf("PLL %+d rad/s: T90=%u us, peak=%.3f rad/s (magnitude)\n", sign*20, t90, peak);
+        assert(t90 && t90 <= (speed_mode ? 4000u : 10000u) && peak < 22.0f);
+        NEAR(s.rotor.vel, sign * 20, 0.01);
+        // Reverse without resetting the PLL. Its velocity initially has the old sign.
+        for (unsigned i = 1; i <= 1000; ++i) {
+            a.angle_time_us += 50;
+            a.angle = 3.0f + sign * .001f * (1000 - i);
+            sensor_feedback(&s, &a);
+            NEAR(s.rotor.theta, a.angle, 1e-6);
+        }
+        NEAR(s.rotor.vel, -sign * 20, 0.01);
+    }
+}
+
 static void test_encoder_timing(void) {
     tParameter p = parameters();
+    for (int sign = -1; sign <= 1; sign += 2) {
+        tMcSensor s;
+        sensor_init(&s, &p, 0.00005f);
+        tMcSample a = {.angle_timed=true, .angle_valid=true,
+                       .angle=MATH_ANGLE_2PI(-sign * 0.02f)};
+        sensor_feedback(&s, &a);
+        sensor_zero(&s);
+        a.angle_time_us += ENC_MAX_AGE_US + 1;
+        a.angle = MATH_ANGLE_2PI(sign * 0.03f);
+        sensor_feedback(&s, &a);
+        NEAR(s.rotor.pos, sign * 0.05f, 1e-6);
+        assert(s.turns == sign && s.vel == 0 && s.angle == a.angle);
+    }
     const float speeds[] = {0.5f, 240.0f, -240.0f};
     for (unsigned k = 0; k < 3; ++k) {
         tMcSensor s;
@@ -967,6 +1574,10 @@ static void test_encoder_timing(void) {
             a.angle_age_us += 50;
             sensor_feedback(&s, &a);
             assert(s.vel == vel && s.angle == estimate);
+            float predicted = a.angle + vel * 65e-6f;
+            NEAR(MATH_ANGLE_PI(s.rotor.theta - predicted), 0, 1e-6);
+            NEAR(MATH_ANGLE_PI(s.rotor.theta_e -
+                 (predicted - s.commutation_offset) * s.polepairs), 0, 2e-5);
         }
         NEAR(s.vel, speeds[k], 0.01);
         NEAR(s.rotor.pos, pos, 1e-5);
@@ -978,8 +1589,31 @@ static void test_encoder_timing(void) {
         assert(s.angle_raw != 2);
         a.angle_valid = true;
         sensor_feedback(&s, &a);
-        assert(s.angle == 2 && s.vel == 0);
+        assert(s.angle == 2 && s.vel == 0 && s.rotor.theta == 2);
+        sensor_angle(&s, 2.01f);
+        assert(s.rotor.theta == 2.01f && s.angle != s.rotor.theta);
     }
+}
+
+static void test_position_enable(void) {
+    tMotorCtrl m;
+    tMock h;
+    tParameter p=parameters();
+    tCmdCfg cfg={.mode=MOTOR_POSITION_MODE};
+    p.pos_pidmode=POS_PID_PVC;
+    p.vlkp=p.vlki=0;
+    fixture(&m,&h,p);
+    assert(!motor_cmd_cfg(&m,&cfg) && m.mode==MOTOR_IDLE && !h.enabled);
+    p.pos_pidmode=POS_PID_PC;
+    assert(cmd_config_valid(&cfg,&p));
+    p.plkp=p.plki=0;
+    assert(!cmd_config_valid(&cfg,&p)); // D alone cannot hold an angle
+    p.plkp=1;
+    p.qclkp=p.qclki=0;
+    assert(!cmd_config_valid(&cfg,&p));
+    p=parameters();
+    p.dclkp=p.dclki=0;
+    assert(!cmd_config_valid(&cfg,&p));
 }
 
 static void test_position_profile(void) {
@@ -1022,6 +1656,32 @@ static void test_position_profile(void) {
         assert(!(old>0 && s.ref.vel<0));
     }
     assert(s.ref.pos==-1 && s.ref.vel==0);
+    tParameter saved = p;
+    // L10: reverse during acceleration, reach both soft limits, then return.
+    for (int sign = -1; sign <= 1; sign += 2) {
+        const float origin = 5.63f, span = .012271846f;
+        p.pos_min_limit = origin - span;
+        p.pos_max_limit = origin + span;
+        p.acceleration_limit = p.deceleration_limit = .25f;
+        motion_begin(&s, &cfg, &p, &(tRotor){.pos=origin}, &t);
+        const int sequence[] = {2, -2, 2, 0};
+        for (int k = 0; k < 4; ++k) {
+            cmd.value.position.pos = origin + sign * sequence[k] * span;
+            motion_accept(&s, &cmd, &p);
+            float expected = origin + sign * sequence[k] * .5f * span;
+            assert(s.target_pos == expected);
+            int count = (int)((k ? 1.f : .2f) / s.dt);
+            for (int j = 0; j < count; ++j) {
+                float old = s.ref.vel;
+                motion_step(&s);
+                assert(s.ref.pos >= p.pos_min_limit && s.ref.pos <= p.pos_max_limit);
+                assert(old * s.ref.vel >= 0.f);
+            }
+            if (!k) assert(s.ref.vel * sign > 0.f);
+            else assert(s.ref.pos == expected && s.ref.vel == 0.f);
+        }
+    }
+    p = saved;
     p.pos_limit_mode = 0;
     p.velocity_limit = 0.01f;
     motion_begin(&s,&cfg,&p,&(tRotor){.pos=10000},&t);
@@ -1045,6 +1705,21 @@ static void test_outer_limits(void) {
     rotor.vel=2;
     ctrl_velocity_step(&c,&ref,&rotor);
     assert(c.vel.integral<0 && c.qref<0);
+    // Drive the actual voltage limiter, then demand braking while still clipped.
+    for (int sign=-1; sign<=1; sign+=2) {
+        tCtrl drive;
+        ctrl_configure(&drive,&p,&t,&(tCmdCfg){.mode=MOTOR_SPEED_MODE});
+        tRef demand={.vel=sign};
+        ctrl_velocity_step(&drive,&demand,&(tRotor){0});
+        ctrl_step(&drive,&demand,(tDq){0},.001f,0);
+        assert(drive.saturated && sign*drive.voltage.q>0);
+        float saved=drive.vel.integral;
+        ctrl_velocity_step(&drive,&demand,&(tRotor){0});
+        assert(drive.vel.integral==saved);
+        demand.vel=-sign;
+        ctrl_velocity_step(&drive,&demand,&(tRotor){0});
+        assert(sign*drive.qref<0 && sign*drive.vel.integral<sign*saved);
+    }
     p.pos_pidmode=POS_PID_PVC;
     p.velocity_limit=1;
     p.plki=1;
@@ -1071,10 +1746,300 @@ static void test_outer_limits(void) {
     assert(!cmd_config_valid(&mit,&p));
 }
 
-int main(void) {
+#if XDR_IQ_STEP
+#include "../../app/iq_step.h"
+
+static void step_tick(tMotorCtrl *m) {
+    step_before(m,true);
+    motor_tick(m);
+    step_after(m,(uint16_t[]){100,200,300},4250,400,500,600,3);
+}
+
+static void test_fixed_preloads(void) {
+    for (unsigned test=0; test<5; ++test) {
+        tMotorCtrl m;
+        tMock h;
+        tParameter p=parameters();
+        p.motor_rated_current=5;
+        fixture(&m,&h,p);
+        h.sample.vbus=16;
+        run(&m,(tCmdValue){.mode=MOTOR_OPENLOOP});
+        iq_step.request=test==0 ? 22 : 23;
+        tPwmFrame frame;
+        for(unsigned i=0; i<STEP_ROWS; ++i) {
+            if(i==51 && test==2) h.sample.current[2]=1.2f;
+            if(i==51 && test==3) iq_step.request=2;
+            step_before(&m,!(i==51 && test==4));
+            if(i==51 && test>=3) {
+                assert(!h.enabled && !step_fixed_frame(&frame));
+                break;
+            }
+            bool fixed=step_fixed_frame(&frame);
+            assert(fixed==(i>=30 && i<110));
+            if (fixed) {
+                assert(frame.sector==3 && frame.compare[0]==(test ? 2080 : 2088));
+                assert(frame.compare[1]==(test ? 2177 : 2169) && frame.compare[2]==(test ? 2110 : 2126));
+            }
+            motor_tick(&m);
+            step_after(&m,(uint16_t[]){1,2,3},4249,1,2,3,3);
+            if(i==51 && test==2) break;
+        }
+        assert(!h.enabled && !step_fixed_frame(&frame));
+        assert(iq_step.count==(test<2 ? STEP_ROWS : 51));
+        assert(iq_step.state==(test<2 ? STEP_DONE : test==4 ? STEP_MISSED : STEP_ABORTED));
+    }
+}
+
+static void test_voltage_scan(void) {
+    tMotorCtrl m;
+    tMock h;
+    tParameter p=parameters();
+    p.motor_rated_current=5;
+    for (int test=0;test<7;test++) {
+        fixture(&m,&h,p);
+        h.sample.vbus=16;
+        h.sample.angle=0.45f;
+        run(&m,(tCmdValue){.mode=MOTOR_OPENLOOP});
+        iq_step.request=test==1 ? 21 : 20;
+        float axis=m.sensor.rotor.theta_e;
+        for (int i=0;i<SCAN_ROWS;i++) {
+            if (i==60) {
+                if (test==2) h.sample.current[1]=-2.5f;
+                if (test==3) step_before(&m,false);
+                if (test==4) iq_step.request=2;
+                if (test==5) h.sample.vbus=14;
+                if (test==6) m.sensor.rotor.vel=3;
+            }
+            step_tick(&m);
+            if (i==60 && test>=2) {
+                assert(!h.enabled && iq_step.count==60);
+                assert(iq_step.state==(test==3 ? STEP_MISSED : STEP_ABORTED));
+                break;
+            }
+            float v=(i<20 || i>=380) ? 0 : (1+(i-20)/40)*(test==1 ? -0.04f : 0.04f);
+            NEAR(iq_step.rows[i].ud,v,1e-6);
+            NEAR(iq_step.rows[i].uq,axis,1e-6);
+            if (i<SCAN_ROWS-1) {
+                tAb ab=pwm_voltage(&h.written,16);
+                NEAR(ab.alpha,v*cosf(axis),1e-5);
+                NEAR(ab.beta,v*sinf(axis),1e-5);
+            }
+        }
+        if (test<2) assert(iq_step.state==STEP_DONE && iq_step.count==400 && !h.enabled);
+    }
+}
+
+static void test_iq_step(void) {
+    tMotorCtrl m;
+    tMock h;
+    tParameter p=parameters();
+    p.motor_rated_current=5;
+    const float expected[]={0.25f,-0.25f,0.5f,-0.5f,1,-1,2,-2};
+#if XDR_COMP_TRIAL
+    p.motor_rs=0.090853244f;
+    for (unsigned source=0;source<=STEP_F4;source++)
+#endif
+    for (unsigned level=0;level<8;level++)
+    for (unsigned phase=0;phase<10;phase++) {
+        fixture(&m,&h,p);
+        iq_step.request=1;
+        step_tick(&m);
+        assert(!h.enabled && iq_step.state==STEP_REJECTED);
+        run(&m,(tCmdValue){.mode=MOTOR_CURRENT_MODE});
+        for (unsigned i=0;i<phase;i++) step_tick(&m);
+#if XDR_COMP_TRIAL
+        iq_step.request=100*(1+source/4)+level*4+source%4;
+#else
+        iq_step.request=10+level;
+#endif
+        unsigned high=0;
+        for (unsigned i=0;i<STEP_ROWS;i++) {
+            step_tick(&m);
+            assert(iq_step.count==i+1 && iq_step.rows[i].vbus==24);
+#if XDR_COMP_TRIAL
+            assert(step_source==source);
+            static const unsigned profiles[]={0,2,2,2,1,2,3,4,5,6,7,8,7,7,7,7};
+            assert(step_profile()==profiles[source]);
+            if (source>=STEP_F1) {
+                float a=iq_step.rows[i].iq_ref;
+                float gain=source==STEP_F4 ? 2 : source==STEP_F3 ? 1.5f : 0;
+                float ff=copysignf(fminf(.1f,gain*p.motor_rs*fmaxf(0,fabsf(a)-.25f)),a);
+                NEAR(m.ctrl.voltage_compensation.q,ff,1e-6);
+                NEAR(m.ctrl.iq.kp,p.qclkp*(source==STEP_F1 ? 1 : 1.25f),1e-6);
+                NEAR(m.ctrl.iq.ki_dt,p.qclki*m.timing.dt*(source==STEP_F1 ? 1 : 1.1f),1e-8);
+                NEAR(m.ctrl.id.kp,p.dclkp,1e-6);
+                assert(m.param.qclkp==p.qclkp && m.param.qclki==p.qclki);
+            } else if (source>=STEP_D1) {
+                static const float ns[]={200,300,400,300,300,350,400,400};
+                static const float blend[]={.76f,.76f,.76f,.40f,.40f,.50f,.55f,.76f};
+                unsigned k=source-STEP_D1;
+                NEAR(comp_trial[k].seconds*1e9f,ns[k],1e-4);
+                NEAR(comp_trial[k].gain,1.0f/blend[k],1e-6);
+                assert(comp_trial[k].seconds<=COMP_TRIAL_MAX_S);
+            }
+            tMotorCtrl probe={0};
+            probe.sensor.sin=1;
+            probe.sensor.i_dq=(tDq){1,-2};
+            probe.ctrl.iref=(tDq){-2,3};
+            float out[3];
+            const float *abc=step_phases(&probe,out);
+            if (source<2) assert(abc==probe.sensor.is);
+            else {
+                NEAR(abc[0],source==2 ? 2 : -3,1e-6);
+                NEAR((abc[1]-abc[2])*MATH_INSQRT3,source==2 ? 1 : -2,1e-6);
+                NEAR(abc[0]+abc[1]+abc[2],0,1e-6);
+            }
+#endif
+            assert(iq_step.rows[i].sampled[1]==200 && iq_step.rows[i].preload[2]==600);
+            assert(iq_step.rows[i].period==4250 && iq_step.rows[i].sector==3);
+            if (iq_step.rows[i].iq_ref==expected[level]) {
+                assert(i>=31 && i<120);
+                high++;
+            } else assert(iq_step.rows[i].iq_ref==0);
+        }
+        assert(high==80 && iq_step.state==STEP_DONE && !h.enabled && m.mode==MOTOR_IDLE);
+#if XDR_COMP_TRIAL
+        step_tick(&m);
+        assert(step_source==source && iq_step.state==STEP_DONE);
+        if (source>=STEP_F1) {
+            run(&m,(tCmdValue){.mode=MOTOR_CURRENT_MODE});
+            assert(m.ctrl.iq.kp==p.qclkp && m.ctrl.iq.ki_dt==p.qclki*m.timing.dt);
+            assert(!m.ctrl.voltage_compensation.q);
+            motor_stop(&m);
+        }
+#endif
+    }
+    for (int cause=0;cause<5;cause++) {
+        fixture(&m,&h,p);
+        run(&m,(tCmdValue){.mode=MOTOR_CURRENT_MODE});
+        iq_step.request=1;
+        for (int i=0;i<60;i++) step_tick(&m);
+        assert(iq_step.state==STEP_RUNNING && m.ctrl.iref.q==1);
+        if (cause==0) step_before(&m,false);
+        if (cause==1) iq_step.request=2;
+        if (cause==2) m.sensor.rotor.vel=3;
+        if (cause==3) assert(motor_cmd_set(&m,&(tCmdValue){.mode=MOTOR_CURRENT_MODE,.value.current=2}));
+        if (cause==4) motor_stop(&m);
+        step_tick(&m);
+        assert(iq_step.state==(cause ? STEP_ABORTED : STEP_MISSED));
+        assert(!h.enabled && m.mode==MOTOR_IDLE && iq_step.count==60);
+    }
+}
+#endif
+
+static void test_release_restart(void) {
+    tMotorCtrl m;
+    tMock h;
+    tParameter p = parameters();
+    fixture(&m, &h, p);
+    tCmdValue cmd = {.mode=MOTOR_CURRENT_MODE, .value.current=1.0f};
+    run(&m, cmd);
+    m.ctrl.iq.integral = 0.4f;
+    m.ctrl.voltage_compensation.d = 0.5f;
+    m.ctrl.hfi_voltage_d = 0.3f;
+    m.ctrl.fw_enable = m.ctrl.saturated = true;
+    m.ctrl.vref = m.ctrl.current_fb = 1;
+    m.enc_current.target = m.enc_current.reference = 1;
+    cmd.value.current = -2;
+    assert(motor_cmd_set(&m, &cmd) && m.value_pending);
+    motor_stop(&m);
+    assert(!h.enabled && !h.written.enabled && !m.pwm.enabled && !m.value_pending);
+    assert(m.mode == MOTOR_IDLE && !m.enc_current.target && !m.enc_current.reference);
+    assert(!m.ctrl.current_fb && !m.ctrl.vref && !m.ctrl.saturated && !m.ctrl.fw_enable);
+    assert(!m.ctrl.iref.q && !m.ctrl.voltage.q && !m.motion.ref.iq);
+    // No idle tick and no new target. Neither the old mailbox nor PI may drive PWM.
+    tCmdCfg cfg = cmd_default(MOTOR_CURRENT_MODE, &m.param);
+    assert(motor_cmd_cfg(&m, &cfg));
+    for (int i=0; i<3; ++i) {
+        motor_tick(&m);
+        assert(!h.enabled);
+    }
+    assert(!m.ctrl.iq.integral && !m.ctrl.voltage_compensation.d && !m.ctrl.hfi_voltage_d);
+    motor_tick(&m);
+    assert(h.enabled && !m.ctrl.iref.q && !m.ctrl.voltage.d && !m.ctrl.voltage.q);
+    for (int i=0; i<3; ++i) assert(h.written.duty[i]==0.5f);
+    motor_stop(&m);
+    assert(motor_cmd_cfg(&m, &cfg) && motor_cmd_set(&m, &cmd));
+    motor_stop(&m);
+    assert(!m.value_pending && !h.enabled && m.mode==MOTOR_IDLE);
+}
+
+// Keep the controller instance across modes. No idle tick before some restarts.
+static void test_repeated_release(void) {
+    tMotorCtrl m;
+    tMock h;
+    fixture(&m, &h, parameters());
+    const float buses[] = {12.f, 16.f, 24.f, 30.f};
+    unsigned count = 0;
+    for (unsigned pass = 0; pass < 1000; ++pass)
+    for (unsigned bus = 0; bus < 4; ++bus)
+    for (unsigned mode = MOTOR_OPENLOOP; mode <= MOTOR_MIT_MODE; ++mode) {
+        h.sample.vbus = buses[bus];
+        tCmdCfg cfg = cmd_default(mode, &m.param);
+        tCmdValue cmd = {.mode=mode};
+        float sign = (pass & 1) ? -1.f : 1.f;
+        switch (mode) {
+        case MOTOR_OPENLOOP: cmd.value.openloop.duty = .05f; break;
+        case MOTOR_CURRENT_MODE: cmd.value.current = sign; break;
+        case MOTOR_SPEED_MODE: cmd.value.vel = sign * 2.f; break;
+        case MOTOR_POSITION_MODE: cmd.value.position.pos = sign * .1f; break;
+        case MOTOR_MIT_MODE: cmd.value.mit.tau_ff = sign * .1f; break;
+        }
+        assert(motor_cmd_cfg(&m, &cfg) && motor_cmd_set(&m, &cmd));
+        unsigned ticks = pass % 5 == 0 ? (pass / 5) % 4 : 4 + (pass / 5) % 32;
+        for (unsigned k = 0; k < ticks; ++k) motor_tick(&m);
+        assert(h.enabled == (ticks >= 4));
+        assert(motor_cmd_set(&m, &cmd));
+        unsigned enables = h.enables;
+        switch (pass % 5) {
+        case 0: case 1: motor_stop(&m); break;
+        case 2: h.blocked = true; motor_tick(&m); break;
+        case 3: h.trip_on_write = true; motor_tick(&m); break;
+        case 4: h.interrupt_at_lock = h.lock_calls + 2; motor_tick(&m); break;
+        }
+        assert(!h.enabled && !h.written.enabled && !m.pwm.enabled);
+        assert(!h.depth && !m.value_pending && m.mode == MOTOR_IDLE);
+        assert(!m.ctrl.iref.q && !m.ctrl.iref.d && !m.motion.ref.iq);
+        assert(!motor_cmd_set(&m, &cmd));
+        if (h.blocked) assert(!motor_cmd_cfg(&m, &cfg));
+        h.blocked = false;
+        if (pass & 1) motor_tick(&m);
+        assert(h.enables == enables && !h.enabled && !h.trip_on_write);
+        // With fixed zero feedback, a fresh current session must start neutral.
+        if (pass % 7 == 0) {
+            tCmdCfg neutral = cmd_default(MOTOR_CURRENT_MODE, &m.param);
+            assert(motor_cmd_cfg(&m, &neutral));
+            for (unsigned k = 0; k < 4; ++k) motor_tick(&m);
+            assert(h.enabled && !m.ctrl.iref.q && !m.ctrl.voltage.d && !m.ctrl.voltage.q);
+            for (unsigned k = 0; k < 3; ++k) assert(h.written.duty[k] == .5f);
+            motor_stop(&m);
+        }
+        ++count;
+    }
+    printf("release/restart: %u cycles passed\n", count);
+}
+
+int main(int argc, char **argv) {
+#if XDR_RS_BENCH
+    for (int j=1; j<argc; ++j)
+        test_rs_replay(argv[j]);
+#else
+    (void)argc;
+    (void)argv;
+#endif
+    test_release_restart();
+    test_repeated_release();
+#if XDR_IQ_STEP
+    test_fixed_preloads();
+    test_voltage_scan();
+    test_iq_step();
+#endif
+    test_position_enable();
     test_position_profile();
     test_outer_limits();
     test_encoder_timing();
+    test_psif_angle();
+    test_encoder_velocity_step();
     test_openloop_command_step();
     test_soft_limits();
     test_fault_interlock();
@@ -1082,13 +2047,18 @@ int main(void) {
     test_rotating_filter();
     test_modulation_equivalence();
     test_sensor_coordinates();
+    test_encoder_long_run();
     test_pid_and_mit();
     test_current_limits_and_weakening();
     test_start_and_multirate();
     test_outer_periods();
     test_openloop_duty_limit();
     test_current_and_torque_command();
+    test_speed_enable();
+    test_speed_caps();
     test_velocity_ramp();
+    test_ripple();
+    test_speed_retarget();
     test_current_duty_compensation();
     test_openloop_speed();
     test_first_closed_loop_angle_and_modes();
@@ -1096,6 +2066,11 @@ int main(void) {
     test_config_and_instance_isolation();
     test_rl_runs_and_stops_in_motor_tick();
     test_rl_diagnostic_is_read_only();
+#if XDR_RS_BENCH
+    test_rs_staircase();
+#endif
+    test_rl_current_sweep();
+    test_combined_rl_apply();
     test_rl_searches_above_low_impedance_prior();
     test_rl_applies_spectral_results();
     puts("motor regression tests passed");

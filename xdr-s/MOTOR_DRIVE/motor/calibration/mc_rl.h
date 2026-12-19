@@ -27,6 +27,13 @@ typedef struct {
     bool diagnostic;
     volatile bool solve_pending; // ISR freezes the completed measurement until main publishes the result
     bool apply_allowed;
+    bool staircase;
+    float rs_hold_bus;
+#if XDR_RS_BENCH
+    bool rs_only;
+    uint8_t low_axis; // 1..6: +U, -U, +V, -V, +W, -W
+    float low_command;
+#endif
     uint32_t r_tail_ticks, l_tail_ticks;
     float sample_sin, sample_cos; // Reference applied during the completed ADC frame
     float diagnostic_limit;
@@ -36,5 +43,33 @@ typedef struct {
     xmc_cfg_t spectral_cfg;
     xmc_t spectral;
 } tMotorRl;
+
+typedef struct { float target, u, i, ripple, drift; } tRsPoint;
+typedef struct {
+    uint32_t count;
+    float limit, peak;
+    tRsPoint points[14];
+} tRsTrace;
+extern volatile tRsTrace rs_trace;
+#if XDR_RS_BENCH
+typedef struct {
+    uint32_t sequence, adc;
+    float current[3], vbus, angle;
+    uint32_t age_us; // UINT32_MAX for invalid encoder feedback
+    uint16_t compare[3];
+    uint8_t pair, sector;
+} tRsFrame;
+typedef struct {
+    uint32_t step, count, period;
+    tRsFrame frames[800];
+} tRsWindow;
+extern volatile tRsWindow rs_windows[2];
+#endif
+typedef struct {
+    uint32_t first, last; // 1-based, inclusive. Zero means no accepted window.
+    float ohm, rms_v, direction, spread;
+} tRsFit;
+extern volatile tRsFit rs_fit;
+bool rs_bench_fit(void);
 
 #endif

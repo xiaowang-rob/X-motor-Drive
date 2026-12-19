@@ -78,10 +78,10 @@ fields:
     val_type: FLD_F32
     default: 0.0
   - field: motor_ke
-    name: 反电动势常数(Ke)
+    name: 转矩常数(Kt)
     id_name: PARAM_MOTOR_KE
     id: 0x09
-    unit: V/(rad/s)
+    unit: N·m/A
     val_type: FLD_F32
     default: 0.0
   - {
@@ -552,6 +552,7 @@ fields:
       items:
         - { id_name: CAN_SILENCE, comment: 静默模式 }
         - { id_name: CAN_ANSWER, comment: 响应模式 }
+        - { id_name: CAN_STATUS_REPLY, comment: 状态反馈模式 }
   - field: fw_duty_threshold
     name: 弱磁触发阈值
     id_name: PARAM_FW_DUTY_THRESHOLD

@@ -4,6 +4,7 @@
 #include "core/mc_config.h"
 #include "calibration/mc_rl.h"
 #include "control/mc_motion.h"
+#include "control/mc_ripple.h"
 #include "control/mc_controller.h"
 #include "control/mc_pwm.h"
 #include "sensor/mc_sensor.h"
@@ -20,7 +21,8 @@ enum {
 typedef struct {
     /* 服务层负责采样与 PWM 同步，以及反馈监管。回调不可重入 motor。 */
     void (*read_sample)(tMcSample *sample);
-    void (*write_pwm)(const tPwm *pwm);
+    tPwmFrame (*prepare_pwm)(const tPwm *pwm); // outside critical section
+    void (*write_pwm)(const tPwmFrame *frame); // NULL: neutral after disable
     void (*set_enable)(bool enabled);
     bool (*can_enable)(void);
 } tMotorOps;
@@ -36,6 +38,9 @@ typedef struct {
     tCmdValue pending_value;
     bool value_pending;
     tMcMotion motion;
+    tRippleMap ripple;
+    bool ripple_enabled;
+    uint8_t ripple_slots[20]; // four (order, cosine mA, sine mA) records
     tCtrl ctrl;
     tMcSensor sensor;
     tMotorRl rl;
@@ -43,10 +48,14 @@ typedef struct {
         tPI d, q;
         float target, reference, ramp_step;
     } enc_current;
-    tPwm pwm;                     /* 实际提交到硬件的 PWM */
+    tPwm pwm;                     /* 提交给驱动的电压指令和同拍母线电压 */
     uint16_t medium_slot;
     float vbus;
 } tMotorCtrl;
+
+// NULL disables compensation. Only accepted while idle.
+bool motor_set_ripple(tMotorCtrl *m, const tRippleMap *map);
+bool motor_ripple_request(tMotorCtrl *m, const uint8_t *data, unsigned len);
 
 /* 所有 API 以有效指针、已完成初始化、有限输入和正确端口为调用前提。
  * init 只调用一次或在 tick 完全停止、输出已关闭后调用。 */
@@ -54,6 +63,8 @@ void motor_init(tMotorCtrl *motor, const tParameter *param,
                         const tMotorTiming *timing, const tMotorOps *port);
 /* IDLE 时应用参数。服务层负责配置和指令有效性。 */
 bool motor_config(tMotorCtrl *motor, const tParameter *param);
+/* Only after validation, with idle PWM disabled and control dispatch excluded. */
+void motor_apply_idle_config(tMotorCtrl *motor, const tParameter *param);
 /* IDLE 时提交配置，配置时隙完成后开始运行。 */
 bool motor_cmd_cfg(tMotorCtrl *motor, const tCmdCfg *cfg);
 /* 提交当前模式的新目标值，在下一个运动时隙消费。 */
@@ -64,6 +75,10 @@ void motor_zero(tMotorCtrl *motor);
 bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 // 保留三方向扫幅入口供对照验证。
 bool motor_rl_sweep_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
+#if XDR_RS_BENCH
+bool motor_low_rs_start(tMotorCtrl *motor, unsigned axis, tMotorRlLimits limits);
+bool motor_rs_bench_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
+#endif
 bool motor_rl_diagnostic_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 void motor_rl_poll(tMotorCtrl *motor);
 void motor_rl_abort(tMotorCtrl *motor, eCalibrationResult result);

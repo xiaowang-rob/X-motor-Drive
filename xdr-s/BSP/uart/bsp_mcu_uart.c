@@ -24,6 +24,11 @@ tMcuUart mcu_uart = {
 
 // ---- 中断 ----
 
+bool bsp_uart_tx_idle(void) {
+    return !LL_DMA_IsEnabledChannel(MCU_UART_DMA, MCU_UART_TX_DMA_CH) &&
+           LL_USART_IsActiveFlag_TC(MCU_UART);
+}
+
 void mcu_uart_irq(void) {
     /* ============ IDLE：线路空闲，一帧（或一段）结束 ============ */
     if (LL_USART_IsActiveFlag_IDLE(MCU_UART) &&

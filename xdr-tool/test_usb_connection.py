@@ -48,9 +48,10 @@ def load_service():
     service._stop = threading.Event()
     service._lock = threading.Lock()
     service._stream_lock = threading.Lock()
-    service._stream_frames = deque(maxlen=256)
+    from app.services.serial_service import MAX_BUFFERED_STREAM_FRAMES
+    service._stream_frames = deque(maxlen=MAX_BUFFERED_STREAM_FRAMES)
     service._stream_dropped = 0
-    service._stream_errors = service._stream_overruns = service._stream_received = 0
+    service._stream_gaps = service._stream_errors = service._stream_overruns = service._stream_received = 0
     service._send_queue = Queue(maxsize=100)
     service._buffer = bytearray()
     service._usb_parser = UsbFrameParser()
@@ -88,14 +89,14 @@ class UsbConnectionTests(unittest.TestCase):
 
     def test_stream_buffer_is_bounded_and_ack_separates_layouts(self):
         self.service._decoder = Mock(missing=0)
-        self.service._decoder.decode.side_effect = lambda data: data
+        self.service._decoder.decode_packet.side_effect = lambda data: (data,)
         self.service._pending_decoder = self.service._decoder
-        for i in range(260):
+        for i in range(516):
             self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, bytes((i % 256,)))
         self.service.frame_received.emit.assert_not_called()
         frames, dropped = self.service.take_stream_frames()
         self.assertEqual(dropped, 4)
-        self.assertEqual(len(frames), 256)
+        self.assertEqual(len(frames), 512)
         self.assertEqual(frames[0], b"\x04")
 
         self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, b"old")
@@ -188,6 +189,52 @@ class UsbConnectionTests(unittest.TestCase):
         self.assertTrue(self.service.send(CmdId.CMD_DISABLE))
         self.assertEqual(self.service._send_queue.get_nowait(), (CmdId.CMD_DISABLE, b""))
         self.assertTrue(self.service._send_queue.empty())
+
+    def test_paired_stream_distinct_values_gaps_and_invalid_packet(self):
+        self.connect()
+        self.service.confirm_handshake()
+        channels = (Didx.DATA_POSITION, Didx.DATA_VELOCITY, Didx.DATA_MOTOR_STATE)
+        request = codec.pack_stream_set(channels) + codec.STREAM_PAIR
+        self.assertTrue(self.service.send(CmdId.CMD_DATA_STREAM_SET, request))
+        self.service._dispatch_frame(CmdId.CMD_DATA_STREAM_SET, bytes([FbId.FB_EXECUTE]))
+
+        def record(seq, value):
+            return codec.pack_data_stream(channels, [value, -value, 1]) + codec.struct.pack("<II", seq, 15)
+
+        for pair in (record(0xffffffff, 1) + record(0, 2), record(1, 3) + record(1, 4),
+                     record(3, 5) + record(5, 6)):
+            self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, pair)
+        samples, dropped = self.service.take_stream_frames()
+        self.assertEqual(samples, [(i, -i, 1) for i in (1, 2, 5, 6)])
+        self.assertEqual(dropped, 3)
+        self.assertEqual(self.service.stream_stats(), (4, 0, 1, 5, 15, 3))
+
+    def test_paired_replay_distinguishes_sequence_gaps_from_queue_overruns(self):
+        from collections import deque
+        self.connect()
+        self.service.confirm_handshake()
+        channels = (Didx.DATA_POSITION,)
+        request = codec.pack_stream_set(channels) + codec.STREAM_PAIR
+        self.assertTrue(self.service.send(CmdId.CMD_DATA_STREAM_SET, request))
+        self.service._dispatch_frame(CmdId.CMD_DATA_STREAM_SET, bytes([FbId.FB_EXECUTE]))
+        self.service._stream_frames = deque(maxlen=3)
+        for first in range(0, 2000, 2):
+            if first == 100:
+                continue
+            packet = b"".join(codec.struct.pack("<BfII", 1, i * 0.25, i, i // 2)
+                              for i in (first, first + 1))
+            self.service._dispatch_frame(CmdId.CMD_DATA_STREAM, packet)
+        self.assertEqual(self.service.stream_stats(), (1998, 1995, 0, 1999, 999, 2))
+        self.assertEqual(self.service.take_stream_frames(),
+                         ([(499.25,), (499.5,), (499.75,)], 1997))
+
+    def test_uart_oversize_prefix_resync(self):
+        s = self.service
+        data = bytes([s.head, s.tail]) * 64
+        s._buffer.extend(bytes([s.head, 3, 255]) + s._build_packet(4, data))
+        s._parse_buffer()
+        s.frame_received.emit.assert_called_once_with(4, data)
+        self.assertFalse(s._buffer)
 
     def test_timed_stream_wrap_and_gap(self):
         self.connect()

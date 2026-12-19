@@ -2,6 +2,10 @@
 #define __BSP_USB_VENDOR_H
 
 #include "usb_com.h"
+#include <stdbool.h>
+
+bool bsp_usb_vendor_tx_idle(void);
+void bsp_usb_prepare_reset(void);
 
 /* 单个 RX 回调接收完整命令帧。 */
 extern const tUsbOps usb_vendor_ops;

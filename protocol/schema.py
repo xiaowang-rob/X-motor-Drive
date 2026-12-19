@@ -25,6 +25,7 @@ def _u8(value):
 def normalize(cmd_doc):
     """只读取命令 ID、注释及枚举；request/response 等 payload 描述不参与处理。"""
     commands = []
+    can_codes = set()
     seen_names, seen_ids = set(), set()
     for source in cmd_doc.get("commands", []):
         name, ident = source.get("id_name"), _u8(source.get("id"))
@@ -34,7 +35,12 @@ def normalize(cmd_doc):
             raise ValueError(f"命令名称或 ID 重复：{name}")
         seen_names.add(name)
         seen_ids.add(ident)
-        commands.append({"id_name": name, "id": ident,
+        code = source.get("can_code")
+        if code is not None:
+            if type(code) is not int or not 1 <= code <= 63 or code in can_codes or ident == 0:
+                raise ValueError(f"CAN 命令码无效或重复：{name}")
+            can_codes.add(code)
+        commands.append({"id_name": name, "id": ident, "can_code": code,
                          "comment": source.get("comment", "")})
     if not commands:
         raise ValueError("commands 不能为空")

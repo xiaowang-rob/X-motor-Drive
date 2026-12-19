@@ -76,11 +76,13 @@ commands:
       - { name: driver_temp, type: FLD_U8, unit: °C, size: 1, offset: 4 }
       - { name: motor_temp, type: FLD_U8, unit: °C, size: 1, offset: 5 }
   - id_name: CMD_CORE_NRST
+    can_code: 8
     id: "0xFD"
     comment: 清除错误，保持电机释放
     request: []
     response: feedback
   - id_name: CMD_SYSTEM_RESET
+    can_code: 12
     id: "0xFC"
     comment: 系统复位
     request: []
@@ -96,6 +98,12 @@ commands:
   - id_name: CMD_PSIF_TUNNING
     id: "0xE2"
     comment: Psif校准
+    # XDr-S USB extension (legacy layout below is reserved):
+    # B6 06 start forward + apply to RAM, B6 00 status, B6 03 stop.
+    # Poll every 100 ms. Firmware aborts after 500 ms without status.
+    # Reply <8B10f: ack, B6, result, mode, state, stage, windows, reason,
+    # psi_Wb, iq_ref, omega_e, frames, missed, peak_A, Vdc, id, iq, start_angle.
+    # State 1 = candidate only, 7 = aborted, 9 = applied in RAM, never saved.
     request:
       - { name: tune_vel, type: FLD_F32, size: 4, offset: 0 }
     response:
@@ -154,6 +162,38 @@ commands:
       - { name: overcurrent_stage, type: FLD_U8, size: 1, offset: 17 }
       - { name: peak_phase_current, type: FLD_F32, unit: A, size: 4, offset: 18 }
       - { name: current_limit, type: FLD_F32, unit: A, size: 4, offset: 22 }
+  - id_name: CMD_SPEED_RIPPLE
+    id: "0xE8"
+    comment: USB 速度补偿 RAM，0 查询 1 装载并关闭 2 开启 3 关闭，未用槽全部填零
+    request:
+      - { name: action, type: FLD_U8, size: 1, offset: 0 }
+      - { name: order_0, type: FLD_U8, size: 1, offset: 1 }
+      - { name: cos_ma_0, type: FLD_I16, size: 2, offset: 2 }
+      - { name: sin_ma_0, type: FLD_I16, size: 2, offset: 4 }
+      - { name: order_1, type: FLD_U8, size: 1, offset: 6 }
+      - { name: cos_ma_1, type: FLD_I16, size: 2, offset: 7 }
+      - { name: sin_ma_1, type: FLD_I16, size: 2, offset: 9 }
+      - { name: order_2, type: FLD_U8, size: 1, offset: 11 }
+      - { name: cos_ma_2, type: FLD_I16, size: 2, offset: 12 }
+      - { name: sin_ma_2, type: FLD_I16, size: 2, offset: 14 }
+      - { name: order_3, type: FLD_U8, size: 1, offset: 16 }
+      - { name: cos_ma_3, type: FLD_I16, size: 2, offset: 17 }
+      - { name: sin_ma_3, type: FLD_I16, size: 2, offset: 19 }
+    response:
+      - { name: status, type: FLD_U8, size: 1, offset: 0 }
+      - { name: state, type: FLD_U8, size: 1, offset: 1 }
+      - { name: order_0, type: FLD_U8, size: 1, offset: 2 }
+      - { name: cos_ma_0, type: FLD_I16, size: 2, offset: 3 }
+      - { name: sin_ma_0, type: FLD_I16, size: 2, offset: 5 }
+      - { name: order_1, type: FLD_U8, size: 1, offset: 7 }
+      - { name: cos_ma_1, type: FLD_I16, size: 2, offset: 8 }
+      - { name: sin_ma_1, type: FLD_I16, size: 2, offset: 10 }
+      - { name: order_2, type: FLD_U8, size: 1, offset: 12 }
+      - { name: cos_ma_2, type: FLD_I16, size: 2, offset: 13 }
+      - { name: sin_ma_2, type: FLD_I16, size: 2, offset: 15 }
+      - { name: order_3, type: FLD_U8, size: 1, offset: 17 }
+      - { name: cos_ma_3, type: FLD_I16, size: 2, offset: 18 }
+      - { name: sin_ma_3, type: FLD_I16, size: 2, offset: 20 }
   - id_name: CMD_PARAM_RELOAD
     id: "0xC4"
     comment: 参数重置；特殊 ID 见 parameter.yaml
@@ -175,6 +215,7 @@ commands:
         }
     response: feedback
   - id_name: CMD_PARAM_READ
+    can_code: 10
     id: "0xC6"
     comment: 参数读取
     request:
@@ -195,6 +236,7 @@ commands:
     request: []
     response: feedback
   - id_name: CMD_DATA_ASK
+    can_code: 11
     id: "0xC8"
     comment: 观测数据查询；回复解码需要请求的 id 上下文
     request:
@@ -208,9 +250,19 @@ commands:
           size: null,
           offset: 0,
         }
+  - id_name: CMD_CAN_STATUS
+    id: "0xCC"
+    can_code: 13
+    comment: CAN 单帧状态，只读。各有符号字段最小编码表示无效
+    request: []
+    response:
+      - { name: position_mrad, type: FLD_I24, size: 3, offset: 0 }
+      - { name: velocity_decirad_s, type: FLD_I16, size: 2, offset: 3 }
+      - { name: iq_2ma, type: FLD_I16, size: 2, offset: 5 }
+      - { name: fault, type: FLD_U8, size: 1, offset: 7 }
   - id_name: CMD_DATA_STREAM_SET
     id: "0xC9"
-    comment: 示波数据流订阅，XDr-S 最多 3 路，ids 后可追加 0xA1 请求带序号和时间的上报
+    comment: 示波数据流订阅，XDr-S 最多 3 路，ids 后追加 0xA1 请求带序号和时间的上报，USB 可追加 0xA2 请求每包两个独立采样点
     request:
       - { name: count, type: FLD_U8, size: 1, offset: 0 }
       - name: ids
@@ -222,6 +274,7 @@ commands:
         offset: 1
     response: feedback
   - id_name: CMD_CTRL_CONFIG
+    can_code: 2
     id: "0xB0"
     comment: 控制模式配置；首字节取自 obsdata 的 eMotorState，普通分支共 2 字节，MIT 分支共 8 字节
     request:
@@ -317,6 +370,7 @@ commands:
           }
     response: none
   - id_name: CMD_OPENLOOP_CTRL
+    can_code: 7
     id: "0xB1"
     comment: 开环控制；角度/速度模式由 CMD_CTRL_CONFIG 配置
     request:
@@ -330,24 +384,28 @@ commands:
       - { name: value, type: FLD_F32, unit: rad | rad/s, size: 4, offset: 2 }
     response: none
   - id_name: CMD_CUR_TAU_CTRL
+    can_code: 4
     id: "0xB3"
     comment: 电流/力矩控制；电流/力矩模式由 CMD_CTRL_CONFIG 配置
     request:
       - { name: value, type: FLD_F32, unit: A | N·m, size: 4, offset: 0 }
     response: none
   - id_name: CMD_PID_VEL_CTRL
+    can_code: 5
     id: "0xB4"
     comment: 速度PID控制
     request:
       - { name: velocity, type: FLD_F32, unit: rad/s, size: 4, offset: 0 }
     response: none
   - id_name: CMD_PID_POS_CTRL
+    can_code: 6
     id: "0xB5"
     comment: 位置PID控制
     request:
       - { name: position, type: FLD_F32, unit: rad, size: 4, offset: 0 }
     response: none
   - id_name: CMD_MIT_CTRL
+    can_code: 3
     id: "0xB6"
     comment: MIT控制；配置正指数 6/8，线上为 -6/-8
     request:
@@ -392,11 +450,13 @@ commands:
         offset: 6
     response: none
   - id_name: CMD_DISABLE
+    can_code: 1
     id: "0xBB"
     comment: 释放电机
     request: []
     response: none
   - id_name: CMD_SET_ZERO_POS
+    can_code: 9
     id: "0xBD"
     comment: 设置零点
     request: []
@@ -414,7 +474,7 @@ commands:
       - { name: text, type: STRING, encoding: utf-8, size: null, offset: 0 }
   - id_name: CMD_DATA_STREAM
     id: "0xCA"
-    comment: 示波数据流主动上报；0xA1 扩展订阅在 values 后追加小端 u32 序号及 u32 发送调度毫秒计数
+    comment: 示波数据流主动上报；0xA1 扩展订阅在 values 后追加小端 u32 序号及 u32 发送调度毫秒计数；USB 0xA2 串联两条完整 0xA1 记录，标称间隔 500 µs，每点独立计序
     kind: event
     request: []
     response:

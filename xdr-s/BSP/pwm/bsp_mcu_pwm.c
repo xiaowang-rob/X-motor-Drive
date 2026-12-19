@@ -78,8 +78,19 @@ void bsp_pwm_irq(void) {
         if (slot < sizeof(pwm_maxima.slot) / sizeof(pwm_maxima.slot[0]))
             record_max(&pwm_maxima.slot[slot], elapsed);
         record_max(&pwm_maxima.ctrl, elapsed);
-        record_max(&pwm_maxima.peak, pwm_timing.peak_delay + elapsed);
+        uint32_t peak = pwm_timing.peak_delay + elapsed;
+        record_max(&pwm_maxima.peak, peak);
+#if XDR_IQ_STEP
+        uint8_t phase = pwm_timing.phase;
+        pwm_maxima.last_peak = peak;
+        record_max(&pwm_maxima.phase_peak[phase], peak);
+        ++pwm_maxima.phase_count[phase];
+#endif
     }
+}
+
+void pwm_suspend_updates(void) {
+    LL_TIM_DisableIT_UPDATE(mcu_pwm.htim);
 }
 
 void pwm_register_callback(void (*control)(void), void (*valley)(void)) {
@@ -107,6 +118,9 @@ static void gate_drv_power(void *dev, bool on) {
 }
 
 static void mcu_pwm_enable(void *dev, bool en) {
+#ifdef XDR_IDLE_TRACE
+    en = false;
+#endif
     tMcuPwm *pwm = (tMcuPwm *)dev;
     if (!pwm || !pwm->htim)
         return;

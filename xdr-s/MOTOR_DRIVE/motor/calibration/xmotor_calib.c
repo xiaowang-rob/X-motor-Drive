@@ -216,6 +216,17 @@ void xmc_start(xmc_t *cal)
     enter_phase(cal, XMC_R_SETTLE, c->t_settle);
 }
 
+void xmc_start_l(xmc_t *cal, float rs, float relative_residual, float consistency)
+{
+    cal->res.Rs = rs;
+    cal->res.r_valid = 1;
+    cal->res.r_status = XMC_OK;
+    cal->res.r_resid = relative_residual;
+    cal->res.r_consistency = consistency;
+    cal->debug.r_incremental_ohm = rs;
+    enter_phase(cal, XMC_L_SETTLE, cal->cfg->t_settle);
+}
+
 void xmc_get_voltage(const xmc_t *cal, float *v_alpha, float *v_beta)
 {
     if (!cal) { if (v_alpha) *v_alpha = 0.0f; if (v_beta) *v_beta = 0.0f; return; }
@@ -479,9 +490,10 @@ static void finish_L(xmc_t *cal)
             return;
         }
         freq_ok = (ds <= lim);
-        float diff = cal->theta1 - cal->theta2;
-        if (0.5f * fabsf(atan2f(sinf(2.0f * diff), cosf(2.0f * diff))) >
-            10.0f * XMC_DEG2RAD)
+        // Both axes are half atan2 angles. Their distance is periodic over pi.
+        float diff = fabsf(cal->theta1 - cal->theta2);
+        if (diff > 0.5f * XMC_PI) diff = XMC_PI - diff;
+        if (diff > 10.0f * XMC_DEG2RAD)
             st = XMC_AXIS_UNOBSERVABLE;
     }
 

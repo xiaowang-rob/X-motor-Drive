@@ -5,6 +5,7 @@
 #define APP_PAYLOAD_H
 
 #include <stdbool.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -54,15 +55,6 @@ static inline void payload_put_f32(uint8_t *out, float value) {
     payload_put_u32(out, raw);
 }
 
-static inline double payload_pow2(int exponent) {
-    double factor = 1.0;
-    for (int i = 0; i < exponent; ++i)
-        factor *= 2.0;
-    for (int i = 0; i > exponent; --i)
-        factor *= 0.5;
-    return factor;
-}
-
 static inline int payload_i4(uint8_t nibble) {
     int raw = nibble & 0x0F;
     return (raw & 8) ? raw - 16 : raw;
@@ -83,6 +75,33 @@ static inline uint16_t payload_status_unsigned(float value, float scale, uint16_
     if (scaled >= (float)limit)
         return limit;
     return (uint16_t)(scaled + 0.5f);
+}
+
+// Reserve the most negative code for invalid or out-of-range samples.
+static inline int32_t payload_status_fixed(float value, float scale, int32_t limit) {
+    // Check in input units. The nearest float to 8388.607 rad scales to 8388607.5.
+    float bound = (float)limit / scale;
+    if (!(value >= -bound && value <= bound)) return -limit - 1;
+    float scaled = value * scale;
+    if (scaled >= limit) return limit;
+    if (scaled <= -limit) return -limit;
+    int32_t whole = (int32_t)scaled;
+    float fraction = scaled - (float)whole;
+    return whole + (fraction >= 0.5f) - (fraction <= -0.5f);
+}
+
+static inline void payload_can_status(uint8_t out[8], float pos, float vel, float iq, uint8_t fault) {
+    uint32_t p = (uint32_t)payload_status_fixed(pos, 1000.f, 8388607);
+    uint16_t v = (uint16_t)payload_status_fixed(vel, 10.f, 32767);
+    uint16_t i = (uint16_t)payload_status_fixed(iq, 500.f, 32767);
+    out[0] = (uint8_t)p;
+    out[1] = (uint8_t)(p >> 8);
+    out[2] = (uint8_t)(p >> 16);
+    out[3] = (uint8_t)v;
+    out[4] = (uint8_t)(v >> 8);
+    out[5] = (uint8_t)i;
+    out[6] = (uint8_t)(i >> 8);
+    out[7] = fault;
 }
 
 static inline void payload_heartbeat(uint8_t *out, uint8_t state, uint8_t fault,
@@ -169,9 +188,9 @@ static inline void payload_connect_versions(uint8_t *out, uint32_t app,
 #define DEPACK_CTRL_CONFIG_MIT_REQUEST(_packet, _kp, _kd)                      \
     do {                                                                       \
         const uint8_t *_payload_in = (_packet);                                \
-        double _payload_scale = payload_pow2(-(int)_payload_in[1]);            \
-        (_kp) = payload_u24(_payload_in + 2) * _payload_scale;                 \
-        (_kd) = payload_u24(_payload_in + 5) * _payload_scale;                 \
+        int _exp = -(int)_payload_in[1];                                       \
+        (_kp) = ldexpf((float)payload_u24(_payload_in + 2), _exp);             \
+        (_kd) = ldexpf((float)payload_u24(_payload_in + 5), _exp);             \
     } while (0)
 
 /* 控制目标：开环 [duty:u16 / 2^8][value:f32]，电流/速度/位置各为 f32。 */
@@ -201,10 +220,10 @@ static inline void payload_connect_versions(uint8_t *out, uint32_t app,
     do {                                                                       \
         const uint8_t *_payload_in = (_packet);                                \
         (_position) = payload_i24(_payload_in) / 262144.0f;                    \
-        (_velocity) = payload_i16(_payload_in + 4) *                           \
-                      payload_pow2(payload_i4(_payload_in[3]));                \
-        (_torque) = payload_i16(_payload_in + 6) *                             \
-                    payload_pow2(payload_i4(_payload_in[3] >> 4));             \
+        (_velocity) = ldexpf((float)payload_i16(_payload_in + 4),              \
+                             payload_i4(_payload_in[3]));                      \
+        (_torque) = ldexpf((float)payload_i16(_payload_in + 6),                \
+                           payload_i4(_payload_in[3] >> 4));                   \
         (_out_length) = 8;                                                     \
     } while (0)
 

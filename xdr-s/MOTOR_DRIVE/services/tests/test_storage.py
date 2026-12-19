@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class StorageTests(unittest.TestCase):
     def test_nor_storage_and_parameters(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=ROOT.parent) as tmp:
             binary = Path(tmp) / 'test_storage'
             subprocess.run([
                 'gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
@@ -26,6 +26,7 @@ class StorageTests(unittest.TestCase):
             ], check=True)
             result = subprocess.run([str(binary)], check=True, stdout=subprocess.PIPE, text=True, timeout=10)
             self.assertIn('storage tests passed', result.stdout)
+            print(result.stdout.strip())
 
 
 if __name__ == '__main__':

@@ -7,6 +7,7 @@ from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout
 from qfluentwidgets import BodyLabel, LineEdit, FluentIcon as FIF, MessageBox
 
+from app.services.payload_codec import CALIBRATION_FIELDS
 from app.ui_components import PlainCard, icon_action, preview_button
 
 
@@ -43,6 +44,8 @@ class CalibrationCard(PlainCard):
                 ("tune_current", "校准电流", "A", "0"),
                 ("tune_vel", "校准速度", "rad/s", "0"),
             ):
+                if not any(key in CALIBRATION_FIELDS.get(cmd, ()) for cmd, _ in spec.actions):
+                    continue
                 label = BodyLabel(f"{name}（{unit}）")
                 editor = LineEdit()
                 editor.setText(default)
@@ -79,6 +82,8 @@ class CalibrationCard(PlainCard):
                     raise ValueError(
                         f"{editor.accessibleName()}超出 float32 有限数范围"
                     )
+                if value <= 0:
+                    raise ValueError(f"{editor.accessibleName()}必须大于 0")
                 values[key] = value
         except (TypeError, ValueError) as error:
             self.action_requested.emit(

@@ -123,100 +123,123 @@ enum {
 };
 #define PARAM_BLOB_SIZE (sizeof(tParamHdr) + sizeof(tStoredParameter))
 
-static bool param_read_record(tStorage *storage, void *value, uint16_t size) {
-    uint32_t len = sizeof(tParamHdr) + size;
-    uint32_t padding = (8U - (len & 7U)) & 7U;
-    uint8_t blob[len + padding];
-    tParamHdr hdr;
+// Reuse the two previously zero header words as a sequence and its complement.
+// The S6 body, CRC and final marker remain unchanged. Old records may straddle pages.
+enum { LEGACY_SIZE = offsetof(tLegacyParameter, fw_duty_threshold) };
+typedef union {
+    tStoredParameter saved;
+    tLegacyParameter legacy;
+    uint8_t old[OLD_S5];
+} tRecordBody;
 
-    if (!storage_read(storage, blob, len))
-        return false;
-    memcpy(&hdr, blob, sizeof(hdr));
-    if (hdr.size != size || crc32(blob + sizeof(hdr), size) != hdr.crc) {
-        /* 旧版 Flash 驱动以 0xEE 填充对齐尾部。 */
-        if (padding == 0U || !storage_read(storage, blob, len + padding))
-            return false;
-        for (uint32_t i = len; i < len + padding; ++i) {
-            if (blob[i] != 0xEEU)
-                return false;
-        }
-        memcpy(&hdr, blob, sizeof(hdr));
-        if (hdr.size != size || crc32(blob + sizeof(hdr), size) != hdr.crc)
-            return false;
+static bool find_record(tParamService *param, tRecordBody *out, unsigned *size) {
+    tStorage *s = &param->storage;
+    const tStorageDevHandle *h = s->handle;
+    uint32_t used = s->free_addr;
+    s->free_addr = s->free_offset = 0;
+    *size = 0;
+    for (uint32_t at = 0; at + sizeof(tParamHdr) <= used; at += 8U) {
+        tParamHdr hdr;
+        if (!h->ops->read(h->dev, at, (uint8_t *)&hdr, sizeof hdr)) return false;
+        unsigned n = hdr.size;
+        if (n != sizeof(tStoredParameter) && n != OLD_S5 && n != OLD_S4 &&
+            n != OLD_BASE && n != LEGACY_SIZE) continue;
+        uint32_t seq = hdr.reserved[0];
+        if (seq ? (hdr.reserved[1] != ~seq || n != sizeof(tStoredParameter)) :
+                  hdr.reserved[1] != 0) continue;
+        if (param->sequence && (!seq || seq - param->sequence >= 0x80000000U)) continue;
+        uint32_t end = at + sizeof hdr + n;
+        if (end > used) continue;
+        tRecordBody body;
+        if (!h->ops->read(h->dev, at + sizeof hdr, (uint8_t *)&body, n)) return false;
+        if (crc32((const uint8_t *)&body, n) != hdr.crc) continue;
+        // Do not read an invalid bool representation via a typed struct.
+        unsigned dir = n == LEGACY_SIZE ? offsetof(tLegacyParameter, positive_dir) :
+                                          offsetof(tParameter, positive_dir);
+        if (((const uint8_t *)&body)[dir] > 1U) continue;
+        if (n == sizeof(tStoredParameter) &&
+            (body.saved.schema != 6 || body.saved.end != 0x58445236U)) continue;
+        memcpy(out, &body, n);
+        *size = n;
+        param->sequence = seq;
+        s->free_addr = (end + 7U) & ~7U;
+        s->free_offset = s->free_addr - end;
+        at = s->free_addr - 8U;
     }
-
-    memcpy(value, blob + sizeof(hdr), size);
+    param->recovery_required = used && !*size;
     return true;
 }
 
-static uint8_t field_read_raw(const tField *f, uint8_t *dst) {
-    if (!f || !f->ptr || !dst)
-        return 0U;
+// Read-only offsets serve every instance. Zero size marks a reserved protocol ID.
+typedef struct {
+    uint16_t offset, legacy_offset;
+    uint8_t type, size;
+} tParamField;
 
-    uint8_t n = field_value_type_size(f->type);
-    memcpy(dst, f->ptr, n);
-    return n;
-}
-
-static bool field_write_raw(const tField *f, const uint8_t *src) {
-    if (!f || !f->ptr || !src)
-        return false;
-
-    memcpy(f->ptr, src, field_value_type_size(f->type));
-    return true;
-}
-
-// 参数服务初始化 注册存储单元 读出上次数值
-bool param_init(tParamService *param) {
-    if (!storage_init(&param->storage, Get_ParamPartHandle()))
-        return false;
-
-    memset(param->fields, 0, sizeof(param->fields));
-
-#define P_DESC(id, field, type, def) \
-    param->fields[id] = (tField){&param->value.field, type};
-    PARAM_FIELDS(P_DESC)
+#define P_DESC(id, name, type, def) \
+    [id] = {offsetof(tParameter, name), offsetof(tLegacyParameter, name), \
+            type, sizeof(((tParameter *)0)->name)},
+static const tParamField fields[PARAM_NUM] = {PARAM_FIELDS(P_DESC)};
 #undef P_DESC
+
+bool param_field_type(eParameter para, eFieldValueType *type) {
+    if ((unsigned)para >= PARAM_NUM || !fields[para].size) return false;
+    *type = fields[para].type;
+    return true;
+}
+
+static bool values_finite(const tParamService *param) {
+    for (unsigned i = 0; i < PARAM_NUM; ++i) {
+        if (fields[i].type != FLD_F32) continue;
+        float v;
+        memcpy(&v, (const uint8_t *)&param->value + fields[i].offset, sizeof v);
+        if (!isfinite(v)) return false;
+    }
+    return true;
+}
+
+bool param_init(tParamService *param) {
+    param->sequence = 0;
+    param->recovery_required = false;
+    bool available = storage_init(&param->storage, Get_ParamPartHandle());
+
     param->value = param_default; // 唯一默认值来源
 
     param->legacy_current_pi = false;
-    tStoredParameter saved;
-    if (param_read_record(&param->storage, &saved, sizeof(saved)) &&
-        saved.schema == 6 && saved.end == 0x58445236U) {
-        param->value = saved.value;
+    tRecordBody record = {0};
+    unsigned len;
+    if (!available || !find_record(param, &record, &len)) {
+        // Keep USB configuration available. Never erase after a failed scan.
+        param->storage.dstate = DEV_RUN_ERROR;
+        param->recovery_required = true;
+        return true;
+    }
+    if (!len) return true;
+    if (len == sizeof(tStoredParameter)) {
+        param->value = record.saved.value;
+        if (!values_finite(param)) {
+            param->value = param_default;
+            param->recovery_required = true;
+        }
         return true;
     }
 
-    // Keep all old wire IDs unchanged. Only historical Flash images contain
-    // the two removed slots before the CAN settings.
-    uint8_t old[OLD_S5];
     float margin;
-    unsigned len = OLD_S5;
-    if (!param_read_record(&param->storage, old, len)) {
-        len = OLD_S4;
-        if (!param_read_record(&param->storage, old, len)) {
-            len = OLD_BASE;
-            if (!param_read_record(&param->storage, old, len))
-                len = 0;
-        }
-    }
-    if (len) {
+    if (len != LEGACY_SIZE) {
+        const uint8_t *old = record.old;
         memcpy(&param->value, old, offsetof(tParameter, can_rate));
         memcpy(&margin, old + offsetof(tParameter, can_rate), sizeof(margin));
         memcpy((uint8_t *)&param->value + offsetof(tParameter, can_rate),
                old + OLD_CAN, len - OLD_CAN);
     } else {
-        tLegacyParameter legacy = {
-            .fw_duty_threshold = param_default.fw_duty_threshold,
-            .fw_current_ratio = param_default.fw_current_ratio,
-        };
-        if (!param_read_record(&param->storage, &legacy,
-                               offsetof(tLegacyParameter, fw_duty_threshold)))
-            return true;
-#define P_MIGRATE(id, field, type, def) param->value.field = legacy.field;
-        PARAM_FIELDS(P_MIGRATE)
-#undef P_MIGRATE
-        margin = legacy.old_margin;
+        // Added fields retain their defaults when absent from the old image.
+        for (unsigned i = 0; i < PARAM_NUM; ++i) {
+            const tParamField *f = &fields[i];
+            if (f->size && f->legacy_offset + f->size <= LEGACY_SIZE)
+                memcpy((uint8_t *)&param->value + f->offset,
+                       (const uint8_t *)&record.legacy + f->legacy_offset, f->size);
+        }
+        margin = record.legacy.old_margin;
         if (param->value.rotor_enc == 2U)
             param->value.rotor_enc = param_default.rotor_enc;
         if (param->value.abs_pos_enc == 2U)
@@ -237,21 +260,59 @@ bool param_init(tParamService *param) {
 }
 // 保存参数到存储单元
 static bool save_record(tParamService *param, const tParameter *value) {
-    tStoredParameter saved = {.value = *value, .schema = 6, .end = 0x58445236U};
-    uint8_t blob[PARAM_BLOB_SIZE];
-    tParamHdr hdr = {
-        .size = (uint16_t)sizeof(saved),
-        .crc = crc32((const uint8_t *)&saved, sizeof(saved)),
+    struct { tParamHdr hdr; tStoredParameter body; } record = {
+        .body = {.value = *value, .schema = 6, .end = 0x58445236U}
     };
-    memcpy(blob, &hdr, sizeof(hdr));
-    memcpy(blob + sizeof(hdr), &saved, sizeof(saved));
+    _Static_assert(sizeof(record) == PARAM_BLOB_SIZE, "S6 record layout");
+    tStorage *s = &param->storage;
+    const tStorageDevHandle *h = s->handle;
+    if (s->dstate != DEV_ONLINE || s->size < 3U * PARAM_PAGE_BYTES ||
+        s->size % PARAM_PAGE_BYTES) return false;
+    uint32_t seq = param->sequence + 1U;
+    if (!seq) seq = 1;
+    record.hdr.reserved[0] = seq;
+    record.hdr.reserved[1] = ~seq;
+    record.hdr.size = sizeof(record.body);
+    record.hdr.crc = crc32((const uint8_t *)&record.body, sizeof(record.body));
+    const uint8_t *blob = (const uint8_t *)&record;
+    uint8_t check[32];
 
-    return storage_append(&param->storage, blob, PARAM_BLOB_SIZE);
+    // Never erase the page containing the last good record. A torn append
+    // consumes its slot, even when a retry occurs without a reboot.
+    const uint32_t stride = (sizeof record + 7U) & ~7U;
+    uint32_t at = s->free_addr;
+    uint32_t next_page = at ? ((at - 1U) / PARAM_PAGE_BYTES + 1U) * PARAM_PAGE_BYTES : 0;
+    while (at + stride <= next_page) {
+        unsigned i = 0;
+        while (i < stride) {
+            unsigned n = stride - i < sizeof check ? stride - i : sizeof check;
+            if (!h->ops->read(h->dev, at + i, check, n)) return false;
+            unsigned j = 0;
+            while (j < n && check[j] == 0xff) ++j;
+            if (j != n) break;
+            i += n;
+        }
+        if (i == stride) break;
+        at += stride;
+    }
+    if (at + stride > next_page) {
+        at = next_page % s->size;
+        if (!h->ops->erase_addr(h->dev, at, PARAM_PAGE_BYTES)) return false;
+    }
+    if (!h->ops->write(h->dev, at, blob, sizeof record)) return false;
+    for (unsigned i = 0; i < sizeof record; i += sizeof check) {
+        unsigned n = sizeof record - i < sizeof check ? sizeof record - i : sizeof check;
+        if (!h->ops->read(h->dev, at + i, check, n) || memcmp(blob + i, check, n)) return false;
+    }
+    param->sequence = seq;
+    s->free_addr = at + stride;
+    s->free_offset = stride - sizeof record;
+    return true;
 }
 const tParameter *param_defaults(void) { return &param_default; }
 
 bool param_save(tParamService *param) {
-    return save_record(param, &param->value);
+    return values_finite(param) && save_record(param, &param->value);
 }
 
 bool param_reset(tParamService *param) {
@@ -262,20 +323,13 @@ bool param_reset(tParamService *param) {
     return true;
 }
 
-// ---- 参数读写（走 field 引擎）----
 void param_set(tParamService *param, eParameter para, const uint8_t *value) {
-    if ((unsigned)para < PARAM_NUM)
-        field_write_raw(&param->fields[para], value);
+    if (!value || (unsigned)para >= PARAM_NUM || !fields[para].size) return;
+    memcpy((uint8_t *)&param->value + fields[para].offset, value, fields[para].size);
 }
 
 void param_get(const tParamService *param, eParameter para, uint8_t *value, uint8_t *len) {
-    if ((unsigned)para >= PARAM_NUM || !param->fields[para].ptr || !value) {
-        if (len)
-            *len = 0U;
-        return;
-    }
-
-    uint8_t n = field_read_raw(&param->fields[para], value);
-    if (len)
-        *len = n;
+    uint8_t n = value && (unsigned)para < PARAM_NUM ? fields[para].size : 0;
+    if (n) memcpy(value, (const uint8_t *)&param->value + fields[para].offset, n);
+    if (len) *len = n;
 }

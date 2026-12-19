@@ -249,10 +249,8 @@ void DMA1_Channel3_IRQHandler(void)
 void DMA1_Channel4_IRQHandler(void)
 {
   /* USER CODE BEGIN DMA1_Channel4_IRQn 0 */
-#if XDR_PSIF_BENCH
-  extern void bsp_adc_psif_vdc_irq(void);
-  bsp_adc_psif_vdc_irq();
-#endif
+  extern void bsp_adc_vt_irq(void);
+  bsp_adc_vt_irq();
 
   /* USER CODE END DMA1_Channel4_IRQn 0 */
   /* USER CODE BEGIN DMA1_Channel4_IRQn 1 */

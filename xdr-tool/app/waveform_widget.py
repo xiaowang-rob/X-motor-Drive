@@ -19,7 +19,7 @@ CHANNEL_COUNT = 3
 CHANNEL_COLORS = ("#58cfc2", "#f5ae50", "#e77fa3", "#9cce70", "#b59af7")
 DEFAULT_CHANNEL_COLORS = CHANNEL_COLORS
 
-# 固件 app_comm.c 的 STREAM_INTERVAL_MS：数据流每 1ms 主动上报一帧。
+# 固件 app_cmd.c 的 STREAM_INTERVAL_MS：基础格式每 1ms 一帧，订阅确认后更新间隔。
 STREAM_INTERVAL_MS = 1.0
 # 自动 X 轴默认显示的时长（秒），跨度由采样率换算成点数。
 DEFAULT_VIEW_SECONDS = 3.0
@@ -35,7 +35,7 @@ class WaveformWidget(QWidget):
         self,
         parent=None,
         colors=DEFAULT_CHANNEL_COLORS,
-        max_points=4000,
+        max_points=6000,
         min_view_points=1000,
         max_view_points=3000,
         sample_interval_ms=STREAM_INTERVAL_MS,
@@ -144,12 +144,10 @@ class WaveformWidget(QWidget):
 
         self.plot_widget = pg.PlotWidget(background="#151c27")
         self.plot_widget.setLabel("left", "幅值", color="#a5b4c8", size="10pt")
-        self.plot_widget.setLabel("bottom", "采样点", color="#a5b4c8", size="10pt")
+        self.plot_widget.hideAxis("bottom")
         self.plot_widget.getAxis("left").setTextPen("#a5b4c8")
-        self.plot_widget.getAxis("bottom").setTextPen("#a5b4c8")
         self.plot_widget.getAxis("left").setPen("#516176")
-        self.plot_widget.getAxis("bottom").setPen("#516176")
-        self.plot_widget.showGrid(x=True, y=True, alpha=0.16)
+        self.plot_widget.showGrid(x=False, y=True, alpha=0.16)
 
         layout.addWidget(self.plot_widget)
         self.setLayout(layout)
@@ -195,9 +193,11 @@ class WaveformWidget(QWidget):
         min_val = float("inf")
         max_val = float("-inf")
 
+        start = max(0, max(self._counts) - self.window_points()) if self.auto_x else 0
         for wave in self._display:
             if wave is None or len(wave) == 0:
                 continue
+            wave = wave[start:]
             finite = wave[np.isfinite(wave)]
             if finite.size == 0:
                 continue
@@ -329,7 +329,7 @@ class WaveformWidget(QWidget):
                     continue
                 last_x = int(valid[-1])
             last_y = float(y_data[last_x])
-            self.value_labels[row].setText(f"{last_y:.3f}")
+            self.value_labels[row].setText(f"{last_y:.6g}")
             self.value_labels[row].setPos(last_x - 8, last_y)
             self.value_labels[row].setVisible(True)
 
@@ -436,7 +436,7 @@ class WaveformWidget(QWidget):
         # 阈值沿用原距离 0.05（这里用平方距离，省一次开方）
         if min_dist < 0.0025 and best_y is not None:
             self.hover_label.setHtml(
-                f'<span style="color:#ffffff; font-weight:bold;">{best_y:.3f}</span>'
+                f'<span style="color:#ffffff; font-weight:bold;">{best_y:.8g}</span>'
             )
             self.hover_label.setPos(mouse_view.x(), best_y)
             self.hover_label.show()

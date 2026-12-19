@@ -5,11 +5,16 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
                     const tCmdCfg *cfg) {
     *c = (tCtrl){.mode = cfg->mode, .imax = p->motor_rated_current,
                  .q_limit = p->motor_rated_current, .velocity_limit = p->velocity_limit};
+    if (cfg->mode == MOTOR_SPEED_MODE && cfg->speed_current_cap > 0.f)
+        c->q_limit = c->imax = fminf(c->imax, cfg->speed_current_cap);
+#ifdef XDR_POSITION_ACCEPTANCE
+    if (cfg->mode == MOTOR_POSITION_MODE)
+        c->q_limit = c->imax = fminf(c->imax, 2.f);
+#endif
     c->medium_dt = t->dt * t->medium_div;
     if (cfg->mode == MOTOR_OPENLOOP)
         return;
 
-    c->modulation_limit = t->modulation_limit;
     c->id = (tPI){.kp = p->dclkp, .ki_dt = p->dclki * t->dt};
     c->iq = (tPI){.kp = p->qclkp, .ki_dt = p->qclki * t->dt};
     if (p->current_feedforward != CURRENT_FF_OFF) {
@@ -30,7 +35,8 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
         break;
     }
     case MOTOR_SPEED_MODE:
-        pi_init(&c->vel, p->vlkp, p->vlki, c->medium_dt, -c->imax, c->imax);
+        pi_init(&c->vel, cfg->flux_calibration ? .10f : p->vlkp,
+                cfg->flux_calibration ? .08f : p->vlki, c->medium_dt, -c->imax, c->imax);
         c->fw_enable = cfg->config.fw_enable;
         if (c->fw_enable) {
             c->fw_duty_threshold = p->fw_duty_threshold;
@@ -39,11 +45,11 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
         }
         break;
     case MOTOR_MIT_MODE:
-        c->inv_kt = 1.0f / p->motor_ke;
+        c->inv_kt = 1.0f / mc_torque_constant(p);
         c->mit = (tMIT){
             .kp = MATH_CLAMP(cfg->config.mit.kp, 0.0f, p->mit_kpmax),
             .kd = MATH_CLAMP(cfg->config.mit.kd, 0.0f, p->mit_kdmax),
-            .tmax = MATH_MINF(p->mit_tmax, c->imax * p->motor_ke)
+            .tmax = MATH_MINF(p->mit_tmax, c->imax * mc_torque_constant(p))
         };
         break;
     default:
@@ -54,7 +60,7 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
 void ctrl_measure(tCtrl *c, tDq current) {
     c->current_fb = MATH_SQRTF(MATH_NORM2(current.d, current.q));
     if (c->fw_enable)
-        c->duty_output = MATH_HYPOT(c->duty.d, c->duty.q) / c->modulation_limit;
+        c->voltage_use = c->voltage_limit > 0.0f ? MATH_HYPOT(c->voltage.d, c->voltage.q) / c->voltage_limit : 0.0f;
 }
 
 void ctrl_position_step(tCtrl *c, const tRef *ref, const tRotor *rotor) {
@@ -87,7 +93,7 @@ void ctrl_velocity_step(tCtrl *c, const tRef *ref, const tRotor *rotor) {
     if (c->mode == MOTOR_SPEED_MODE)
         c->vref = ref->vel;
     if (c->fw_enable) {
-        float id = pi_update(&c->fw, c->fw_duty_threshold, c->duty_output);
+        float id = pi_update(&c->fw, c->fw_duty_threshold, c->voltage_use);
         c->iref.d = id;
         c->q_limit = MATH_SQRTF(MATH_MAXF(0.0f, (c->imax - id) * (c->imax + id)));
         c->vel.minimum = -c->q_limit;
@@ -95,7 +101,7 @@ void ctrl_velocity_step(tCtrl *c, const tRef *ref, const tRotor *rotor) {
         c->vel.integral = MATH_CLAMP(c->vel.integral, -c->q_limit, c->q_limit);
     }
     bool hold = c->saturated && c->voltage.q * (c->vref - rotor->vel) > 0;
-    c->qref = pi_limited(&c->vel, c->vref, rotor->vel, hold);
+    c->qref = pi_with_feedforward(&c->vel, c->vref, rotor->vel, hold, c->ripple_ff);
 }
 
 // The integrator is in volts. Feed back only the vector clipping error.
@@ -105,26 +111,20 @@ static inline void integrate_axis(tPI *pi, float error, float clipped, float lim
                                   -limit, limit);
 }
 
-tDq ctrl_step(tCtrl *c, const tRef *ref, tDq current, float vbus, float omega_e) {
-    if (c->mode == MOTOR_OPENLOOP) {
-        c->duty = (tDq){ref->openloop_duty, 0.0f};
-        return c->duty;
-    }
-
+tDq ctrl_step(tCtrl *c, const tRef *ref, tDq current, float limit, float omega_e) {
+    c->voltage_limit = limit;
     float iq = c->mode == MOTOR_CURRENT_MODE ? ref->iq : c->qref;
     c->iref.q = MATH_CLAMP(iq, -c->q_limit, c->q_limit);
-    if (!(vbus > 0.0f) || !isfinite(vbus)) {
+    if (!(limit > 0.0f) || !isfinite(limit)) {
         c->id.integral = c->iq.integral = 0;
         c->saturated = false;
-        c->voltage = c->duty = (tDq){0};
-        return c->duty;
+        c->voltage = (tDq){0};
+        return c->voltage;
     }
-    const float base = vbus * MATH_INSQRT3;
-    const float limit = base * c->modulation_limit;
     const float ed = c->iref.d - current.d, eq = c->iref.q - current.q;
     tDq u = {
-        c->id.kp * ed + c->id.integral + base * (c->voltage_compensation_duty.d + c->hfi_duty_d),
-        c->iq.kp * eq + c->iq.integral + base * c->voltage_compensation_duty.q
+        c->id.kp * ed + c->id.integral + c->voltage_compensation.d + c->hfi_voltage_d,
+        c->iq.kp * eq + c->iq.integral + c->voltage_compensation.q
     };
     if (c->ld > 0.0f) {
         u.d -= omega_e * c->lq * current.q;
@@ -136,7 +136,5 @@ tDq ctrl_step(tCtrl *c, const tRef *ref, tDq current, float vbus, float omega_e)
     c->voltage = (tDq){u.d * scale, u.q * scale};
     integrate_axis(&c->id, ed, c->voltage.d - u.d, limit);
     integrate_axis(&c->iq, eq, c->voltage.q - u.q, limit);
-    const float inv = 1.0f / base;
-    c->duty = (tDq){c->voltage.d * inv, c->voltage.q * inv};
-    return c->duty;
+    return c->voltage;
 }

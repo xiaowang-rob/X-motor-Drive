@@ -1,10 +1,13 @@
 """同屏显示波形与手动控制，不连接设备。"""
 
+from collections import deque
+from app import ripple
 from PyQt5.QtCore import Qt, QTimer, QSignalBlocker
 from PyQt5.QtWidgets import (
-    QFileDialog,
+    QDialog,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -12,9 +15,10 @@ from PyQt5.QtWidgets import (
 )
 from qfluentwidgets import (
     BodyLabel,
+    CaptionLabel,
+    StrongBodyLabel,
     CheckBox,
     ComboBox,
-    DoubleSpinBox,
     FluentIcon as FIF,
     HorizontalSeparator,
     LineEdit,
@@ -24,11 +28,12 @@ from qfluentwidgets import (
     VerticalSeparator,
     setCustomStyleSheet,
 )
-from qfluentwidgets.components.navigation import SegmentedWidget
+
 
 from protocol import Didx, OBSDATA, eMotorState
-from app.ui_components import ContentPage, SectionCard, icon_action, preview_button
+from app.ui_components import ContentPage, icon_action, preview_button
 from app.waveform_widget import CHANNEL_COLORS, CHANNEL_COUNT, WaveformWidget
+from app.speed_response import analyze_speed
 
 # Keep the customer list explicit. New protocol signals are developer-only.
 CUSTOMER_CHANNELS = (
@@ -46,7 +51,7 @@ MODE_PAGE_MODES = (
     ("位置模式", eMotorState.MOTOR_POSITION_MODE),
     ("MIT", eMotorState.MOTOR_MIT_MODE),
 )
-MODE_STACK_HEIGHT = 96
+MODE_STACK_HEIGHT = 84
 
 
 class TargetControl(QWidget):
@@ -62,7 +67,7 @@ class TargetControl(QWidget):
         self.label = BodyLabel(self._title(name, unit))
         self.label.setFixedWidth(label_width)
         row.addWidget(self.label)
-        self.minimum = QLabel("0")
+        self.minimum = CaptionLabel("0")
         self.minimum.setFixedWidth(28)
         self.minimum.setAlignment(Qt.AlignCenter)
         self.minimum.setAccessibleName(name + "最小值")
@@ -196,74 +201,68 @@ class TargetControl(QWidget):
 class ControlPage(ContentPage):
     def __init__(self):
         super().__init__("control_page")
-        content_widget = QWidget()
-        content = QVBoxLayout(content_widget)
-        content.setContentsMargins(0, 0, 0, 4)
-        content.setSpacing(12)
-        self.main_layout.addWidget(content_widget, 1)
-        self.control_content = content_widget
+        content = self.main_layout
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(10)
+        content.addWidget(HorizontalSeparator())
         row = QHBoxLayout()
-        row.setSpacing(12)
-        wave_colors = tuple(
-            CHANNEL_COLORS[index % len(CHANNEL_COLORS)]
-            for index in range(WAVE_CHANNEL_COUNT)
-        )
-        # 波形区在左并占据主要宽度，通道列在右单独一条。
-        plot = SectionCard("波形")
+        row.setSpacing(16)
+        wave_colors = CHANNEL_COLORS[:WAVE_CHANNEL_COUNT]
         self.wave_canvas = WaveformWidget(colors=wave_colors)
-        plot.content.addWidget(self.wave_canvas, 1)
-        row.addWidget(plot, 1)
-
-        self.channel_card = SectionCard("采样通道")
-        self.channel_card.setFixedWidth(180)
-        self.channel_card.content.setSpacing(8)
+        row.addWidget(self.wave_canvas, 1)
+        self.channel_card = QWidget()
+        self.channel_card.setFixedWidth(244)
+        channels = QVBoxLayout(self.channel_card)
+        channels.setContentsMargins(0, 0, 0, 0)
+        channels.setSpacing(4)
+        heading = QHBoxLayout()
         self.developer_mode = CheckBox("开发者模式")
         self.developer_mode.setToolTip("显示全部观测量，仅本次启动有效")
-        self.channel_card.content.addWidget(self.developer_mode)
+        heading.addSpacing(12)
+        heading.addWidget(self.developer_mode)
+        heading.setSpacing(0)
+        self._stream_state = "待采样"
+        self.stream_status = CaptionLabel(self._stream_state)
+        heading.addWidget(self.stream_status)
+        channels.addLayout(heading)
         self.wave_ch, self.wave_badges = [], []
         self.wave_toggles, self.wave_values = [], []
         for index in range(1, WAVE_CHANNEL_COUNT + 1):
             color = wave_colors[index - 1]
-            channel = QVBoxLayout()
-            channel.setContentsMargins(0, 0, 0, 0)
-            channel.setSpacing(4)
-
             badge = QLabel()
-            badge.setFixedSize(4, 28)
+            badge.setFixedSize(4, 48)
             badge.setAccessibleName(f"通道 {index} 颜色")
             badge.setStyleSheet(f"background-color: {color}; border-radius: 2px;")
             combo = ComboBox()
             combo.setMinimumWidth(0)
-            combo.setFixedHeight(32)
+            combo.setFixedHeight(28)
             self._fill_channels(combo, CUSTOMER_CHANNELS)
             combo.setAccessibleName(f"通道 {index} 信号")
-            select_row = QHBoxLayout()
-            select_row.setContentsMargins(0, 0, 0, 0)
-            select_row.setSpacing(6)
-            select_row.addWidget(badge)
-            select_row.addWidget(combo, 1)
-            channel.addLayout(select_row)
-
-            value = LineEdit()
-            value.setReadOnly(True)
-            value.setFixedHeight(32)
-            value.setText("--")
-            value.setAlignment(Qt.AlignCenter)
+            channel = QHBoxLayout()
+            channel.setSpacing(8)
+            channel.addWidget(badge)
+            column = QVBoxLayout()
+            column.setSpacing(0)
+            column.setAlignment(Qt.AlignVCenter)
+            column.addWidget(combo)
+            reading = QHBoxLayout()
+            reading.addWidget(CaptionLabel(f"CH {index}"))
+            value = StrongBodyLabel("--")
+            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            value.setFixedHeight(22)
+            reading.addWidget(value, 1)
+            column.addLayout(reading)
+            channel.addLayout(column, 1)
             value.setAccessibleName(f"通道 {index} 当前值")
             value.setToolTip(f"通道 {index} 当前值")
             toggle = ToolButton(FIF.PLAY)
-            toggle.setFixedSize(32, 32)
+            toggle.setFixedSize(28, 28)
             toggle.setEnabled(False)
             toggle.setAccessibleName(f"通道 {index} 采样")
             toggle.setToolTip(f"通道 {index} 开始采样")
-            control_row = QHBoxLayout()
-            control_row.setContentsMargins(0, 0, 0, 0)
-            control_row.setSpacing(6)
-            control_row.addWidget(value, 1)
-            control_row.addWidget(toggle)
-            channel.addLayout(control_row)
-
-            self.channel_card.content.addLayout(channel)
+            channel.addWidget(toggle, 0, Qt.AlignVCenter)
+            channels.addLayout(channel)
             self.wave_ch.append(combo)
             self.wave_badges.append(badge)
             self.wave_toggles.append(toggle)
@@ -275,10 +274,10 @@ class ControlPage(ContentPage):
         # 手动拖动或滚轮会自动让出控制权，双击波形恢复自动。
         self.wave_canvas.set_auto_x_scale(True)
         self.wave_canvas.set_auto_y_scale(True)
-        self.channel_card.content.addWidget(HorizontalSeparator())
-        # 三个全局按钮竖排：开始、暂停、清空。
-        self.wave_start_all_button = preview_button("开始采样", primary=True)
-        self.wave_pause_all_button = PushButton("暂停采样")
+        buttons = QHBoxLayout()
+        buttons.setSpacing(6)
+        self.wave_start_all_button = preview_button("一键开始", primary=True)
+        self.wave_pause_all_button = PushButton("一键暂停")
         self.wave_clear_button = PushButton("清空")
         for button in (
             self.wave_start_all_button,
@@ -286,9 +285,8 @@ class ControlPage(ContentPage):
             self.wave_clear_button,
         ):
             button.setFixedHeight(32)
-            self.channel_card.content.addWidget(button)
-        self.stream_status = BodyLabel("待采样")
-        self.channel_card.content.addWidget(self.stream_status)
+            buttons.addWidget(button, 0 if button is self.wave_clear_button else 1)
+        channels.addLayout(buttons)
         row.addWidget(self.channel_card)
         content.addLayout(row, 1)
         self.wave_start_all_button.clicked.connect(self._start_all_waves)
@@ -299,21 +297,26 @@ class ControlPage(ContentPage):
         self._wave_rows = [False] * WAVE_CHANNEL_COUNT
         self._latest_values = [None] * WAVE_CHANNEL_COUNT
         self._stream_loss = 0
+        self._speed_capture = False
+        self.ripple_capture = None
+        self._ripple_runs = {}
+        self._ripple_state = None
         self.developer_mode.toggled.connect(self._set_developer_mode)
         self._sync_wave_buttons()
         for row, combo in enumerate(self.wave_ch):
             combo.currentIndexChanged.connect(
                 lambda _index, r=row: self._on_wave_channel_changed(r)
             )
-        # 1kHz 数据流不直接刷界面：按 10Hz 把最新值同步到数值框。
+        # 示波数据流不直接刷界面：按 10Hz 把最新值同步到读数标签。
         self._value_timer = QTimer(self)
         self._value_timer.timeout.connect(self._refresh_wave_values)
         self._value_timer.start(100)
 
-        self.control_card = SectionCard("手动控制")
+        content.addWidget(HorizontalSeparator())
+        self.control_card = QWidget()
         self.control_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.control_card.content.setContentsMargins(12, 10, 12, 12)
-        control_body = QHBoxLayout()
+        control_body = QHBoxLayout(self.control_card)
+        control_body.setContentsMargins(0, 0, 0, 0)
         control_body.setSpacing(12)
 
         self.control_side = QWidget()
@@ -332,15 +335,23 @@ class ControlPage(ContentPage):
 
         divider = VerticalSeparator()
         divider.setFixedWidth(1)
-        divider.setMinimumHeight(140)
         control_body.addWidget(divider)
 
-        self.enable_buttons = []
-        self.mode_nav = SegmentedWidget()
+        mode = QVBoxLayout()
+        mode.setSpacing(8)
+        self.mode_combo = ComboBox()
+        self.mode_combo.setAccessibleName("控制模式")
+        self.mode_combo.setFixedSize(144, 32)
+        mode.addWidget(self.mode_combo)
+        self.enable_button = preview_button("使能", primary=True)
+        self.enable_button.setFixedSize(144, 32)
+        self.enable_button.setAccessibleName("使能电机")
+        self.enable_button.clicked.connect(lambda: self.action_requested.emit("enable", None))
+        mode.addWidget(self.enable_button)
+        mode.addStretch()
+        control_body.addLayout(mode)
         self.mode_stack = QStackedWidget()
         self.mode_stack.setFixedHeight(MODE_STACK_HEIGHT)
-        self.mode_routes = []
-        self._mode_syncing = False
         builders = (
             self._build_openloop_page,
             self._build_current_torque_page,
@@ -348,19 +359,10 @@ class ControlPage(ContentPage):
             self._build_pid_position_page,
             self._build_mit_page,
         )
-        for index, ((label, _), builder) in enumerate(zip(MODE_PAGE_MODES, builders)):
-            route = f"control_mode_{index}"
-            self.mode_routes.append(route)
-            self.mode_nav.addItem(route, label)
+        for (label, _), builder in zip(MODE_PAGE_MODES, builders):
+            self.mode_combo.addItem(label)
             self.mode_stack.addWidget(builder())
-
-        right = QVBoxLayout()
-        right.setContentsMargins(0, 0, 0, 0)
-        right.setSpacing(8)
-        right.addWidget(self.mode_nav)
-        right.addWidget(self.mode_stack, 1)
-        control_body.addLayout(right, 1)
-        self.control_card.content.addLayout(control_body)
+        control_body.addWidget(self.mode_stack, 1)
         content.addWidget(self.control_card)
 
         # 对外暴露的三个目标控件：位置 / 速度 / 电流
@@ -371,7 +373,7 @@ class ControlPage(ContentPage):
         ]
         self.targets = [control.target for control in self.target_controls]
 
-        self.mode_nav.currentItemChanged.connect(self._on_mode_route_changed)
+        self.mode_combo.currentIndexChanged.connect(self._apply_mode)
         self._apply_mode(0)
 
         self.bind_parameters()
@@ -393,27 +395,15 @@ class ControlPage(ContentPage):
         return control
 
     def _mode_page(self, selector, *controls):
-        """模式页：左侧使能/选择列，右侧滑条或 CSV 控制。"""
+        """模式页：左侧输入类型，右侧目标与模式说明。"""
         page = QWidget()
         row = QHBoxLayout(page)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(10)
 
-        left = QVBoxLayout()
-        left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(8)
-        enable = preview_button("使能", primary=True)
-        enable.setFixedWidth(100)
-        enable.setAccessibleName("使能电机")
-        enable.clicked.connect(lambda: self.action_requested.emit("enable", None))
-        left.addWidget(enable)
-        self.enable_buttons.append(enable)
         if selector is not None:
-            selector.setFixedWidth(100)
-            selector.setFixedHeight(32)
-            left.addWidget(selector)
-        left.addStretch()
-        row.addLayout(left)
+            selector.setFixedSize(108, 32)
+            row.addWidget(selector, 0, Qt.AlignTop)
 
         divider = VerticalSeparator()
         divider.setFixedWidth(1)
@@ -488,7 +478,145 @@ class ControlPage(ContentPage):
         self.field_weakening_kind.addItem("启用弱磁", userData=1)
         self.field_weakening_kind.setAccessibleName("模式")
         self.speed_control = self._make_target("速度", "rad/s", 100)
-        return self._mode_page(self.field_weakening_kind, self.speed_control)
+        tools = QHBoxLayout()
+        self.speed_watch = PushButton("速度采样")
+        self.speed_iq = PushButton("Iq 对照")
+        self.speed_watch.setToolTip("清空波形并采集速度参考、实际速度和当前电流")
+        self.speed_iq.setToolTip("清空波形并采集实际速度、Iq 参考和 Iq 反馈")
+        self.speed_iq.setVisible(self.developer_mode.isChecked())
+        self.developer_mode.toggled.connect(self.speed_iq.setVisible)
+        self.speed_watch.clicked.connect(lambda: self._speed_preset(False))
+        self.speed_iq.clicked.connect(lambda: self._speed_preset(True))
+        self.speed_analysis = PushButton("响应分析")
+        self.speed_analysis.clicked.connect(self._speed_report)
+        guide = PushButton("调参说明")
+        guide.clicked.connect(lambda: QMessageBox.information(self, "速度环调参",
+            "先确认限流与机械行程，在实际负载下从小幅速度变化开始。\n"
+            "先减小 Ki，逐步提高 Kp 改善跟踪，出现振荡就回退。再逐步增加 Ki 消除持续误差，观察卸载超调。\n"
+            "点击速度采样后手动改变一次目标，前后各留至少 100 ms，待稳定后暂停并分析。"
+            "速度参考包含加减速规划。电流长期满载时先检查负载与加速度。"))
+        self.ripple_button = PushButton("低速补偿")
+        self.ripple_button.setVisible(self.developer_mode.isChecked())
+        self.developer_mode.toggled.connect(self.ripple_button.setVisible)
+        self.ripple_button.clicked.connect(self._show_ripple)
+        for button in (self.speed_watch, self.speed_iq, self.speed_analysis, guide, self.ripple_button):
+            tools.addWidget(button)
+        tools.addStretch()
+        return self._mode_page(self.field_weakening_kind, self.speed_control, self._page(tools))
+
+    def _show_ripple(self):
+        if not hasattr(self,"_ripple_dialog"):
+            dialog = self._ripple_dialog = QDialog(self)
+            dialog.setWindowTitle("低速补偿 · USB 开发验证")
+            layout = QVBoxLayout(dialog)
+            layout.addWidget(QLabel("先关闭补偿。在速度模式手动正反转，建议 ±2 rad/s。\n"
+                "每个方向点击重新采样，稳定三圈后在运行中取样。\n"
+                "取样不会停机。手动释放后再换向或装载。仅写 RAM，装载后默认关闭。"))
+            self._ripple_label = QLabel()
+            layout.addWidget(self._ripple_label)
+            for buttons in [(("重新采样",self._capture_ripple),("取正转",lambda:self._take_ripple(1)),
+                             ("取反转",lambda:self._take_ripple(-1))),
+                            (("回读",lambda:self._ripple_send(0)),("装载",lambda:self._ripple_send(1)),
+                             ("开启",lambda:self._ripple_send(2)),("关闭",lambda:self._ripple_send(3)))]:
+                row = QHBoxLayout()
+                for title,fn in buttons:
+                    button = PushButton(title)
+                    button.clicked.connect(fn)
+                    row.addWidget(button)
+                layout.addLayout(row)
+            self._ripple_timer = QTimer(dialog)
+            self._ripple_timer.setSingleShot(True)
+            self._ripple_timer.timeout.connect(lambda:self.ripple_reply(b""))
+        self._ripple_dialog.show()
+        self._ripple_send(0)
+
+    def _ripple_send(self, action):
+        if self._ripple_timer.isActive():
+            return
+        if action == 2 and self._ripple_state != 1:
+            self._ripple_label.setText("开启前请先回读并核对已装载的系数。")
+            return
+        try:
+            terms = ripple.harmonics(self._ripple_runs[1],self._ripple_runs[-1]) if action==1 else ()
+            data = ripple.pack(action, terms)
+        except (KeyError,ValueError) as exc:
+            self._ripple_label.setText("需要正反两组采样。" if isinstance(exc,KeyError) else str(exc))
+            return
+        self.ripple_capture = self._ripple_state = None
+        self._ripple_request = data
+        self._ripple_label.setText("等待读回…")
+        self._ripple_timer.start(1500)
+        self.action_requested.emit("ripple",data)
+
+    def ripple_reply(self,payload):
+        if not hasattr(self,"_ripple_dialog") or self._ripple_request is None:
+            return
+        self._ripple_timer.stop()
+        request, self._ripple_request = self._ripple_request, None
+        try:
+            state,terms = ripple.unpack(payload)
+            if request[0] == 1 and (state != 1 or request[1:] != payload[2:]):
+                raise ValueError("装载回读不一致，请检查设备参数。")
+            if (request[0] == 2 and state != 2) or (request[0] == 3 and state == 2):
+                raise ValueError("补偿开关回读不一致，请重新查询。")
+        except ValueError as exc:
+            self._ripple_state = None
+            self._ripple_label.setText(str(exc))
+            return
+        self._ripple_state = state
+        if request[0] == 1 or state == 2:
+            self._ripple_runs.clear()
+        self._ripple_label.setText(("未装载","已关闭","已开启")[state] + "  ·  余弦 / 正弦 (mA)" +
+            "".join(f"\n{n} 阶   {a} / {b}" for n,a,b in terms))
+
+    def _capture_ripple(self):
+        if self._ripple_state not in (0,1):
+            self._ripple_label.setText("请先关闭并回读补偿。")
+            return
+        self._start_preset(ripple.CHANNELS)
+        self.ripple_capture = deque(maxlen=60000)
+        self._ripple_label.setText("采样中，请保持同向匀速至少三圈。")
+
+    def _take_ripple(self,sign):
+        self._ripple_runs.pop(sign,None)
+        try:
+            self._ripple_runs[sign] = ripple.estimate(list(self.ripple_capture or ()),sign)
+        except ValueError as exc:
+            self._ripple_label.setText(str(exc))
+            return
+        self.ripple_capture = None
+        self._ripple_label.setText("已取得 " + "、".join("正转" if k==1 else "反转" for k in self._ripple_runs))
+
+    def _speed_preset(self, iq):
+        channels = ((Didx.DATA_VELOCITY, Didx.DATA_CURRENT_Q_REF, Didx.DATA_CURRENT_Q)
+                    if iq else (Didx.DATA_VELOCITY_REF, Didx.DATA_VELOCITY, Didx.DATA_CURRENT))
+        if iq and not self.developer_mode.isChecked():
+            return
+        self._start_preset(channels)
+        self._speed_capture = not iq
+
+    def _start_preset(self,channels):
+        self._clear_wave()
+        for combo, channel in zip(self.wave_ch, channels):
+            with QSignalBlocker(combo):
+                combo.setCurrentIndex(combo.findData(channel))
+        self._wave_rows = [True] * WAVE_CHANNEL_COUNT
+        self._sync_wave_buttons()
+        self._resubscribe()
+
+    def _speed_report(self):
+        if not self._speed_capture:
+            text = "请用速度采样重新采集，避免丢点、换通道或暂停后续采。"
+        elif any(self._wave_rows):
+            text = "请先暂停全部采样。"
+        else:
+            try:
+                text = analyze_speed(self.wave_canvas._channel_view(0),
+                                     self.wave_canvas._channel_view(1),
+                                     self.wave_canvas.sample_interval_ms)
+            except ValueError as exc:
+                text = str(exc)
+        QMessageBox.information(self, "速度响应", text)
 
     def _build_pid_position_page(self):
         self.position_control = self._make_target("位置", "rad", 180)
@@ -497,75 +625,17 @@ class ControlPage(ContentPage):
     def _build_mit_page(self):
         self.mit_position = self._make_target("位置", "rad", 180)
 
-        execution = QHBoxLayout()
-        execution.setContentsMargins(0, 0, 0, 0)
-        execution.setSpacing(8)
-        execution.addWidget(BodyLabel("CSV"))
-        self.mit_csv_path = LineEdit()
-        self.mit_csv_path.setReadOnly(True)
-        self.mit_csv_path.setFixedHeight(32)
-        self.mit_csv_path.setPlaceholderText("选择 CSV 轨迹文件")
-        self.mit_csv_button = icon_action(FIF.FOLDER, "选择 CSV 文件")
-        self.mit_csv_button.clicked.connect(self._choose_mit_csv)
-        execution.addWidget(self.mit_csv_path, 1)
-        execution.addWidget(self.mit_csv_button)
-
-        execution.addWidget(BodyLabel("周期(ms)"))
-        self.mit_period = DoubleSpinBox()
-        self.mit_period.setRange(1, 60000)
-        self.mit_period.setDecimals(0)
-        self.mit_period.setValue(100)
-        self.mit_period.setFixedSize(120, 32)
-        execution.addWidget(self.mit_period)
-
-        self.mit_config_send = preview_button("开始执行", primary=True)
-        self.mit_config_send.setIcon(FIF.PLAY)
-        self.mit_config_send.setFixedHeight(32)
-        self.mit_config_send.clicked.connect(self._send_mit_config)
-        execution.addWidget(self.mit_config_send)
-
-        self.mit_kind = ComboBox()
-        self.mit_kind.setFixedHeight(32)
-        self.mit_kind.addItem("滑条控制", userData=0)
-        self.mit_kind.addItem("CSV控制", userData=1)
-        self.mit_kind.setAccessibleName("MIT 控制方式")
-
-        self.mit_stack = QStackedWidget()
-        self.mit_stack.setFixedHeight(72)
-        self.mit_stack.addWidget(self._page(self.mit_position))
-        self.mit_stack.addWidget(self._page(execution))
-        self.mit_kind.currentIndexChanged.connect(self.mit_stack.setCurrentIndex)
-
-        return self._mode_page(self.mit_kind, self.mit_stack)
-
-    def _choose_mit_csv(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择 MIT CSV 轨迹", "", "CSV 文件 (*.csv)"
-        )
-        if path:
-            self.mit_csv_path.setText(path)
-
-    def _send_mit_config(self):
-        self.action_requested.emit(
-            "send_mit_config",
-            {
-                "csv": self.mit_csv_path.text(),
-                "period_ms": self.mit_period.value(),
-            },
-        )
-
-    def _on_mode_route_changed(self, route):
-        if route in self.mode_routes:
-            self._apply_mode(self.mode_routes.index(route))
+        hint = BodyLabel("使能时应用配置页的 MIT 刚度和阻尼。位置限幅仅约束指令，转子可能越过目标。")
+        hint.setWordWrap(True)
+        return self._mode_page(None, self.mit_position, hint)
 
     def _apply_mode(self, index):
-        if self._mode_syncing or not 0 <= index < len(MODE_PAGE_MODES):
+        if not 0 <= index < len(MODE_PAGE_MODES):
             return
-        self._mode_syncing = True
         self.current_mode = MODE_PAGE_MODES[index][1]
         self.mode_stack.setCurrentIndex(index)
-        self.mode_nav.setCurrentItem(self.mode_routes[index])
-        self._mode_syncing = False
+        with QSignalBlocker(self.mode_combo):
+            self.mode_combo.setCurrentIndex(index)
 
     def set_mode(self, core_state):
         for index, (_, state) in enumerate(MODE_PAGE_MODES):
@@ -590,6 +660,10 @@ class ControlPage(ContentPage):
             combo.setCurrentIndex(channels.index(selected) + 1 if selected in channels else 0)
 
     def _set_developer_mode(self, enabled):
+        if not enabled and hasattr(self,"_ripple_dialog"):
+            self._ripple_dialog.hide()
+            self._ripple_runs.clear()
+            self.ripple_capture = None
         channels = tuple(OBSDATA) if enabled else CUSTOMER_CHANNELS
         before = self._selected_wave_channels()
         for row, combo in enumerate(self.wave_ch):
@@ -626,8 +700,10 @@ class ControlPage(ContentPage):
 
     def _resubscribe(self):
         """按当前各行状态重新订阅；全部停止时通知业务层退订。"""
+        self.ripple_capture = None
         channels = self._selected_wave_channels()
         if channels:
+            self._speed_capture = False
             self.wave_canvas.start()
             self.action_requested.emit("wave_start", {"channels": channels})
         else:
@@ -667,27 +743,26 @@ class ControlPage(ContentPage):
         self._resubscribe()
 
     def _on_wave_channel_changed(self, row):
-        """切换信号，保留该行原有的采样状态。"""
+        """选择信号立即订阅，取消选择仅停止该行。"""
         was_running = self._wave_rows[row]
         combo = self.wave_ch[row]
         # 换了信号就丢掉旧曲线，避免不同量纲的数据接在一起。
         self.wave_canvas.clear_row(row)
         self._latest_values[row] = None
-        if combo.currentData() is None:
-            self._wave_rows[row] = False
-            self.wave_values[row].setText("--")
-        elif self._wave_rows[row]:
+        self.wave_values[row].setText("--")
+        self._wave_rows[row] = combo.currentData() is not None
+        if self._wave_rows[row]:
             self.wave_canvas.align_row(row)
         self._sync_wave_buttons()
-        if was_running:
+        if was_running or self._wave_rows[row]:
             self._resubscribe()
 
     def _refresh_wave_values(self):
-        """把 1kHz 数据流的最新值按 10Hz 同步到数值框。"""
+        """把 示波数据流的最新值按 10Hz 同步到读数标签。"""
         for index, value in enumerate(self._latest_values):
             if value is None:
                 continue
-            display = f"{value:.3f}"
+            display = f"{value:.6g}"
             if self.wave_values[index].text() != display:
                 self.wave_values[index].setText(display)
 
@@ -702,7 +777,7 @@ class ControlPage(ContentPage):
         if not self.wave_canvas.is_running:
             return
         self.wave_canvas.add_waveform_data(rows, value)
-        # 界面读数走 10Hz 定时器刷新，这里只记录最新值，避免 1kHz 刷控件。
+        # 界面读数走 10Hz 定时器刷新，这里只记录最新值，避免逐点刷新控件。
         if isinstance(rows, int):
             rows = (rows,)
         for row in rows:
@@ -717,14 +792,27 @@ class ControlPage(ContentPage):
             self._latest_values[row] = values[-1]
 
     def record_stream_loss(self, count):
+        if count:
+            self.ripple_capture = None
+            self._speed_capture = False
         self._stream_loss += count
-        self.set_stream_status("采样中")
+        self.set_stream_status(self._stream_state)
 
     def set_stream_status(self, state):
-        suffix = f" · 丢帧 {self._stream_loss}" if self._stream_loss else ""
+        self._stream_state = state
+        suffix = f" · 丢点 {self._stream_loss}" if self._stream_loss else ""
         self.stream_status.setText(state + suffix)
 
+    def set_stream_rate(self, rate):
+        self.set_stream_status(f"{rate:.0f} Hz")
+
     def reset_stream(self):
+        self._ripple_state = self.ripple_capture = None
+        self._ripple_request = None
+        self._ripple_runs.clear()
+        if hasattr(self,"_ripple_dialog"):
+            self._ripple_dialog.hide()
+        self._speed_capture = False
         self._pause_all_waves()
         self._stream_loss = 0
         self.set_stream_status("待采样")

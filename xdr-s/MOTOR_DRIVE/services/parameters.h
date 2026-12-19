@@ -7,22 +7,17 @@
 #include <stdint.h>
 
 typedef struct {
-    void *ptr;    // 字段地址（&结构体.字段）
-    uint8_t type; // eFieldType
-} tField;
-
-typedef struct {
     tParameter value;
     tStorage storage;
+    uint32_t sequence;
+    bool recovery_required;
     bool legacy_current_pi;
-    tField fields[PARAM_NUM];
 } tParamService;
 
 // ---- 读写 / 持久化 ----
 const tParameter *param_defaults(void);
+bool param_field_type(eParameter para, eFieldValueType *type);
 void param_set(tParamService *param, eParameter para, const uint8_t *value);
-
-// 读取一个参数（value 收原始字节，len 出长度；id 越界时 len=0）
 void param_get(const tParamService *param, eParameter para, uint8_t *value, uint8_t *len);
 
 bool param_init(tParamService *param);  // 初始化存储单元、读取 、校验

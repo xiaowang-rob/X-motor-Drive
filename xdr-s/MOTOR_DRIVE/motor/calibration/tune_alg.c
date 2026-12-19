@@ -360,8 +360,9 @@ eTuneOneState tune_rl_update(tTune_rl_ctx *c, float id, float iq, float ud,
                     goto stop;
                 }
                 float z = um / im, r = c->out.rs;
-                float sh = sinf(c->cfg.omega_dt / 2),
-                        q = (z * z - r * r) / (4 * r * r * sh * sh);
+                float sh, ch;
+                MATH_SIN_COS(c->cfg.omega_dt * 0.5f, &sh, &ch);
+                float q = (z * z - r * r) / (4 * r * r * sh * sh);
                 if (!tune_positive(q)) {
                     c->state = TO_DATA_INVALID;
                     goto stop;

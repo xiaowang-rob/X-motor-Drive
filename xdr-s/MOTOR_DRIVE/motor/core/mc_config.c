@@ -22,7 +22,7 @@ bool mc_config_valid(const tParameter *p, const tMotorTiming *t) {
     const float nonnegative[] = {
         p->dclkp, p->dclki, p->qclkp, p->qclki, p->vlkp, p->vlki,
         p->plkp, p->plki, p->plkd, p->fwlkp, p->fwlki,
-        p->motor_ke,
+        mc_torque_constant(p),
         p->mit_kp, p->mit_kd, p->mit_kpmax, p->mit_kdmax, p->mit_tmax,
         p->acceleration_limit, p->deceleration_limit
     };

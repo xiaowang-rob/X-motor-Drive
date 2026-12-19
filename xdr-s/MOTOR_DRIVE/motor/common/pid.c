@@ -15,14 +15,27 @@ float pi_update(tPI *p, float ref, float fb) {
 }
 
 float pi_limited(tPI *p, float ref, float fb, bool hold) {
+    return pi_with_feedforward(p, ref, fb, hold, 0);
+}
+
+// Keep the usable fraction of the final step. A jump in the other terms
+// must not rewind the integral. Opposing error can still unwind it.
+static inline float limited_integral(float old, float error, float ki_dt,
+                                     float base, float lo, float hi) {
+    float next = MATH_CLAMP(old + ki_dt * error, lo, hi);
+    if (error > 0.f && base + next > hi)
+        return MATH_MAXF(old, hi - base);
+    if (error < 0.f && base + next < lo)
+        return MATH_MINF(old, lo - base);
+    return next;
+}
+
+float pi_with_feedforward(tPI *p, float ref, float fb, bool hold, float ff) {
     float error = ref - fb;
-    float next = MATH_CLAMP(p->integral + p->ki_dt * error,
-                            p->minimum, p->maximum);
-    float proportional = p->kp * error;
-    float unsaturated = proportional + next;
-    if (!hold && !((unsaturated > p->maximum && error > 0.0f) ||
-          (unsaturated < p->minimum && error < 0.0f)))
-        p->integral = next;
+    float proportional = p->kp * error + ff;
+    if (!hold)
+        p->integral = limited_integral(p->integral, error, p->ki_dt, proportional,
+                                       p->minimum, p->maximum);
     p->output = MATH_CLAMP(proportional + p->integral,
                            p->minimum, p->maximum);
     return p->output;
@@ -55,15 +68,10 @@ float pid_limited(tPID *p, float ref, float fb, bool hold, float feedforward) {
     p->last_fb = fb;
     p->seeded = true;
     p->derivative += p->alpha * (derivative - p->derivative);
-    float next = MATH_CLAMP(p->integral + p->ki_dt * error,
-                            p->minimum, p->maximum);
     float base = feedforward + p->kp * error + p->kd_over_dt * p->derivative;
-    /* 饱和方向的误差不继续积累，反向误差可立即解除饱和。 */
-    float unsaturated = base + next;
-    if (!hold && !((unsaturated > p->maximum && error > 0.0f) ||
-          (unsaturated < p->minimum && error < 0.0f)))
-        p->integral = next;
-    unsaturated = base + p->integral;
-    p->output = MATH_CLAMP(unsaturated, p->minimum, p->maximum);
+    if (!hold)
+        p->integral = limited_integral(p->integral, error, p->ki_dt, base,
+                                       p->minimum, p->maximum);
+    p->output = MATH_CLAMP(base + p->integral, p->minimum, p->maximum);
     return p->output;
 }

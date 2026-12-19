@@ -181,6 +181,8 @@ fields:
         - { id_name: FAULT_BUSCOM_RUN, id: 17, comment: 总线通讯异常 }
         - { id_name: FAULT_OBS_RUN, id: 18, comment: 观测器运行异常 }
         - { id_name: FAULT_CURRENT_SAMPLE, id: 19, comment: 电流采样异常 }
+        - { id_name: FAULT_VT_SAMPLE, id: 20, comment: 母线电压或温度采样异常 }
+        - { id_name: FAULT_PARAM_STORAGE, id: 21, comment: 参数存储异常，请核对后保存并重启 }
   - {
       field: vbus,
       name: 母线电压,
@@ -235,3 +237,9 @@ fields:
   - { field: slot_position_us, name: 位置时隙最大耗时, id_name: DATA_SLOT_POSITION_US, unit: "us", val_type: FLD_F32, default: 0.0 }
   - { field: slot_velocity_us, name: 速度时隙最大耗时, id_name: DATA_SLOT_VELOCITY_US, unit: "us", val_type: FLD_F32, default: 0.0 }
   - { field: slot_fast_us, name: 纯快环时隙最大耗时, id_name: DATA_SLOT_FAST_US, unit: "us", val_type: FLD_F32, default: 0.0 }
+  - { field: can_bus_off, name: CAN Bus-Off 次数, id_name: DATA_CAN_BUS_OFF, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: can_tx_drop, name: CAN 发送入队失败次数, id_name: DATA_CAN_TX_DROP, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: can_tx_cancel, name: CAN 发送取消请求次数, id_name: DATA_CAN_TX_CANCEL, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: can_rx_lost, name: CAN 硬件接收溢出事件, id_name: DATA_CAN_RX_LOST, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: can_rx_full, name: CAN 软件队列满丢帧数, id_name: DATA_CAN_RX_FULL, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: can_timeout, name: CAN 控制超时释放次数, id_name: DATA_CAN_TIMEOUT, unit: "", val_type: FLD_F32, default: 0.0 }

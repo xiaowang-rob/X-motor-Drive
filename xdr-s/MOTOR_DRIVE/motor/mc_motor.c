@@ -5,12 +5,35 @@
 
 bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample);
 
+#if defined(XDR_POSITION_ACCEPTANCE) && XDR_POSITION_ACCEPTANCE == 2
+// One direct position capture after reset. iref and iq precede the new qref.
+typedef struct {
+    float position, reference, integral, derivative_a, qref, iref, iq;
+} tPositionTraceRow;
+static volatile struct {
+    uint32_t count;
+    tPositionTraceRow samples[2600];
+} position_trace;
+#elif (defined(XDR_POSITION_ACCEPTANCE) && XDR_POSITION_ACCEPTANCE == 3) || (defined(XDR_LOCKED_SWEEP) && XDR_LOCKED_SWEEP != 6)
+// Last 204.8 ms before release, one sample per current loop after PWM commit.
+typedef struct {
+#if defined(XDR_LOCKED_SWEEP) && XDR_LOCKED_SWEEP == 5
+    float theta_e, id, iq;
+    int16_t d_ref, q_ref; // 10 uA/count, limited to 0.24 A in this build
+#else
+    float position, iref, iq, uq;
+#endif
+} tCurrentTraceRow;
+static volatile struct {
+    uint32_t count;
+    tCurrentTraceRow samples[4096];
+} current_trace;
+#endif
+
 static void pwm_off(tMotorCtrl *m) {
     m->port.set_enable(false);
-    m->pwm.enabled = false;
-    for (unsigned i = 0; i < 3; ++i)
-        m->pwm.duty[i] = 0.5f;
-    m->port.write_pwm(&m->pwm);
+    m->pwm = (tPwm){0};
+    m->port.write_pwm(NULL);
 }
 
 _Static_assert(MC_SLOT_VELOCITY + 1 == MC_MEDIUM_MIN_DIV, "invalid medium schedule");
@@ -59,16 +82,36 @@ static void run_medium_slot(tMotorCtrl *m, uint16_t slot, eMotorState mode) {
         if (mode == MOTOR_STARTING) {
             ctrl_configure(&m->ctrl, &m->param, &m->timing, &m->motion.cfg);
             uint32_t token = bsp_critical_enter();
-            if (m->mode == mode)
+            if (m->mode == mode) {
                 m->mode = m->motion.cfg.mode;
+                m->sensor.speed_mode = m->mode == MOTOR_SPEED_MODE || m->ctrl.cascade_position;
+            }
             bsp_critical_exit(token);
         }
         break;
     case MC_SLOT_POSITION:
         if (mode == MOTOR_POSITION_MODE || mode == MOTOR_MIT_MODE)
             ctrl_position_step(&m->ctrl, motion_reference(&m->motion), &m->sensor.rotor);
+#if defined(XDR_POSITION_ACCEPTANCE) && XDR_POSITION_ACCEPTANCE == 2
+        if (mode == MOTOR_POSITION_MODE && !m->ctrl.cascade_position) {
+            uint32_t i = position_trace.count;
+            if (i < sizeof(position_trace.samples) / sizeof(tPositionTraceRow)) {
+                position_trace.samples[i] = (tPositionTraceRow){
+                    m->sensor.rotor.pos, m->motion.ref.pos, m->ctrl.pos.integral,
+                    m->ctrl.pos.kd_over_dt * m->ctrl.pos.derivative,
+                    m->ctrl.qref, m->ctrl.iref.q, m->sensor.i_dq.q
+                };
+                position_trace.count = i + 1u;
+            }
+        }
+#endif
         break;
     case MC_SLOT_VELOCITY:
+        if (mode == MOTOR_SPEED_MODE && m->ripple_enabled &&
+            !m->motion.cfg.flux_calibration && !m->motion.cfg.bypass_ripple)
+            m->ctrl.ripple_ff = ripple_step(&m->ripple, m->sensor.rotor.theta,
+                                            m->motion.ref.vel, m->timing.dt * m->timing.medium_div,
+                                            &m->ctrl.ripple_weight);
         if (mode == MOTOR_SPEED_MODE || m->ctrl.cascade_position)
             ctrl_velocity_step(&m->ctrl, motion_reference(&m->motion), &m->sensor.rotor);
         break;
@@ -96,16 +139,76 @@ void motor_init(tMotorCtrl *m, const tParameter *p,
     reset_algorithms(m);
 }
 
+bool motor_set_ripple(tMotorCtrl *m, const tRippleMap *map) {
+    if (map)
+        for (unsigned i=0; i<RIPPLE_SIZE; ++i)
+            if (map->ma[i] < -RIPPLE_MAX_MA || map->ma[i] > RIPPLE_MAX_MA)
+                return false;
+    uint32_t token = bsp_critical_enter();
+    bool idle = m->mode == MOTOR_IDLE && !m->pwm.enabled;
+    if (idle) {
+        if (map) m->ripple = *map;
+        m->ripple_enabled = map != NULL;
+        memset(m->ripple_slots, 0, sizeof m->ripple_slots);
+    }
+    bsp_critical_exit(token);
+    return idle;
+}
+
+// Serialized USB command handler. Build in foreground, publish only while idle.
+bool motor_ripple_request(tMotorCtrl *m, const uint8_t *data, unsigned len) {
+    if (len != 21 || data[0] > 3) return false;
+    if (data[0] != 1) {
+        for (unsigned i=1; i<len; ++i) if (data[i]) return false;
+        if (!data[0]) return true;
+    }
+    if (m->mode != MOTOR_IDLE || m->pwm.enabled) return false;
+    static tRippleMap scratch;
+    if (data[0] == 1) {
+        tRippleTerm terms[4];
+        unsigned n=0;
+        for (unsigned i=0; i<4; ++i) {
+            const uint8_t *slot=data+1+5*i;
+            int16_t ma[2];
+            memcpy(ma,slot+1,sizeof ma); // STM32 little endian
+            if (!slot[0]) {
+                if (ma[0] || ma[1]) return false;
+                continue;
+            }
+            if (n!=i || (!ma[0] && !ma[1])) return false;
+            terms[n++]=(tRippleTerm){slot[0],ma[0]*.001f,ma[1]*.001f};
+        }
+        if (!ripple_build(&scratch,terms,n)) return false;
+    }
+    uint32_t token=bsp_critical_enter();
+    bool ok=m->mode==MOTOR_IDLE && !m->pwm.enabled && (data[0]!=2 || m->ripple_slots[0]);
+    if (ok) {
+        if (data[0]==1) {
+            m->ripple=scratch;
+            memcpy(m->ripple_slots,data+1,sizeof m->ripple_slots);
+        }
+        m->ripple_enabled=data[0]==2;
+    }
+    bsp_critical_exit(token);
+    return ok;
+}
+
+void motor_apply_idle_config(tMotorCtrl *m, const tParameter *p) {
+    assert(m->mode == MOTOR_IDLE && !m->pwm.enabled);
+    m->ripple_enabled = false;
+    memset(m->ripple_slots,0,sizeof m->ripple_slots);
+    m->param = *p;
+    reset_algorithms(m);
+}
+
 bool motor_config(tMotorCtrl *m, const tParameter *p) {
     if (!mc_config_valid(p, &m->timing))
         return false;
 
     uint32_t token = bsp_critical_enter();
     bool accepted = m->mode == MOTOR_IDLE;
-    if (accepted) {
-        m->param = *p;
-        reset_algorithms(m);
-    }
+    if (accepted)
+        motor_apply_idle_config(m, p);
     bsp_critical_exit(token);
     return accepted;
 }
@@ -140,23 +243,26 @@ bool motor_cmd_set(tMotorCtrl *m, const tCmdValue *cmd) {
 
 void motor_stop(tMotorCtrl *m) {
     uint32_t token = bsp_critical_enter();
+    pwm_off(m);
     m->mode = MOTOR_IDLE;
     m->medium_slot = MC_SLOT_MOTION;
-    m->enc_current.target = 0.0f;
+    m->enc_current.target = m->enc_current.reference = 0.0f;
     if (m->rl.state == MOTOR_RL_RUNNING) {
         m->sensor.current_alpha = m->param.cfalpha;
         m->rl.solve_pending = false;
         m->rl.result = CAL_ABORTED;
         m->rl.state = MOTOR_RL_FAILED;
     }
-    pwm_off(m);
+    // Invalidate the mailbox and clear idle telemetry. motion_begin and
+    // ctrl_configure rebuild all private state before the next PWM enable.
     m->value_pending = false;
-    m->pending_config = (tCmdCfg){0};
-    m->pending_value = (tCmdValue){0};
-    m->ctrl = (tCtrl){0};
-    m->motion = (tMcMotion){0};
-    m->enc_current.reference = 0.0f;
-    m->enc_current.d = m->enc_current.q = (tPI){0};
+    m->sensor.speed_mode = false;
+    m->ctrl.mode = MOTOR_IDLE;
+    m->ctrl.ripple_ff = m->ctrl.ripple_weight = 0;
+    m->ctrl.fw_enable = m->ctrl.saturated = false;
+    m->ctrl.current_fb = m->ctrl.vref = m->ctrl.qref = 0.0f;
+    m->ctrl.iref = m->ctrl.voltage = (tDq){0};
+    m->motion.ref = (tRef){0};
     bsp_critical_exit(token);
 }
 
@@ -198,7 +304,9 @@ uint8_t motor_limit_flags(const tMotorCtrl *m) {
 void motor_tick(tMotorCtrl *m) {
     uint32_t token = bsp_critical_enter();
     bool pwm_enabled = m->pwm.enabled;
-    float pwm_duty[3]; // every active branch fills all three outputs
+    tAb voltage;
+    tPwmFrame frame;
+    tPwm output;
     eMotorState mode = m->mode;
     uint16_t slot = m->medium_slot;
     bsp_critical_exit(token);
@@ -237,33 +345,37 @@ void motor_tick(tMotorCtrl *m) {
             // αβ 指令限幅在 0.2 Vbus 内，保留调制和过流余量。
             // L1 bounds the vector norm. Keep the original limiter at the
             // boundary and for non-finite inputs; avoid hypotf well below it.
-            float bus = m->vbus;
-            if (!(fabsf(ua) + fabsf(ub) < 0.19f * bus))
-                bus = fmaxf(bus, 5.0f * hypotf(ua, ub));
-            float scale = MATH_SQRT3 / bus;
-            m->ctrl.duty = (tDq){ua * scale, ub * scale};
-            mc_pwm_modulate(m->ctrl.duty, 0.0f, 1.0f, pwm_duty);
-        } else if (mode == MOTOR_OPENLOOP && m->enc_current.target > 0.0f) {
-            // Park uses the preceding applied sweep angle, modulation uses the new one.
-            m->enc_current.reference = fminf(m->enc_current.target,
-                m->enc_current.reference + m->enc_current.ramp_step);
-            const float vmax = m->vbus * MATH_INSQRT3;
-            // Per-axis limits keep the combined request within 20% of Vmax.
-            const float bound = 0.14142136f * vmax;
-            m->enc_current.d.minimum = m->enc_current.q.minimum = -bound;
-            m->enc_current.d.maximum = m->enc_current.q.maximum = bound;
-            const float inv_vmax = vmax > 0.0f ? 1.0f / vmax : 0.0f;
-            const tDq duty = vmax > 0.0f ? (tDq){
-                pi_update(&m->enc_current.d, m->enc_current.reference, m->sensor.i_dq.d) * inv_vmax,
-                pi_update(&m->enc_current.q, 0.0f, m->sensor.i_dq.q) * inv_vmax,
-            } : (tDq){0};
-            m->ctrl.duty = duty;
-            mc_pwm_modulate(duty, m->sensor.sin, m->sensor.cos, pwm_duty);
+            const float scale = fabsf(ua) + fabsf(ub) < 0.19f * m->vbus ? 1.0f :
+                m->vbus / fmaxf(m->vbus, 5.0f * hypotf(ua, ub));
+            voltage = (tAb){ua * scale, ub * scale};
         } else {
-            tDq duty = ctrl_step(&m->ctrl, motion_reference(&m->motion), m->sensor.i_dq,
-                                 m->vbus, m->sensor.rotor.vel_e);
-            mc_pwm_modulate(duty, m->sensor.sin, m->sensor.cos, pwm_duty);
+            const float base = sample.voltage_base;
+            if (mode != MOTOR_OPENLOOP) {
+                ctrl_step(&m->ctrl, motion_reference(&m->motion), m->sensor.i_dq,
+                          base * m->timing.modulation_limit, m->sensor.rotor.vel_e);
+            } else if (m->enc_current.target > 0.0f) {
+                // Feedback uses the preceding angle, output uses the new sweep angle.
+                m->enc_current.reference = fminf(m->enc_current.target,
+                    m->enc_current.reference + m->enc_current.ramp_step);
+                const float bound = 0.14142136f * base;
+                m->enc_current.d.minimum = m->enc_current.q.minimum = -bound;
+                m->enc_current.d.maximum = m->enc_current.q.maximum = bound;
+                m->ctrl.voltage = base > 0.0f ? (tDq){
+                    pi_update(&m->enc_current.d, m->enc_current.reference, m->sensor.i_dq.d),
+                    pi_update(&m->enc_current.q, 0.0f, m->sensor.i_dq.q)
+                } : (tDq){0};
+            } else {
+                // Preserve the host's open-loop convention: 100% = Vbus/sqrt(3).
+                m->ctrl.voltage = (tDq){motion_reference(&m->motion)->openloop_duty * base, 0};
+            }
+            voltage = mc_inv_park(m->ctrl.voltage, m->sensor.sin, m->sensor.cos);
         }
+        output = (tPwm){.voltage = voltage, .vbus = m->vbus, .enabled = true};
+        tPwm modulation = output;
+        if (m->rl.state == MOTOR_RL_RUNNING && m->rl.diagnostic &&
+            m->rl.staircase && m->rl.rs_hold_bus > 0)
+            modulation.vbus = m->rl.rs_hold_bus;
+        frame = m->port.prepare_pwm(&modulation);
     } else {
         sensor_current(&m->sensor, sample.current);
         if (mode == MOTOR_IDLE)
@@ -283,11 +395,8 @@ void motor_tick(tMotorCtrl *m) {
     }
     if (active) {
         bool enable = !pwm_enabled;
-        m->pwm.duty[0] = pwm_duty[0];
-        m->pwm.duty[1] = pwm_duty[1];
-        m->pwm.duty[2] = pwm_duty[2];
-        m->pwm.enabled = true;
-        m->port.write_pwm(&m->pwm);
+        m->pwm = output;
+        m->port.write_pwm(&frame);
         // A missed preload deadline can synchronously trip and release the motor.
         if (!m->pwm.enabled || m->mode != mode) {
             bsp_critical_exit(token);
@@ -299,6 +408,24 @@ void motor_tick(tMotorCtrl *m) {
     m->medium_slot = slot + 1u == m->timing.medium_div ? 0u : slot + 1u;
     bsp_critical_exit(token);
 
+#if (defined(XDR_POSITION_ACCEPTANCE) && XDR_POSITION_ACCEPTANCE == 3) || (defined(XDR_LOCKED_SWEEP) && XDR_LOCKED_SWEEP != 6)
+#ifdef XDR_LOCKED_SWEEP
+    if (mode == MOTOR_CURRENT_MODE) {
+#else
+    if (mode == MOTOR_POSITION_MODE && !m->ctrl.cascade_position) {
+#endif
+        uint32_t i = current_trace.count;
+        current_trace.samples[i & 4095u] = (tCurrentTraceRow){
+#if defined(XDR_LOCKED_SWEEP) && XDR_LOCKED_SWEEP == 5
+            m->sensor.rotor.theta_e, m->sensor.i_dq.d, m->sensor.i_dq.q,
+            (int16_t)(m->ctrl.iref.d * 100000.f), (int16_t)(m->ctrl.iref.q * 100000.f)
+#else
+            m->sensor.rotor.pos, m->ctrl.iref.q, m->sensor.i_dq.q, m->ctrl.voltage.q
+#endif
+        };
+        current_trace.count = i + 1u;
+    }
+#endif
     if (slot <= MC_SLOT_VELOCITY)
         run_medium_slot(m, slot, mode);
 }

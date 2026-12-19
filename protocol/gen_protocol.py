@@ -98,6 +98,12 @@ def _render_init(types, params, obs, doc):
         lines.append("")
     lines.append("eCmdId = CmdId")
     lines.append("FbId = FeedBack")
+    lines.append("CAN_NODE_MASK, CAN_REPLY_BIT, CAN_CODE_SHIFT = 15, 16, 5")
+    lines.append("CAN_CODES = {")
+    for cmd in doc["commands"]:
+        if cmd["can_code"]:
+            lines.append(f"    CmdId.{cmd['id_name']}: {cmd['can_code']},")
+    lines.append("}")
     lines.append("")
     lines.extend([
         "class ProtocolField:",
@@ -168,6 +174,15 @@ def _render_c_headers(types, params, obs, doc):
         lines += _c_enum(enum["enum_name"], [(item["id_name"], item["id"], item.get("comment", ""))
                                                 for item in enum["items"]])
     outputs["cmd_list.h"] = _c_header("PROTO_CMD_LIST_H", lines)
+    lines = ['#include "cmd_list.h"', '', 'enum { CAN_NODE_MASK = 15, CAN_REPLY_BIT = 16, CAN_CODE_SHIFT = 5 };', '']
+    for function, key, value in (("can_command", "can_code", "id_name"),
+                                 ("can_code", "id_name", "can_code")):
+        lines += [f"static inline unsigned {function}(unsigned input)", "{", "    switch (input) {"]
+        for cmd in doc["commands"]:
+            if cmd["can_code"]:
+                lines.append(f"    case {cmd[key]}: return {cmd[value]};")
+        lines += ["    default: return 0;", "    }", "}", ""]
+    outputs["can_id.h"] = _c_header("PROTO_CAN_ID_H", lines)
     for filename, data, prefix, pointers in (
         ("parameter_list.h", params, "PARAM", False),
         ("data_list.h", obs, "DATA", True),

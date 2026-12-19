@@ -43,6 +43,7 @@ add_library(motor_drive STATIC
         motor/common/pll.c
         motor/control/mc_controller.c
         motor/control/mc_motion.c
+        motor/control/mc_ripple.c
         motor/control/mc_pwm.c
         motor/core/mc_config.c
         motor/sensor/mc_sensor.c

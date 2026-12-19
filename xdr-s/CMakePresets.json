@@ -18,6 +18,13 @@
             }
         },
         {
+            "name": "Production",
+            "inherits": "Release",
+            "cacheVariables": {
+                "XDR_PRODUCTION": "ON"
+            }
+        },
+        {
             "name": "Release",
             "inherits": "default",
             "cacheVariables": {
@@ -29,6 +36,10 @@
         {
             "name": "Debug",
             "configurePreset": "Debug"
+        },
+        {
+            "name": "Production",
+            "configurePreset": "Production"
         },
         {
             "name": "Release",

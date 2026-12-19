@@ -28,8 +28,8 @@ tCurrentFrame bsp_adc_take_current(void);
 #define VBUS_CH 0 // PB0 / ADC3_IN12，规则序列第 1 项
 #define TEMP_CH 1 // PB1 / ADC3_IN1，规则序列第 2 项
 
-#if XDR_PSIF_BENCH
-void bsp_adc_psif_vdc_irq(void);
+void bsp_adc_vt_irq(void);
+#if XDR_PSIF_LIVE
 bool bsp_adc_psif_vdc(float *vdc, uint32_t *dwt);
 #endif
 

@@ -22,7 +22,7 @@ class Pidx:
     PARAM_MOTOR_LD = 6  # d轴电感(Ld)
     PARAM_MOTOR_LQ = 7  # q轴电感(Lq)
     PARAM_MOTOR_PSIF = 8  # 永磁体磁链(λ)
-    PARAM_MOTOR_KE = 9  # 反电动势常数(Ke)
+    PARAM_MOTOR_KE = 9  # 转矩常数(Kt)
     PARAM_MOTOR_J = 10  # 转动惯量(J)
     PARAM_MOTOR_B = 11  # 粘滞摩擦系数(B)
     PARAM_CLBW_COEF = 12  # 电流环带宽系数
@@ -133,8 +133,14 @@ class Didx:
     DATA_SLOT_POSITION_US = 48  # 位置时隙最大耗时
     DATA_SLOT_VELOCITY_US = 49  # 速度时隙最大耗时
     DATA_SLOT_FAST_US = 50  # 纯快环时隙最大耗时
-    NUM_OF_DATA = 51  # DATA总数
-DATA_NUM = 51
+    DATA_CAN_BUS_OFF = 51  # CAN Bus-Off 次数
+    DATA_CAN_TX_DROP = 52  # CAN 发送入队失败次数
+    DATA_CAN_TX_CANCEL = 53  # CAN 发送取消请求次数
+    DATA_CAN_RX_LOST = 54  # CAN 硬件接收溢出事件
+    DATA_CAN_RX_FULL = 55  # CAN 软件队列满丢帧数
+    DATA_CAN_TIMEOUT = 56  # CAN 控制超时释放次数
+    NUM_OF_DATA = 57  # DATA总数
+DATA_NUM = 57
 
 class CmdId:
     CMD_CONNECT = 240  # 设置连接状态并返回应用版本和支持的硬件版本范围
@@ -148,12 +154,14 @@ class CmdId:
     CMD_PID_TUNNING = 229  # PID参数校准
     CMD_MIT_TUNNING = 230  # MIT参数校准
     CMD_RL_DIAGNOSTIC = 231  # RL 频域诊断，只返回结果，不应用参数
+    CMD_SPEED_RIPPLE = 232  # USB 速度补偿 RAM，0 查询 1 装载并关闭 2 开启 3 关闭，未用槽全部填零
     CMD_PARAM_RELOAD = 196  # 参数重置；特殊 ID 见 parameter.yaml
     CMD_PARAM_WRITE = 197  # 参数写入；特殊 ID 见 parameter.yaml，特殊 ID 不携带 value
     CMD_PARAM_READ = 198  # 参数读取
     CMD_PARAM_SAVE = 199  # 参数保存
     CMD_DATA_ASK = 200  # 观测数据查询；回复解码需要请求的 id 上下文
-    CMD_DATA_STREAM_SET = 201  # 示波数据流订阅，XDr-S 最多 3 路，ids 后可追加 0xA1 请求带序号和时间的上报
+    CMD_CAN_STATUS = 204  # CAN 单帧状态，只读。各有符号字段最小编码表示无效
+    CMD_DATA_STREAM_SET = 201  # 示波数据流订阅，XDr-S 最多 3 路，ids 后追加 0xA1 请求带序号和时间的上报，USB 可追加 0xA2 请求每包两个独立采样点
     CMD_CTRL_CONFIG = 176  # 控制模式配置；首字节取自 obsdata 的 eMotorState，普通分支共 2 字节，MIT 分支共 8 字节
     CMD_OPENLOOP_CTRL = 177  # 开环控制；角度/速度模式由 CMD_CTRL_CONFIG 配置
     CMD_CUR_TAU_CTRL = 179  # 电流/力矩控制；电流/力矩模式由 CMD_CTRL_CONFIG 配置
@@ -164,7 +172,7 @@ class CmdId:
     CMD_SET_ZERO_POS = 189  # 设置零点
     CMD_SET_LIMIT_POS = 190  # 以当前位置设置极限位置
     CMD_ASK_DEVICE_MESSAGE = 168  # 查询设备信息
-    CMD_DATA_STREAM = 202  # 示波数据流主动上报；0xA1 扩展订阅在 values 后追加小端 u32 序号及 u32 发送调度毫秒计数
+    CMD_DATA_STREAM = 202  # 示波数据流主动上报；0xA1 扩展订阅在 values 后追加小端 u32 序号及 u32 发送调度毫秒计数；USB 0xA2 串联两条完整 0xA1 记录，标称间隔 500 µs，每点独立计序
     CMD_FAULT_LOG = 203  # 首次故障锁存时上报现场文本
 
 class eUartFrame:
@@ -264,6 +272,7 @@ CanRate = eCanRate
 class eCanMode:
     CAN_SILENCE = 0  # 静默模式
     CAN_ANSWER = 1  # 响应模式
+    CAN_STATUS_REPLY = 2  # 状态反馈模式
 
 CanMode = eCanMode
 
@@ -297,11 +306,29 @@ class eFault:
     FAULT_BUSCOM_RUN = 17  # 总线通讯异常
     FAULT_OBS_RUN = 18  # 观测器运行异常
     FAULT_CURRENT_SAMPLE = 19  # 电流采样异常
+    FAULT_VT_SAMPLE = 20  # 母线电压或温度采样异常
+    FAULT_PARAM_STORAGE = 21  # 参数存储异常，请核对后保存并重启
 
 Fault = eFault
 
 eCmdId = CmdId
 FbId = FeedBack
+CAN_NODE_MASK, CAN_REPLY_BIT, CAN_CODE_SHIFT = 15, 16, 5
+CAN_CODES = {
+    CmdId.CMD_CORE_NRST: 8,
+    CmdId.CMD_SYSTEM_RESET: 12,
+    CmdId.CMD_PARAM_READ: 10,
+    CmdId.CMD_DATA_ASK: 11,
+    CmdId.CMD_CAN_STATUS: 13,
+    CmdId.CMD_CTRL_CONFIG: 2,
+    CmdId.CMD_OPENLOOP_CTRL: 7,
+    CmdId.CMD_CUR_TAU_CTRL: 4,
+    CmdId.CMD_PID_VEL_CTRL: 5,
+    CmdId.CMD_PID_POS_CTRL: 6,
+    CmdId.CMD_MIT_CTRL: 3,
+    CmdId.CMD_DISABLE: 1,
+    CmdId.CMD_SET_ZERO_POS: 9,
+}
 
 class ProtocolField:
     __slots__ = ('id', 'id_name', 'field', 'name', 'unit', 'val_type', 'default', 'options')
@@ -321,7 +348,7 @@ PARAMETERS = {
     6: ProtocolField(6, 'PARAM_MOTOR_LD', 'motor_ld', 'd轴电感(Ld)', 'H', 'FLD_F32', 4e-06, None),
     7: ProtocolField(7, 'PARAM_MOTOR_LQ', 'motor_lq', 'q轴电感(Lq)', 'H', 'FLD_F32', 4e-06, None),
     8: ProtocolField(8, 'PARAM_MOTOR_PSIF', 'motor_psif', '永磁体磁链(λ)', 'Wb', 'FLD_F32', 0.0, None),
-    9: ProtocolField(9, 'PARAM_MOTOR_KE', 'motor_ke', '反电动势常数(Ke)', 'V/(rad/s)', 'FLD_F32', 0.0, None),
+    9: ProtocolField(9, 'PARAM_MOTOR_KE', 'motor_ke', '转矩常数(Kt)', 'N·m/A', 'FLD_F32', 0.0, None),
     10: ProtocolField(10, 'PARAM_MOTOR_J', 'motor_j', '转动惯量(J)', 'kg·m²', 'FLD_F32', 0.0, None),
     11: ProtocolField(11, 'PARAM_MOTOR_B', 'motor_b', '粘滞摩擦系数(B)', 'N·m·s/rad', 'FLD_F32', 0.0, None),
     12: ProtocolField(12, 'PARAM_CLBW_COEF', 'clbw_coef', '电流环带宽系数', '0~1', 'FLD_F32', 0.5, None),
@@ -372,7 +399,7 @@ PARAMETERS = {
     68: ProtocolField(68, 'PARAM_OVERTEMP_THRESHOLD', 'overtemp_threshold', '过温阈值', '℃', 'FLD_F32', 80, None),
     71: ProtocolField(71, 'PARAM_CAN_RATE', 'can_rate', 'CAN速率', '', 'FLD_U8', 0, [('1Mbps', 0), ('500Kbps', 1)]),
     72: ProtocolField(72, 'PARAM_CAN_ID', 'can_id', 'CAN ID', '', 'FLD_U32', 1, None),
-    73: ProtocolField(73, 'PARAM_CAN_MODE', 'can_mode', 'CAN模式', '', 'FLD_U8', 0, [('静默模式', 0), ('响应模式', 1)]),
+    73: ProtocolField(73, 'PARAM_CAN_MODE', 'can_mode', 'CAN模式', '', 'FLD_U8', 0, [('静默模式', 0), ('响应模式', 1), ('状态反馈模式', 2)]),
     74: ProtocolField(74, 'PARAM_FW_DUTY_THRESHOLD', 'fw_duty_threshold', '弱磁触发阈值', '0~1', 'FLD_F32', 0.95, None),
     75: ProtocolField(75, 'PARAM_FW_CURRENT_RATIO', 'fw_current_ratio', '弱磁电流上限比例', '0~1', 'FLD_F32', 1.0, None),
     76: ProtocolField(76, 'PARAM_CURRENT_FEEDFORWARD', 'current_feedforward', '电流环前馈', '', 'FLD_U8', 0, [('关闭', 0), ('电感解耦', 1), ('电感解耦和反电势', 2)]),
@@ -398,7 +425,7 @@ OBSDATA = {
     15: ProtocolField(15, 'DATA_POSITION', 'position', '位置', 'rad', 'FLD_F32', 0.0, None),
     16: ProtocolField(16, 'DATA_POSITION_REF', 'position_ref', '位置参考', 'rad', 'FLD_F32', 0.0, None),
     17: ProtocolField(17, 'DATA_MOTOR_STATE', 'motor_state', '电机状态', '', 'FLD_U8', 0, [('释放', 0), ('启动中', 1), ('开环模式', 2), ('电流模式', 3), ('速度模式', 4), ('位置模式', 5), ('MIT模式', 6)]),
-    18: ProtocolField(18, 'DATA_FAULT', 'fault', '故障', '', 'FLD_U8', 0, [('NONE', 0), ('电机堵转', 9), ('过电压', 11), ('低电压', 12), ('过电流', 13), ('过温', 14), ('超速', 15), ('位置超限', 16), ('总线通讯异常', 17), ('观测器运行异常', 18), ('电流采样异常', 19)]),
+    18: ProtocolField(18, 'DATA_FAULT', 'fault', '故障', '', 'FLD_U8', 0, [('NONE', 0), ('电机堵转', 9), ('过电压', 11), ('低电压', 12), ('过电流', 13), ('过温', 14), ('超速', 15), ('位置超限', 16), ('总线通讯异常', 17), ('观测器运行异常', 18), ('电流采样异常', 19), ('母线电压或温度采样异常', 20), ('参数存储异常，请核对后保存并重启', 21)]),
     19: ProtocolField(19, 'DATA_VBUS', 'vbus', '母线电压', 'V', 'FLD_F32', 0.0, None),
     20: ProtocolField(20, 'DATA_DRIVER_TEMP', 'driver_temp', '驱动温度', '°C', 'FLD_F32', 0.0, None),
     21: ProtocolField(21, 'DATA_THETA_ELEC_REF', 'theta_elec_ref', '开环指令电角度', 'rad', 'FLD_F32', 0.0, None),
@@ -431,6 +458,12 @@ OBSDATA = {
     48: ProtocolField(48, 'DATA_SLOT_POSITION_US', 'slot_position_us', '位置时隙最大耗时', 'us', 'FLD_F32', 0.0, None),
     49: ProtocolField(49, 'DATA_SLOT_VELOCITY_US', 'slot_velocity_us', '速度时隙最大耗时', 'us', 'FLD_F32', 0.0, None),
     50: ProtocolField(50, 'DATA_SLOT_FAST_US', 'slot_fast_us', '纯快环时隙最大耗时', 'us', 'FLD_F32', 0.0, None),
+    51: ProtocolField(51, 'DATA_CAN_BUS_OFF', 'can_bus_off', 'CAN Bus-Off 次数', '', 'FLD_F32', 0.0, None),
+    52: ProtocolField(52, 'DATA_CAN_TX_DROP', 'can_tx_drop', 'CAN 发送入队失败次数', '', 'FLD_F32', 0.0, None),
+    53: ProtocolField(53, 'DATA_CAN_TX_CANCEL', 'can_tx_cancel', 'CAN 发送取消请求次数', '', 'FLD_F32', 0.0, None),
+    54: ProtocolField(54, 'DATA_CAN_RX_LOST', 'can_rx_lost', 'CAN 硬件接收溢出事件', '', 'FLD_F32', 0.0, None),
+    55: ProtocolField(55, 'DATA_CAN_RX_FULL', 'can_rx_full', 'CAN 软件队列满丢帧数', '', 'FLD_F32', 0.0, None),
+    56: ProtocolField(56, 'DATA_CAN_TIMEOUT', 'can_timeout', 'CAN 控制超时释放次数', '', 'FLD_F32', 0.0, None),
 }
 OBS_BY_NAME = {field.id_name: field for field in OBSDATA.values()}
 

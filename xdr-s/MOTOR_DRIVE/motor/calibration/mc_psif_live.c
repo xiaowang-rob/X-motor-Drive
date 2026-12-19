@@ -1,13 +1,75 @@
 #include "mc_psif_live.h"
 
-static const float targets[] = {75, 150, 225, 300};
+tPsifLiveConfig psif_live_config(const tParameter *p, uint32_t clock_hz, int direction,
+                                 float min_vdc, float max_vdc, float max_current) {
+    return (tPsifLiveConfig) {
+        .measurement = {
+            .rs=p->motor_rs, .ld=p->motor_ld, .lq=p->motor_lq,
+            .max_id=.12f, .max_diq_dt=8.f,
+            .max_vdc_age=clock_hz/160U,
+            .max_angle_age=clock_hz/1000U,
+        },
+        .dwt_hz=clock_hz, .current_limit=max_current,
+        .overspeed_e=375.f, .min_vdc=min_vdc, .max_vdc=max_vdc,
+        .pole_pairs=p->motor_polepairs, .stage_timeout_ms=8000U,
+        .direction=(int8_t)direction,
+    };
+}
 
-static float clip(float v, float lo, float hi) {
-    return fminf(hi, fmaxf(lo, v));
+#if defined(XDR_PSIF_MID_SPEED)
+static volatile tPsifPoint flux_points[12];
+
+// Bench thresholds: residual relative to fitted rise, plus a curvature guard.
+bool psif_fit_triplet(tPsifReplay *r, const volatile tPsifPoint points[9]) {
+    tLS1D fit = {0};
+    const float max_relative_rms = .015f, max_slope_gap = .12f;
+    float first_x = 0, prev_x = 0, prev_y = 0, prev_k = 0;
+    for (unsigned start = 0; start < 9; start += 3) {
+        float x = 0, y = 0;
+        for (unsigned i = start; i < start + 3; ++i) {
+            float w = points[i].omega, v = points[i].voltage;
+            if (!tune_positive(w) || !isfinite(v)) return false;
+            ls1d_accum(&fit, w, v);
+            x += w;
+            y += v;
+        }
+        if (!start) first_x = x;
+        else {
+            if (x <= prev_x) return false;
+            float k = (y - prev_y) / (x - prev_x);
+            if (!tune_positive(k) || (start == 6 &&
+                fabsf(k - prev_k) > max_slope_gap * .5f * (k + prev_k))) return false;
+            prev_k = k;
+        }
+        prev_x = x;
+        prev_y = y;
+    }
+    // ls1d_fit requires ten samples. This diagnostic has exactly nine.
+    if (!tune_positive(fit.sxx) || !isfinite(fit.syy)) return false;
+    float psi = fit.sxy / fit.sxx;
+    float b = fit.mean_y - psi * fit.mean_x;
+    float mse = (fit.syy - psi * fit.sxy) / fit.n;
+    if (!tune_positive(psi) || psi > 1.f || !isfinite(b) ||
+        !isfinite(mse) || mse > .0025f) return false;
+    // Stage x values are sums of three turns.
+    float max_rms = max_relative_rms * psi * (prev_x - first_x) / 3.f;
+    if (mse > max_rms * max_rms) return false;
+    r->fit = fit;
+    r->psi_wb = psi;
+    r->intercept_v = b;
+    r->mse_v2 = fmaxf(0.f, mse);
+    return true;
+}
+#elif XDR_PSIF_BENCH
+// Signed-normalized speed and corrected q voltage for independent fit checks.
+static volatile struct { float omega, voltage; } flux_points[12];
+#endif
+
+float psif_target_e(const tPsifLive *c) {
+    return c->state == PSIF_LIVE_RUNNING ? c->cfg.direction * psif_stage_target_e(c->cfg.speed_sweep, c->stage) : 0.f;
 }
 
 static ePsifLiveState stop(tPsifLive *c, ePsifLiveState state) {
-    c->iq_request = 0;
     c->state = state;
     return state;
 }
@@ -15,13 +77,13 @@ static ePsifLiveState stop(tPsifLive *c, ePsifLiveState state) {
 void psif_live_init(tPsifLive *c, const tPsifLiveConfig *cfg) {
     *c = (tPsifLive){.cfg = *cfg};
     psif_replay_reset(&c->replay, cfg->direction);
+    c->stage_start = c->replay;
     if (c->replay.status != PSIF_REPLAY_WAIT || cfg->dwt_hz < 1000000U ||
         cfg->dwt_hz % 1000000U || cfg->stage_timeout_ms < 1000U ||
-        !tune_positive(cfg->current_limit) || !tune_positive(cfg->iq_max) ||
-        cfg->iq_max > cfg->current_limit || !isfinite(cfg->overspeed_e) ||
-        cfg->overspeed_e <= 315 || !tune_positive(cfg->min_vdc) ||
+        !tune_positive(cfg->current_limit) || !isfinite(cfg->overspeed_e) ||
+        cfg->overspeed_e <= 1.05f * psif_stage_target_e(cfg->speed_sweep, 3U) || !tune_positive(cfg->min_vdc) ||
         !isfinite(cfg->max_vdc) || cfg->max_vdc <= cfg->min_vdc ||
-        !tune_positive(cfg->max_acceleration))
+        !cfg->pole_pairs)
         stop(c, PSIF_LIVE_CONFIG);
 }
 
@@ -31,8 +93,9 @@ void psif_live_abort(tPsifLive *c) {
 }
 
 static void clear_window(tPsifLive *c) {
-    c->window_us = c->count = 0;
-    c->mean_speed = c->mean_q = 0;
+    c->count = 0;
+    c->mean_speed = c->travel = c->seconds = 0.f;
+    c->volt_seconds = c->abs_id_seconds = 0.f;
 }
 
 ePsifLiveState psif_live_update(tPsifLive *c, const tPsifSample *s,
@@ -46,127 +109,118 @@ ePsifLiveState psif_live_update(tPsifLive *c, const tPsifSample *s,
         return stop(c, PSIF_LIVE_PROTECTION);
 
     float q;
-    ePsifSampleStatus sample = psif_sample_evaluate(&c->cfg.measurement, s, &q);
-    if (sample != PSIF_SAMPLE_VALID && sample != PSIF_SAMPLE_UNSTEADY)
+    ePsifSampleStatus sample = psif_sample_voltage(&c->cfg.measurement, s, &q);
+    if (sample != PSIF_SAMPLE_VALID || !isfinite(s->mechanical_angle))
         return stop(c, PSIF_LIVE_FEEDBACK);
     if (!c->seeded) {
         c->seeded = true;
         c->last_dwt = s->current_dwt;
         c->last_frame = s->current_frame;
-        c->last_speed = c->cfg.direction * s->electrical_speed;
         return c->state;
     }
 
-    uint32_t dt_us = (s->current_dwt - c->last_dwt) / (c->cfg.dwt_hz / 1000000U);
-    if (dt_us < 900U || dt_us > 1100U || s->current_frame == c->last_frame)
+    uint32_t cycles = s->current_dwt - c->last_dwt;
+    uint32_t per_us = c->cfg.dwt_hz / 1000000U;
+    uint32_t dt_us = (cycles + per_us/2U) / per_us;
+    if (dt_us < 900U || dt_us > 1100U || s->current_frame - c->last_frame != 20U)
         return stop(c, PSIF_LIVE_FEEDBACK);
     c->last_frame = s->current_frame;
     c->last_dwt = s->current_dwt;
-    c->elapsed_us += dt_us;
     c->stage_us += dt_us;
     if (c->stage_us >= (uint32_t)c->cfg.stage_timeout_ms * 1000U)
         return stop(c, PSIF_LIVE_TIMEOUT);
 
     float speed = c->cfg.direction * s->electrical_speed;
-    float target = targets[c->stage];
-    c->acceleration += .025f * ((speed - c->last_speed)*(1000000.f / (float)dt_us) - c->acceleration);
-    c->last_speed = speed;
-    /* Speed PI uses electrical rad/s and is limited independently of the
-     * motor's rated current. Ramp the reference at each measuring point. */
-    const float dt = (float)dt_us * .000001f;
-    c->speed_reference = fminf(target, c->speed_reference + 180.f * dt);
-    const float error = c->speed_reference - speed;
-    const float lower = -fminf(.3f * c->cfg.iq_max, 1.f);
-    float previous_command = c->cfg.direction * c->iq_request;
-    if (!c->started_moving && speed > 5.f) {
-        c->started_moving = true;
-        if (previous_command > .25f) {
+    float target = psif_stage_target_e(c->cfg.speed_sweep, c->stage);
+    if (speed < -20.f)
+        return stop(c, PSIF_LIVE_PROTECTION);
 
-            c->release_us = 15000U;
-            c->hold_iq = 0.f;
+    // Diagnostic sweep only. Require tracking over the last two seconds
+    // before advancing. No flux fit or parameter changes on this path.
+    if (c->cfg.speed_sweep) {
+        if (c->stage_us > 2000000U)
+            c->mean_speed += (speed - c->mean_speed) / (float)++c->count;
+        if (c->stage_us >= 4000000U) {
+            if (!c->count || fabsf(c->mean_speed - target) > .15f * target)
+                return stop(c, PSIF_LIVE_FEEDBACK);
+            if (c->stage == 3U)
+                return stop(c, PSIF_LIVE_SWEEP_DONE);
+            ++c->stage;
+            c->stage_us = 0;
+            clear_window(c);
+        }
+        return c->state;
+    }
+
+    // Skip acceleration, then split the crossing sample at one full mechanical turn.
+    float delta = s->mechanical_angle - c->last_angle;
+    const float half = 3.14159265f, turn = 2.f * half;
+    if (delta > half) delta -= turn;
+    if (delta < -half) delta += turn;
+    delta *= c->cfg.direction;
+    const float q0 = c->last_q, i0 = c->last_iq, d0 = c->last_abs_id;
+    c->last_angle = s->mechanical_angle;
+    c->last_q = q;
+    c->last_iq = s->iq;
+    c->last_abs_id = fabsf(s->id);
+    if (c->stage_us < 1500000U) {
+        c->iq_start = s->iq;
+        return c->state;
+    }
+    const float dt = (float)cycles / c->cfg.dwt_hz;
+    if (fabsf(delta) * c->cfg.pole_pairs > 2.f * c->cfg.overspeed_e * dt)
+        return stop(c, PSIF_LIVE_FEEDBACK);
+    bool crossing = c->travel + delta >= turn && delta > 0.f;
+    float fraction = crossing ? fminf(1.f, (turn - c->travel) / delta) : 1.f;
+    float q1 = q0 + fraction * (q - q0);
+    float d1 = d0 + fraction * (c->last_abs_id - d0);
+    c->seconds += dt * fraction;
+    c->volt_seconds += .5f * (q0 + q1) * dt * fraction;
+    c->abs_id_seconds += .5f * (d0 + d1) * dt * fraction;
+    c->travel += delta;
+    if (!crossing)
+        return c->state;
+
+    float iq_end = i0 + fraction * (s->iq - i0);
+    float omega = turn * c->cfg.pole_pairs / c->seconds;
+    float voltage = (c->volt_seconds - c->cfg.measurement.lq * (iq_end - c->iq_start))
+                    * c->cfg.direction / c->seconds;
+    if (fabsf(omega - target) > .05f * target ||
+        c->abs_id_seconds > c->cfg.measurement.max_id * c->seconds) {
+        c->replay = c->stage_start;
+        c->windows = 0;
+    } else {
+#if XDR_PSIF_BENCH || defined(XDR_PSIF_MID_SPEED)
+        flux_points[c->replay.count].omega = omega;
+        flux_points[c->replay.count].voltage = voltage;
+#endif
+#if defined(XDR_PSIF_MID_SPEED)
+        unsigned n = ++c->replay.count;
+        if (n == 9U || n == 12U) {
+            if (psif_fit_triplet(&c->replay, &flux_points[n - 9U]))
+                c->replay.status = PSIF_REPLAY_CANDIDATE;
+            else if (n == 12U)
+                c->replay.status = PSIF_REPLAY_FIT;
+        }
+#else
+        psif_fit_add(&c->replay, omega, voltage);
+#endif
+        if (c->replay.status == PSIF_REPLAY_CANDIDATE)
+            return stop(c, PSIF_LIVE_CANDIDATE);
+        if (c->replay.status != PSIF_REPLAY_WAIT)
+            return stop(c, PSIF_LIVE_FIT);
+        if (++c->windows == 3U) {
+            c->stage_start = c->replay;
+            ++c->stage;
+            c->stage_us = c->windows = 0;
+            clear_window(c);
+            return c->state;
         }
     }
-    const float down_rate = c->release_us ? 220.f + 950.f*fmaxf(0.f, previous_command - 1.5f) : 80.f;
-    float wanted;
-    if (c->release_us) {
-        wanted = speed + .003f*fmaxf(0.f, c->acceleration) > target
-               ? 0.f : fminf(.25f*c->cfg.iq_max,.25f);
-        c->release_us -= c->release_us > dt_us ? dt_us : c->release_us;
-        if (!c->release_us)
-            c->hold_iq = fminf(previous_command, .06f);
-    } else {
-        const float kp = .003f;
-        const float ki = .025f;
-        const float up_rate = c->started_moving ? 6.f : .75f;
-        const float hi = fminf(c->cfg.iq_max, previous_command + up_rate*dt);
-        const float lo = fmaxf(lower, previous_command - down_rate*dt);
-        const float travel = kp * error;
-        const float trial = clip(c->hold_iq + ki*dt*error, lower, c->cfg.iq_max);
-        const float unsaturated = travel + trial;
-        if (!((unsaturated > hi && error > 0.f) || (unsaturated < lo && error < 0.f)))
-            c->hold_iq = trial;
-        else if (unsaturated > hi && error > 0.f)
-            c->hold_iq = fmaxf(c->hold_iq, hi - travel);
-        wanted = clip(travel + c->hold_iq, lo, hi);
-        /* While stationary the proportional term can be smaller than breakaway
-         * torque; once the slew limit is free the integral is allowed to build. */
-    }
-    const float command = clip(previous_command + clip(wanted-previous_command, -down_rate*dt, 6.f*dt),
-                               lower, c->cfg.iq_max);
-    c->iq_request = c->cfg.direction * command;
-
-    bool steady = sample == PSIF_SAMPLE_VALID && fabsf(speed-target) <= .05f*target &&
-                  fabsf(c->acceleration) <= c->cfg.max_acceleration;
-    if (!steady) {
-        c->stable_us = 0;
-        clear_window(c);
-        /* The previous completed windows cannot survive a broken chain. */
-        if (c->windows)
-            return stop(c, PSIF_LIVE_FEEDBACK);
-        return c->state;
-    }
-    if (c->stable_us < 100000U) {
-        c->stable_us += dt_us;
-        return c->state;
-    }
-    c->window_us += dt_us;
-    c->count++;
-    c->mean_speed += (s->electrical_speed-c->mean_speed) / (float)c->count;
-    c->mean_q += (q-c->mean_q) / (float)c->count;
-    if (c->window_us < 200000U)
-        return c->state;
-
-    psif_replay_window(&c->replay, c->stage+1U, ++c->windows, c->chain,
-                       c->elapsed_us, true, c->mean_speed, c->mean_q);
-    clear_window(c);
-    if (c->replay.status == PSIF_REPLAY_CANDIDATE)
-        return stop(c, PSIF_LIVE_CANDIDATE);
-    if (c->replay.status != PSIF_REPLAY_WAIT)
-        return stop(c, PSIF_LIVE_FIT);
-    if (c->windows == 3U) {
-        c->stage++;
-        c->chain++;
-        c->windows = 0;
-        c->stage_us = c->stable_us = 0;
-    }
+    c->travel -= turn;
+    c->seconds = dt * (1.f - fraction);
+    c->volt_seconds = .5f * (q1 + q) * c->seconds;
+    c->abs_id_seconds = .5f * (d1 + c->last_abs_id) * c->seconds;
+    c->iq_start = iq_end;
     return c->state;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

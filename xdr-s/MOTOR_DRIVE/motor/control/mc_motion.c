@@ -27,6 +27,9 @@ void motion_begin(tMcMotion *s, const tCmdCfg *cfg, const tParameter *p,
         .pwm_dt = timing->dt,
         .phase = r->theta_e
     };
+    if (cfg->mode == MOTOR_SPEED_MODE && cfg->acceleration_cap > 0.f &&
+        (!s->accel_step || s->accel_step > cfg->acceleration_cap * dt))
+        s->accel_step = cfg->acceleration_cap * dt;
 }
 
 void motion_accept(tMcMotion *s, const tCmdValue *c, const tParameter *p) {
@@ -43,7 +46,7 @@ void motion_accept(tMcMotion *s, const tCmdValue *c, const tParameter *p) {
     case MOTOR_CURRENT_MODE: {
         float iq = c->value.current;
         if (s->cfg.config.torque_control)
-            iq /= p->motor_ke;
+            iq /= mc_torque_constant(p);
         s->ref.iq = MATH_CLAMP(iq, -p->motor_rated_current, p->motor_rated_current);
         break;
     }
@@ -66,13 +69,24 @@ void motion_accept(tMcMotion *s, const tCmdValue *c, const tParameter *p) {
     }
 }
 
-static float ramp(const tMcMotion *s, float target) {
+static float ramp(tMcMotion *s, float target) {
     float speed = s->ref.vel;
     if ((speed > 0 && target < 0) || (speed < 0 && target > 0))
         target = 0;
     float step = fabsf(target) > fabsf(speed) ? s->accel_step : s->decel_step;
     float delta = target - speed;
-    return step <= 0 || fabsf(delta) <= step ? target : speed + copysignf(step, delta);
+    if (step <= 0 || fabsf(delta) <= step) {
+        s->speed_residual = 0;
+        return target;
+    }
+    float increment = copysignf(step, delta);
+    if (s->cfg.mode != MOTOR_SPEED_MODE)
+        return speed + increment;
+    // Preserve sub-ULP increments across repeated commands at high speed.
+    increment += s->speed_residual;
+    float next = speed + increment;
+    s->speed_residual = next == target ? 0 : increment - (next - speed);
+    return next;
 }
 
 void motion_step(tMcMotion *s) {

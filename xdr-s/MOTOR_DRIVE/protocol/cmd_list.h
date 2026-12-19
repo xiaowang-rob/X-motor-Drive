@@ -15,12 +15,14 @@ typedef enum
     CMD_PID_TUNNING = 0xE5, /* PID参数校准 */
     CMD_MIT_TUNNING = 0xE6, /* MIT参数校准 */
     CMD_RL_DIAGNOSTIC = 0xE7, /* RL 频域诊断，只返回结果，不应用参数 */
+    CMD_SPEED_RIPPLE = 0xE8, /* USB 速度补偿 RAM，0 查询 1 装载并关闭 2 开启 3 关闭，未用槽全部填零 */
     CMD_PARAM_RELOAD = 0xC4, /* 参数重置；特殊 ID 见 parameter.yaml */
     CMD_PARAM_WRITE = 0xC5, /* 参数写入；特殊 ID 见 parameter.yaml，特殊 ID 不携带 value */
     CMD_PARAM_READ = 0xC6, /* 参数读取 */
     CMD_PARAM_SAVE = 0xC7, /* 参数保存 */
     CMD_DATA_ASK = 0xC8, /* 观测数据查询；回复解码需要请求的 id 上下文 */
-    CMD_DATA_STREAM_SET = 0xC9, /* 示波数据流订阅，XDr-S 最多 3 路，ids 后可追加 0xA1 请求带序号和时间的上报 */
+    CMD_CAN_STATUS = 0xCC, /* CAN 单帧状态，只读。各有符号字段最小编码表示无效 */
+    CMD_DATA_STREAM_SET = 0xC9, /* 示波数据流订阅，XDr-S 最多 3 路，ids 后追加 0xA1 请求带序号和时间的上报，USB 可追加 0xA2 请求每包两个独立采样点 */
     CMD_CTRL_CONFIG = 0xB0, /* 控制模式配置；首字节取自 obsdata 的 eMotorState，普通分支共 2 字节，MIT 分支共 8 字节 */
     CMD_OPENLOOP_CTRL = 0xB1, /* 开环控制；角度/速度模式由 CMD_CTRL_CONFIG 配置 */
     CMD_CUR_TAU_CTRL = 0xB3, /* 电流/力矩控制；电流/力矩模式由 CMD_CTRL_CONFIG 配置 */
@@ -31,7 +33,7 @@ typedef enum
     CMD_SET_ZERO_POS = 0xBD, /* 设置零点 */
     CMD_SET_LIMIT_POS = 0xBE, /* 以当前位置设置极限位置 */
     CMD_ASK_DEVICE_MESSAGE = 0xA8, /* 查询设备信息 */
-    CMD_DATA_STREAM = 0xCA, /* 示波数据流主动上报；0xA1 扩展订阅在 values 后追加小端 u32 序号及 u32 发送调度毫秒计数 */
+    CMD_DATA_STREAM = 0xCA, /* 示波数据流主动上报；0xA1 扩展订阅在 values 后追加小端 u32 序号及 u32 发送调度毫秒计数；USB 0xA2 串联两条完整 0xA1 记录，标称间隔 500 µs，每点独立计序 */
     CMD_FAULT_LOG = 0xCB, /* 首次故障锁存时上报现场文本 */
 } eCmdId;
 

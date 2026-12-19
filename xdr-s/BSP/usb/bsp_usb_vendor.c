@@ -4,6 +4,7 @@
 #include "bsp_usb.h"
 #include "stm32g4xx_hal.h"
 #include "tusb.h"
+#include "device/usbd_pvt.h"
 
 #define USB_RING_SIZE 8192U
 #define USB_RING_MASK (USB_RING_SIZE - 1U)
@@ -20,8 +21,9 @@ static tUsbVendorStats stats;
 
 static uint8_t rx_ring[USB_RING_SIZE];
 static uint32_t rx_head, rx_tail, rx_last_ms;
-static uint8_t rx_payload[BSP_USB_VENDOR_MAX_PAYLOAD];
-static uint8_t tx_frame[USB_WIRE_MAX];
+// RX callbacks copy synchronously. TX runs only in the main loop and
+// tud_vendor_write copies into its own FIFO before returning.
+static uint8_t frame_buf[USB_WIRE_MAX];
 
 static uint16_t crc16_byte(uint16_t crc, uint8_t byte) {
     crc ^= (uint16_t)byte << 8;
@@ -33,6 +35,17 @@ static uint16_t crc16_byte(uint16_t crc, uint8_t byte) {
 
 static uint8_t rx_at(uint32_t offset) {
     return rx_ring[(rx_tail + offset) & USB_RING_MASK];
+}
+
+bool bsp_usb_vendor_tx_idle(void) {
+    return tud_ready() && tud_vendor_mounted() &&
+           tud_vendor_write_available() == CFG_TUD_VENDOR_TX_BUFSIZE &&
+           !usbd_edpt_busy(0, 0x81);
+}
+
+void bsp_usb_prepare_reset(void) {
+    tud_disconnect();
+    HAL_Delay(20U);
 }
 
 static bool bsp_usb_vendor_ready(void) {
@@ -51,22 +64,22 @@ static bool bsp_usb_vendor_send(void *dev, uint8_t id, const uint8_t *data,
         return false;
     }
 
-    tx_frame[0] = 0xA5U;
-    tx_frame[1] = 0x5AU;
-    tx_frame[2] = id;
-    tx_frame[3] = (uint8_t)len;
-    tx_frame[4] = (uint8_t)(len >> 8);
+    frame_buf[0] = 0xA5U;
+    frame_buf[1] = 0x5AU;
+    frame_buf[2] = id;
+    frame_buf[3] = (uint8_t)len;
+    frame_buf[4] = (uint8_t)(len >> 8);
     if (len != 0U)
-        memcpy(tx_frame + BSP_USB_VENDOR_HEADER_SIZE, data, len);
+        memcpy(frame_buf + BSP_USB_VENDOR_HEADER_SIZE, data, len);
 
     uint16_t crc = 0xFFFFU;
     for (uint16_t i = 0U; i < wire_len - 2U; ++i)
-        crc = crc16_byte(crc, tx_frame[i]);
-    tx_frame[wire_len - 2U] = (uint8_t)crc;
-    tx_frame[wire_len - 1U] = (uint8_t)(crc >> 8);
+        crc = crc16_byte(crc, frame_buf[i]);
+    frame_buf[wire_len - 2U] = (uint8_t)crc;
+    frame_buf[wire_len - 1U] = (uint8_t)(crc >> 8);
 
     /* 写入、回调和 USB 事件处理都在同一主循环上下文。 */
-    if (tud_vendor_write(tx_frame, wire_len) != wire_len) {
+    if (tud_vendor_write(frame_buf, wire_len) != wire_len) {
         ++stats.tx_submit_errors;
         return false;
     }
@@ -102,14 +115,14 @@ static void rx_parse(void) {
             ++rx_tail; /* Rescan buffered bytes; a valid magic may follow. */
             continue;
         }
-        rx_payload[0] = rx_at(2U);
+        frame_buf[0] = rx_at(2U);
         for (uint16_t i = 0U; i < len; ++i)
-            rx_payload[i + 1U] = rx_at(BSP_USB_VENDOR_HEADER_SIZE + i);
+            frame_buf[i + 1U] = rx_at(BSP_USB_VENDOR_HEADER_SIZE + i);
         rx_tail += total;
         ++stats.rx_messages;
         if (usb_vendor.rx_cb != NULL)
             usb_vendor.rx_cb(
-                usb_vendor.rx_ctx, rx_payload, (uint16_t)(len + 1U));
+                usb_vendor.rx_ctx, frame_buf, (uint16_t)(len + 1U));
         else
             ++stats.rx_no_callback;
     }

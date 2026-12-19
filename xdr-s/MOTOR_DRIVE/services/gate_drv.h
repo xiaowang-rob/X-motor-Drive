@@ -2,14 +2,10 @@
 #define __GTAE_DRV_H
 
 #include "pwm.h"
+#include "core/mc_types.h"
 #include "sample.h"
 #include "data_list.h"
 #include "parameter_list.h"
-
-typedef struct {
-    uint16_t compare[3];
-    uint8_t sector;
-} tPwmFrame;
 
 typedef struct {
     tPwmDrv pd; // pwm 驱动业务
@@ -26,8 +22,18 @@ typedef struct {
     uint8_t sector;
     uint16_t ticU, ticV, ticW;
     tPwmFrame applied, sampled;
+#if XDR_IQ_STEP && XDR_COMP_TRIAL
+    uint8_t trial_compensation;
+#endif
 
+#if XDR_STEP_FF
+    float step_ticks[3];
+    bool step_active;
+#endif
 } tGateDrv;
+#if XDR_STEP_FF
+void gd_step_prepare(tGateDrv *gd, unsigned variant, float iq, float sn, float cs);
+#endif
 
 float gd_modulation_limit(const tGateDrv *gd);
 bool gd_init(tGateDrv *gd);
@@ -40,8 +46,8 @@ bool gd_clear_fault(tGateDrv *gd);
 void PM_error_Callback(eFault fault);
 void gd_pwmenable(tGateDrv *gd, bool en);
 // phase_current 为同一控制拍的 U/V/W 相电流，NULL 禁止死区补偿。
-void gd_output(tGateDrv *gd, bool active, float Du, float Dv, float Dw,
-               const float phase_current[3]);
+tPwmFrame gd_prepare_voltage(const tGateDrv *gd, const tPwm *out, const float phase_current[3]);
+void gd_commit_pwm(tGateDrv *gd, const tPwmFrame *frame);
 bool gd_arm_current(tGateDrv *gd);
 bool gd_capture_current(tGateDrv *gd, tCurrentFrame frame);
 void gd_read_sample(const tGateDrv *gd, float is[3], float *vbus);

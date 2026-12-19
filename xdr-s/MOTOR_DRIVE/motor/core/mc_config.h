@@ -4,6 +4,11 @@
 #include "parameter_list.h"
 #include "mc_types.h"
 
+// Wire field 0x09 retains its historical name and torque-per-peak-amp value.
+static inline float mc_torque_constant(const tParameter *p) {
+    return p->motor_ke;
+}
+
 enum { MC_MEDIUM_MIN_DIV = 5, MC_PVC_DIV = 5 };
 
 /* TODO(parameter): 控制周期/分频缺少协议字段，暂由初始化时提供。 */

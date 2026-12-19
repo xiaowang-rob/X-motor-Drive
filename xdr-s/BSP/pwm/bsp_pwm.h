@@ -25,18 +25,27 @@ typedef struct {
     uint32_t control_cycles, control_start;
     uint16_t peak_delay, valley_delay, check_count;
     uint8_t switching, down, in_control, slot;
+#if XDR_IQ_STEP
+    uint8_t phase;
+#endif
 } tPwmTiming;
 extern volatile tPwmTiming pwm_timing;
+enum { PWM_STARTUP, PWM_STEADY, PWM_RELEASE };
 
 // Maxima of a single run, frozen after release. Units are core cycles.
 typedef struct {
     uint32_t ctrl, peak, valley;
     uint32_t slot[6];
     bool running;
+#if XDR_IQ_STEP
+    uint32_t phase_peak[3], phase_count[3];
+    uint32_t last_peak, error_peak, error_reason, error_phase, error_enabled;
+#endif
 } tPwmMaxima;
 extern volatile tPwmMaxima pwm_maxima;
 void pwm_timing_run(bool running);
 void bsp_pwm_irq(void);
+void pwm_suspend_updates(void);
 void pwm_register_callback(void (*control)(void), void (*valley)(void));
 
 // 驱动句柄

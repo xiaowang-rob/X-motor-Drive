@@ -39,9 +39,15 @@ void psif_replay_window(tPsifReplay *ctx, uint8_t stage, uint8_t ordinal,
         ctx->status = PSIF_REPLAY_SPEED;
         return;
     }
-    ls1d_accum(&ctx->fit, speed, ctx->direction * q_voltage_corrected);
     ctx->last_end_us = end_us;
     ctx->chain = chain;
+    psif_fit_add(ctx, speed, ctx->direction * q_voltage_corrected);
+}
+
+void psif_fit_add(tPsifReplay *ctx, float speed, float voltage) {
+    if (ctx->status != PSIF_REPLAY_WAIT)
+        return;
+    ls1d_accum(&ctx->fit, speed, voltage);
     if (++ctx->count == 12U) {
         float psi, b, mse;
         if (!ls1d_fit(&ctx->fit, &psi, &b, &mse) ||
@@ -60,4 +66,3 @@ void psif_replay_finish(tPsifReplay *ctx) {
     if (ctx->status == PSIF_REPLAY_WAIT)
         ctx->status = PSIF_REPLAY_INCOMPLETE;
 }
-

@@ -3,7 +3,48 @@
 import math
 import struct
 
+from protocol import CAN_CODE_SHIFT, CAN_CODES, CAN_NODE_MASK, CAN_REPLY_BIT
 from protocol import CmdId, Didx, FbId, OBSDATA, PARAMETERS, Pidx, eCalibrationResult, eMotorState
+
+CAN_COMMANDS = {code: cmd for cmd, code in CAN_CODES.items()}
+
+
+def pack_can_id(node, command, *, reply=False):
+    """标准帧，命令占高 6 位，bit 4 区分请求与回复。"""
+    if type(node) is not int or not 0 <= node <= CAN_NODE_MASK or command not in CAN_CODES:
+        raise ValueError("CAN 节点或命令无效")
+    return (CAN_CODES[command] << CAN_CODE_SHIFT) | (CAN_REPLY_BIT if reply else 0) | node
+
+
+def unpack_can_id(identifier):
+    if type(identifier) is not int or not 0 <= identifier <= 0x7ff:
+        raise ValueError("CAN 标准帧 ID 超出范围")
+    command = CAN_COMMANDS.get(identifier >> CAN_CODE_SHIFT)
+    if command is None:
+        raise ValueError("未分配的 CAN 命令码")
+    return identifier & CAN_NODE_MASK, command, bool(identifier & CAN_REPLY_BIT)
+
+
+def unpack_can_status(payload):
+    """返回多圈机械位置 rad、机械速度 rad/s、Iq A 和故障码。无效测量为 None。"""
+    if len(payload) != 8:
+        raise ValueError("CAN 状态回复必须为 8 字节")
+    pos = int.from_bytes(payload[:3], "little", signed=True)
+    vel, iq, fault = struct.unpack_from("<hhB", payload, 3)
+    return (None if pos == -8388608 else pos / 1000,
+            None if vel == -32768 else vel / 10,
+            None if iq == -32768 else iq / 500,
+            fault)
+
+
+def unpack_can_target_reply(payload):
+    """控制目标应答返回 (是否接受, 可选状态)。先按长度分帧，位置低字节可能等于反馈码。"""
+    if len(payload) == 8:
+        return True, unpack_can_status(payload)
+    if len(payload) == 1 and payload[0] in (FbId.FB_EXECUTE, FbId.FB_FAILURE):
+        return payload[0] == FbId.FB_EXECUTE, None
+    raise ValueError("CAN 控制目标应答无效")
+
 
 STATUS_STREAM_IDS = (
     Didx.DATA_MOTOR_STATE,
@@ -12,6 +53,8 @@ STATUS_STREAM_IDS = (
     Didx.DATA_DRIVER_TEMP,
 )
 MAX_STREAM_CHANNELS = 3
+STREAM_TIMED = bytes([0xA1])
+STREAM_PAIR = bytes([0xA2])
 
 # 参数和观测项仍使用生成的元数据，基础值的字节表示由上位机维护。
 _VALUE_FORMATS = {
@@ -286,7 +329,7 @@ def unpack_calibration_feedback(payload):
 
 
 def unpack_rl_diagnostic(payload):
-    """解析 RL 频域诊断的质量标志和 SI 单位结果。"""
+    """解析 RL 参数诊断的质量标志和 SI 单位结果。"""
     _length(payload, 26)
     failure = unpack_calibration_feedback(payload[:2])
     flags, r_status, l_status, rs, l0, residual = struct.unpack_from("<BBBfff", payload, 2)
@@ -364,15 +407,41 @@ def pack_mit_ctrl(position, velocity=0.0, torque=0.0, velocity_exp=6, torque_exp
 class StreamDecoder:
     """One decoder per acknowledged layout, owned by the read thread."""
 
-    def __init__(self, channels, timed=False):
+    def __init__(self, channels, timed=False, paired=False):
+        self.paired = paired
         self.channels = _channels(channels)
-        self.timed = timed
+        self.timed = timed or paired
         kinds = [OBSDATA[c].val_type for c in self.channels]
-        self.layout = None
+        self.layout = self.pair_layout = None
         if all(k in _VALUE_FORMATS and k != "FLD_BOOL" for k in kinds):
-            self.layout = struct.Struct("<x" + "".join(_VALUE_FORMATS[k][1:] for k in kinds))
+            fmt = "".join(_VALUE_FORMATS[k][1:] for k in kinds)
+            self.layout = struct.Struct("<x" + fmt)
+            if paired:
+                self.pair_layout = struct.Struct("<" + ("B" + fmt + "II") * 2)
         self.sequence = self.tick_ms = None
         self.missing = 0
+
+    def decode_packet(self, payload):
+        if not self.paired:
+            return (self.decode(payload),)
+        if not self.pair_layout or len(payload) != self.pair_layout.size:
+            raise ValueError("双采样包长度错误")
+        # Decode both records in one pass. Publish progress only after both validate.
+        fields = self.pair_layout.unpack(payload)
+        n = len(self.channels)
+        if fields[0] != n or fields[n+3] != n:
+            raise ValueError("示波通道数不匹配")
+        first, second = fields[1:n+1], fields[n+4:-2]
+        if not all(map(math.isfinite, first)) or not all(map(math.isfinite, second)):
+            raise ValueError("示波值非有限")
+        seq, last = fields[n+1], fields[-2]
+        gap = 0 if self.sequence is None else (seq - self.sequence - 1) & 0xFFFFFFFF
+        inner = (last - seq - 1) & 0xFFFFFFFF
+        if gap >= 0x80000000 or inner >= 0x80000000:
+            raise ValueError("示波帧重复或乱序")
+        self.missing += gap + inner
+        self.sequence, self.tick_ms = last, fields[-1]
+        return first, second
 
     def decode(self, payload):
         if not payload or payload[0] != len(self.channels):

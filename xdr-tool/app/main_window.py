@@ -1,7 +1,6 @@
-"""XDr 纯 UI 主窗口，设备业务暂不接入。"""
+"""XDr 主窗口，状态栏下方可展开全局控制面板。"""
 
-from pathlib import Path
-from PyQt5.QtGui import QIcon, QColor
+from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QWidget, QVBoxLayout
 from qfluentwidgets import (
     FluentWindow,
@@ -35,7 +34,6 @@ class MainWindow(FluentWindow):
         self._embed_status_bar()
         for page, icon, title in [
             (self.config_page, FIF.SETTING, "配置"),
-            (self.control_page, FIF.SPEED_HIGH, "控制"),
             (self.monitor_page, FIF.CHAT, "监听"),
             (self.terminal_page, FIF.COMMAND_PROMPT, "日志"),
         ]:
@@ -54,5 +52,11 @@ class MainWindow(FluentWindow):
         layout.setSpacing(24)
         self.stackedWidget.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.top_area)
+        self.top_area.attach_controls(self.control_page)
         layout.addWidget(self.stackedWidget, 1)
         self.widgetLayout.addWidget(container)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "top_area"):
+            self.top_area.fit_controls(self.height())

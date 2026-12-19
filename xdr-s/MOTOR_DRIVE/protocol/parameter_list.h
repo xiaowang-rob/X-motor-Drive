@@ -14,7 +14,7 @@ typedef enum
     PARAM_MOTOR_LD = 0x06, /* d轴电感(Ld) */
     PARAM_MOTOR_LQ = 0x07, /* q轴电感(Lq) */
     PARAM_MOTOR_PSIF = 0x08, /* 永磁体磁链(λ) */
-    PARAM_MOTOR_KE = 0x09, /* 反电动势常数(Ke) */
+    PARAM_MOTOR_KE = 0x09, /* 转矩常数(Kt) */
     PARAM_MOTOR_J = 0x0A, /* 转动惯量(J) */
     PARAM_MOTOR_B = 0x0B, /* 粘滞摩擦系数(B) */
     PARAM_CLBW_COEF = 0x0C, /* 电流环带宽系数 */
@@ -131,6 +131,7 @@ typedef enum
 {
     CAN_SILENCE = 0, /* 静默模式 */
     CAN_ANSWER = 1, /* 响应模式 */
+    CAN_STATUS_REPLY = 2, /* 状态反馈模式 */
 } eCanMode;
 
 typedef enum

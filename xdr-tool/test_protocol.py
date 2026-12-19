@@ -8,6 +8,52 @@ from protocol import CmdId, Didx, FbId, PARAMETERS, Pidx, eCalibrationResult, eM
 
 
 class ProtocolTest(unittest.TestCase):
+    def test_classic_can_identifiers(self):
+        from protocol import CAN_CODES
+        self.assertEqual(len(CAN_CODES), 13)
+        ids = set()
+        for node in range(16):
+            for command in CAN_CODES:
+                for reply in (False, True):
+                    ident = codec.pack_can_id(node, command, reply=reply)
+                    self.assertEqual(codec.unpack_can_id(ident), (node, command, reply))
+                    ids.add(ident)
+        self.assertEqual(len(ids), 416)
+        for ident in set(range(2048)) - ids:
+            with self.assertRaises(ValueError):
+                codec.unpack_can_id(ident)
+        for bad in (-1, 16, 31, 712, 2.5):
+            with self.assertRaises(ValueError):
+                codec.pack_can_id(bad, CmdId.CMD_MIT_CTRL)
+        self.assertEqual(codec.pack_can_id(1, CmdId.CMD_DISABLE), 0x021)
+        self.assertEqual(codec.pack_can_id(1, CmdId.CMD_CTRL_CONFIG), 0x041)
+        self.assertEqual(codec.pack_can_id(1, CmdId.CMD_MIT_CTRL), 0x061)
+        self.assertEqual(codec.pack_can_id(1, CmdId.CMD_MIT_CTRL, reply=True), 0x071)
+        self.assertEqual(len(codec.pack_ctrl_config_mit(1,.1)), 8)
+        self.assertEqual(len(codec.pack_mit_ctrl(1,2,3)), 8)
+
+    def test_can_target_reply(self):
+        self.assertEqual(codec.unpack_can_target_reply(bytes([0x91])), (True, None))
+        self.assertEqual(codec.unpack_can_target_reply(bytes([0x9E])), (False, None))
+        self.assertEqual(codec.unpack_can_target_reply(bytes.fromhex("9e 00 00 00 80 00 80 13")),
+                         (True, (0.158, None, None, 19)))
+        for bad in (b"", bytes(1), bytes(2), bytes(7), bytes(9)):
+            with self.assertRaises(ValueError):
+                codec.unpack_can_target_reply(bad)
+
+    def test_can_status(self):
+        self.assertEqual(codec.pack_can_id(1, CmdId.CMD_CAN_STATUS), 0x1A1)
+        self.assertEqual(codec.pack_can_id(1, CmdId.CMD_CAN_STATUS, reply=True), 0x1B1)
+        self.assertEqual(codec.unpack_can_status(bytes.fromhex("24 fa ff 19 00 a7 f9 13")),
+                         (-1.5, 2.5, -3.25, 19))
+        self.assertEqual(codec.unpack_can_status(bytes.fromhex("00 00 80 00 80 00 80 ff")),
+                         (None, None, None, 255))
+        self.assertEqual(codec.unpack_can_status(bytes.fromhex("ff ff 7f 01 80 ff 7f 00")),
+                         (8388.607, -3276.7, 65.534, 0))
+        for n in (0, 1, 7, 9):
+            with self.assertRaises(ValueError):
+                codec.unpack_can_status(bytes(n))
+
     def test_extended_heartbeat_keeps_legacy_fields(self):
         base = codec.pack_heartbeat([1, 0, 24.0, 35, 0])
         extension = struct.pack("<fff", 2.5, 0.375, 5.0)
@@ -73,6 +119,21 @@ class ProtocolTest(unittest.TestCase):
             codec.pack_stream_set(range(6))
         with self.assertRaises(ValueError):
             codec.unpack_data_stream(b"\x02\x00", channels)
+
+    def test_paired_frame_is_atomic_for_all_widths(self):
+        import struct
+        for n in range(1, 4):
+            ids = (Didx.DATA_POSITION, Didx.DATA_MOTOR_STATE, Didx.DATA_VELOCITY)[:n]
+            decoder = codec.StreamDecoder(ids, paired=True)
+            body = codec.pack_data_stream(ids, (1.25, 1, -2)[:n])
+            first = body + struct.pack("<II", 0xffffffff, 1)
+            second = body + struct.pack("<II", 0, 2)
+            for invalid in (bytes([0]) + second[1:], second[:1]+struct.pack("<f",float("nan"))+second[5:]):
+                with self.assertRaises(ValueError):
+                    decoder.decode_packet(first+invalid)
+                self.assertEqual((decoder.sequence,decoder.tick_ms,decoder.missing), (None,None,0))
+            self.assertEqual(decoder.decode_packet(first+second), ((1.25,1,-2)[:n],)*2)
+            self.assertEqual((decoder.sequence,decoder.tick_ms,decoder.missing), (0,2,0))
 
     def test_heartbeat_scale_and_mit_round_trip(self):
         heartbeat = codec.pack_heartbeat([1, 0, 48.5, 40, 41])

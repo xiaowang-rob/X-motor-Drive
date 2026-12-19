@@ -3,6 +3,14 @@
 #include "bsp_math.h"
 #include "bsp_mcu.h"
 #define ENC_CAL_DIV 20U
+#if XDR_ENC_TRACE
+// Debugger dump, little endian. Publish the magic last, after both sweeps.
+volatile struct {
+    uint32_t ready, poles, forward, backward, failure;
+    float origin, slope_f, slope_b, mse_f, mse_b, delta, offset;
+    float samples[1536][2];
+} enc_trace;
+#endif
 #include "bsp_critical.h"
 #include "enc_as5047.h"
 #include "enc_mt6816.h"
@@ -61,7 +69,7 @@ void em_loop_task(tEncManager *em) {
         em->raw_sample.referenced = false;
         return;
     }
-    float theta = MATH_ANGLE_2PI((sample.angle_rad - em->theta_offset) * em->positive_drive);
+    float theta = MATH_ANGLE_2PI(sample.angle_rad * em->positive_drive);
     uint32_t dt = bsp_elapsed_us(sample.ts_us, em->raw_sample.ts_us);
     uint32_t token = bsp_critical_enter();
     em->interval_us = em->raw_sample.referenced ? dt : 0U;
@@ -89,11 +97,9 @@ void em_read_sample(const tEncManager *em, tMcSample *out) {
 }
 
 void em_apply_calibration(tEncManager *em, const tParameter *param) {
-    em->theta_offset = param->theta_offset;
     em->positive_drive = param->positive_dir ? 1 : -1;
     if (em->raw_sample.referenced)
-        em->theta_r = MATH_ANGLE_2PI((em->raw_sample.angle_rad - em->theta_offset) *
-                                     (float)em->positive_drive);
+        em->theta_r = MATH_ANGLE_2PI(em->raw_sample.angle_rad * em->positive_drive);
 }
 
 /* 编码器模型 θe=k*(pos-pos_origin)+b，k=s*p，s=±1。
@@ -106,6 +112,9 @@ void em_apply_calibration(tEncManager *em, const tParameter *param) {
  * 要求低速同步跟随；负载/齿槽导致的滞后仍需台架检查。
  */
 void enc_cal_init(tEncCal_ctx *c, tEncCal_cfg cfg) {
+#if XDR_ENC_TRACE
+    enc_trace.ready = 0;
+#endif
     memset(c, 0, sizeof(*c));
     c->cfg = cfg;
     if (!tune_adapt_valid(&cfg.adapt) || !cfg.align_ticks ||
@@ -116,6 +125,20 @@ void enc_cal_init(tEncCal_ctx *c, tEncCal_cfg cfg) {
         c->state = TO_DATA_INVALID;
     if (c->state == TO_RUNNING)
         c->cmd.duty = 0.001f;
+}
+
+// Accumulate both possible electrical offsets until the fit establishes direction.
+void enc_cal_accum(tEncCal_ctx *c, bool reverse, float x, float y) {
+    tLS1D *ls = reverse ? &c->ls_bwd : &c->ls_fwd;
+    ls1d_accum(ls, x, y);
+    float phase = c->cfg.pole_pairs_expected * x;
+    for (unsigned neg = 0; neg < 2; ++neg) {
+        float value = neg ? y + phase : y - phase;
+        float *mean = &c->residual[reverse][neg].mean;
+        float delta = value - *mean;
+        *mean += delta / ls->n;
+        c->residual[reverse][neg].m2 += delta * (value - *mean);
+    }
 }
 
 eTuneOneState enc_cal_update(tEncCal_ctx *c, float pos, float id) {
@@ -160,9 +183,14 @@ eTuneOneState enc_cal_update(tEncCal_ctx *c, float pos, float id) {
     } else if (c->step == 1 || c->step == 3) {
         // 当前反馈配上一拍真正施加的角度，而非递增后的角度。
         if (fabsf(c->theta_e_acc - c->theta_e_raw) >= c->cfg.sample_step_e) {
-            ls1d_accum(c->step == 1 ? &c->ls_fwd : &c->ls_bwd,
-                       pos - c->pos_origin,
-                       c->theta_e_acc);
+#if XDR_ENC_TRACE
+            unsigned index = c->ls_fwd.n + c->ls_bwd.n;
+            if (index < sizeof(enc_trace.samples) / sizeof(enc_trace.samples[0])) {
+                enc_trace.samples[index][0] = pos - c->pos_origin;
+                enc_trace.samples[index][1] = c->theta_e_acc;
+            }
+#endif
+            enc_cal_accum(c, c->step == 3, pos - c->pos_origin, c->theta_e_acc);
             c->theta_e_raw = c->theta_e_acc;
         }
         if (fabsf(pos - c->pos_start) >= c->cfg.travel_pos) {
@@ -191,7 +219,7 @@ eTuneOneState enc_cal_finish(tEncCal_ctx *c) {
     float kf = c->fit.slope_fwd;
     float kb = c->fit.slope_bwd;
     float p = c->cfg.pole_pairs_expected;
-    if (!fwd_ok || !bwd_ok)
+    if (!fwd_ok || !bwd_ok || !p || !isfinite(c->pos_origin))
         c->fit.failure = ENC_CAL_FIT_SAMPLES;
     else if ((kf > 0) != (kb > 0))
         c->fit.failure = ENC_CAL_FIT_DIRECTION;
@@ -205,11 +233,13 @@ eTuneOneState enc_cal_finish(tEncCal_ctx *c) {
     }
 
     // 用相同的整数斜率比较截距，避免斜率差被误判为正反扫零偏差。
-    float k = kf > 0 ? p : -p;
-    bf = c->ls_fwd.mean_y - k * c->ls_fwd.mean_x;
-    bb = c->ls_bwd.mean_y - k * c->ls_bwd.mean_x;
+    const unsigned neg = kf < 0;
+    bf = c->residual[0][neg].mean;
+    bb = c->residual[1][neg].mean;
+    c->fit.mse_fwd = c->residual[0][neg].m2 / c->ls_fwd.n;
+    c->fit.mse_bwd = c->residual[1][neg].m2 / c->ls_bwd.n;
     c->fit.offset_delta_e = MATH_ANGLE_PI(bb - bf);
-    if (c->fit.mse_fwd > c->cfg.fit_max_mse || c->fit.mse_bwd > c->cfg.fit_max_mse)
+    if (!(c->fit.mse_fwd <= c->cfg.fit_max_mse && c->fit.mse_bwd <= c->cfg.fit_max_mse))
         c->fit.failure = ENC_CAL_FIT_RESIDUAL;
     else if (fabsf(c->fit.offset_delta_e) > 0.5f)
         c->fit.failure = ENC_CAL_FIT_OFFSET;
@@ -220,7 +250,9 @@ eTuneOneState enc_cal_finish(tEncCal_ctx *c) {
     c->out.pole_pairs = c->cfg.pole_pairs_expected;
     c->out.direction = kf > 0;
     float b = bf + 0.5f * c->fit.offset_delta_e;
-    c->out.theta_offset = MATH_ANGLE_2PI(c->pos_origin - b / k);
+    // Equivalent poles share one commutation offset in [0, 2*pi/p).
+    float phase = p * c->pos_origin - (kf > 0 ? b : -b);
+    c->out.theta_offset = MATH_ANGLE_2PI(phase) / p;
     c->state = TO_DONE;
     return c->state;
 }
@@ -332,6 +364,21 @@ bool em_cal_finished(tEncManager *em, eCalibrationResult *result) {
         return false;
     if (em->cal.fit_pending) {
         eTuneOneState state = enc_cal_finish(&em->calibration);
+#if XDR_ENC_TRACE
+        const tEncCal_ctx *c = &em->calibration;
+        enc_trace.poles = c->cfg.pole_pairs_expected;
+        enc_trace.forward = c->ls_fwd.n;
+        enc_trace.backward = c->ls_bwd.n;
+        enc_trace.failure = c->fit.failure;
+        enc_trace.origin = c->pos_origin;
+        enc_trace.slope_f = c->fit.slope_fwd;
+        enc_trace.slope_b = c->fit.slope_bwd;
+        enc_trace.mse_f = c->fit.mse_fwd;
+        enc_trace.mse_b = c->fit.mse_bwd;
+        enc_trace.delta = c->fit.offset_delta_e;
+        enc_trace.offset = c->out.theta_offset;
+        enc_trace.ready = 0x454E4301U;
+#endif
         em->cal.result = em->gate->fault != FAULT_NONE ? CAL_PROTECTION :
             state == TO_DONE ? CAL_OK :
             state == TO_DATA_IMBALANCE ? CAL_ENCODER_POLE_PAIRS : CAL_ENCODER_FIT;
@@ -346,17 +393,27 @@ bool em_cal_apply(tEncManager *em) {
     if (em->cal.active || em->cal.result != CAL_OK || cal->state != TO_DONE)
         return false;
 
-    tParameter candidate = em->motor->param;
-    candidate.theta_offset = cal->out.theta_offset;
-    candidate.positive_dir = cal->out.direction;
+    tMotorCtrl *m = em->motor;
+    if (!isfinite(cal->out.theta_offset) || !cal->out.pole_pairs ||
+        cal->out.pole_pairs != m->param.motor_polepairs)
+        return false;
+
     uint32_t token = bsp_critical_enter();
-    bool applied = em->gate->fault == FAULT_NONE && motor_config(em->motor, &candidate);
-    if (applied)
-        em_apply_calibration(em, &candidate);
+    bool applied = em->gate->fault == FAULT_NONE && !em->gate->enable &&
+                   m->mode == MOTOR_IDLE && !m->pwm.enabled;
+    if (applied) {
+        bool reversed = m->param.positive_dir != cal->out.direction;
+        m->param.theta_offset = cal->out.theta_offset;
+        m->param.positive_dir = cal->out.direction;
+        em_apply_calibration(em, &m->param);
+        m->ripple_enabled = false;
+        memset(m->ripple_slots,0,sizeof m->ripple_slots);
+        sensor_apply_encoder(&m->sensor, &m->param, reversed);
+    }
     bsp_critical_exit(token);
     if (applied) {
-        em->settings->theta_offset = candidate.theta_offset;
-        em->settings->positive_dir = candidate.positive_dir;
+        em->settings->theta_offset = cal->out.theta_offset;
+        em->settings->positive_dir = cal->out.direction;
     }
     return applied;
 }

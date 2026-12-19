@@ -9,7 +9,7 @@ typedef struct {
     tRef ref;
     float target_speed, target_pos, position_residual;
     float dt, inv_dt, speed_limit;
-    float accel_step, decel_step;
+    float accel_step, decel_step, speed_residual;
     float phase, phase_step, pwm_dt;
 } tMcMotion;
 

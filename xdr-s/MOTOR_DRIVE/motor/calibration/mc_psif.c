@@ -60,6 +60,7 @@ eTuneOneState tune_psif_update(tTune_psif_ctx *c, float uq, float iq,
             else {
                 c->out.psi_f = k;
                 c->out.ke = k * c->cfg.pole_pairs;
+                c->out.kt = 1.5f * c->out.ke;
                 c->state = TO_DONE;
             }
         } else

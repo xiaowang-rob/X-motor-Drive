@@ -2,13 +2,12 @@
 
 from pathlib import Path
 
-from PyQt5.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QSizePolicy, QFileDialog
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QSizePolicy, QFileDialog, QLayout
+from PyQt5.QtCore import Qt, pyqtSignal, QEasingCurve, QVariantAnimation
 from qfluentwidgets import (
     ComboBox,
     CaptionLabel,
     StrongBodyLabel,
-    PushButton,
     ToolButton,
     LineEdit,
     ProgressBar,
@@ -74,8 +73,8 @@ class StatusBar(QWidget):
         main.setContentsMargins(0, 0, 0, 0)
         self.card = SurfaceCard()
         content = QVBoxLayout(self.card)
-        content.setContentsMargins(16, 12, 16, 12)
-        content.setSpacing(10)
+        content.setContentsMargins(16, 9, 16, 9)
+        content.setSpacing(7)
 
         controls = QHBoxLayout()
         controls.setSpacing(8)
@@ -110,8 +109,8 @@ class StatusBar(QWidget):
 
         self.firmware_file = FirmwareFileEdit()
         controls.addWidget(self.firmware_file, 1)
-        self.flash_but = PushButton("烧录")
-        self.flash_but.setFixedHeight(32)
+        self.flash_but = ToolButton(FIF.DOWNLOAD)
+        self.flash_but.setFixedSize(32, 32)
         self.flash_but.setEnabled(False)
         self.flash_but.setAccessibleName("烧录固件")
         self.flash_but.setToolTip("设备进入 DFU 模式后，用 dfu-util 烧录所选固件")
@@ -145,65 +144,110 @@ class StatusBar(QWidget):
         content.addWidget(HorizontalSeparator())
 
         status = QHBoxLayout()
-        status.setSpacing(16)
+        status.setSpacing(8)
         self.indicators = {}
-        items = [
-            ("voltage", "母线电压", "—"),
-            ("temperature", "设备温度", "—"),
-            ("state", "电机状态", "—"),
-            ("limits", "限幅", "—"),
-            ("error", "错误", "—"),
-        ]
-        for index, (key, title, value) in enumerate(items):
-            if index:
-                divider = VerticalSeparator()
-                divider.setFixedHeight(16)
-                status.addWidget(divider)
-            group = QHBoxLayout()
-            group.setSpacing(10)
-            group.addWidget(CaptionLabel(title))
-            label = StrongBodyLabel(value)
-            label.setAccessibleName(title)
-            group.addWidget(label)
-            group.addStretch()
+        for key, title, hint, width in (
+            ("voltage", "VBUS", "母线电压", 70),
+            ("temperature", "TEMP", "设备温度", 70),
+            ("state", "STATE", "电机状态", 66),
+        ):
+            caption = CaptionLabel(title)
+            caption.setToolTip(hint)
+            status.addWidget(caption)
+            label = StrongBodyLabel("—")
+            label.setAccessibleName(hint)
+            label.setFixedWidth(width)
+            status.addWidget(label)
             self.indicators[key] = label
-            status.addLayout(group, 1)
+
+        self.motor_output = {}
+        for key, title, hint in (("current", "电流", "当前电流"), ("duty", "占空比", "输出占空比")):
+            gauge = QVBoxLayout()
+            gauge.setSpacing(2)
+            readings = QHBoxLayout()
+            readings.setSpacing(5)
+            readings.addWidget(CaptionLabel(title))
+            value = StrongBodyLabel("—")
+            value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            value.setAccessibleName(hint)
+            value.setFixedWidth(76)
+            readings.addWidget(value)
+            gauge.addLayout(readings)
+            bar = ProgressBar(self.card)
+            bar.setFixedHeight(4)
+            bar.setRange(0, 1000)
+            bar.setValue(0)
+            bar.setAccessibleName(hint)
+            gauge.addWidget(bar)
+            status.addLayout(gauge)
+            self.motor_output[key] = (value, bar)
+
+        self.error = self.warnings = "—"
+        self.alert = StrongBodyLabel("—")
+        self.alert.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.alert.setMinimumWidth(110)
+        status.addWidget(self.alert, 1)
         self.system_reset_button = preview_button("系统复位")
         self.reset_button = preview_button("清除错误")
-        status.addWidget(self.system_reset_button)
         status.addWidget(self.reset_button)
+        status.addWidget(self.system_reset_button)
         self.system_reset_button.clicked.connect(
             lambda: self.action_requested.emit("system_reset")
         )
         self.reset_button.clicked.connect(
             lambda: self.action_requested.emit("core_reset")
         )
+        self.control_toggle = ToolButton(FIF.DOWN)
+        self.control_toggle.setFixedSize(32, 32)
+        self.control_toggle.setCheckable(True)
+        self.control_toggle.setAccessibleName("展开控制面板")
+        self.control_toggle.setToolTip("展开控制面板")
+        status.addWidget(self.control_toggle)
         content.addLayout(status)
-        output = QHBoxLayout()
-        output.setSpacing(24)
-        self.motor_output = {}
-        for key, title in (("current", "当前电流"), ("duty", "输出占空比")):
-            gauge = QHBoxLayout()
-            gauge.setSpacing(10)
-            caption = CaptionLabel(title)
-            caption.setFixedWidth(88)
-            gauge.addWidget(caption)
-            bar = ProgressBar(self.card)
-            bar.setFixedHeight(10)
-            bar.setRange(0, 1000)
-            bar.setValue(0)
-            bar.setAccessibleName(title)
-            gauge.addWidget(bar, 1)
-            value = StrongBodyLabel("—")
-            value.setFixedWidth(80)
-            value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            value.setAccessibleName(title)
-            gauge.addWidget(value)
-            output.addLayout(gauge, 1)
-            self.motor_output[key] = (value, bar)
-        content.addLayout(output)
         main.addWidget(self.card)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def attach_controls(self, controls):
+        # 裁剪整个控制区，展开时不压缩曲线、滑条和按钮。
+        self.controls = controls
+        self.reveal = QWidget(self.card)
+        self.reveal.setFixedHeight(0)
+        self.reveal.hide()
+        layout = QVBoxLayout(self.reveal)
+        layout.setSizeConstraint(QLayout.SetNoConstraint)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setAlignment(Qt.AlignTop)
+        layout.addWidget(controls)
+        self.card.layout().addWidget(self.reveal)
+        self.expand_animation = QVariantAnimation(self)
+        self.expand_animation.setDuration(150)
+        self.expand_animation.setEasingCurve(QEasingCurve.OutQuad)
+        self.expand_animation.valueChanged.connect(self.reveal.setFixedHeight)
+        self.expand_animation.finished.connect(self._finish_expansion)
+        self.control_toggle.toggled.connect(self._toggle_controls)
+        self.fit_controls(self.window().height())
+
+    def fit_controls(self, window_height):
+        height = max(self.controls.minimumSizeHint().height(), min(520, window_height - 530))
+        self.controls.setFixedHeight(height)
+        if self.control_toggle.isChecked() and not self.expand_animation.state():
+            self.reveal.setFixedHeight(height)
+
+    def _toggle_controls(self, expanded):
+        self.expand_animation.stop()
+        self.control_toggle.setIcon(FIF.UP if expanded else FIF.DOWN)
+        hint = "收起控制面板" if expanded else "展开控制面板"
+        self.control_toggle.setAccessibleName(hint)
+        self.control_toggle.setToolTip(hint)
+        self.reveal.show()
+        self.expand_animation.setStartValue(self.reveal.height())
+        self.expand_animation.setEndValue(self.controls.height() if expanded else 0)
+        self.expand_animation.start()
+
+    def _finish_expansion(self):
+        expanded = self.control_toggle.isChecked()
+        self.reveal.setFixedHeight(self.controls.height() if expanded else 0)
+        self.reveal.setVisible(expanded)
 
     @staticmethod
     def _add_separator(layout):
@@ -230,15 +274,41 @@ class StatusBar(QWidget):
 
     def update_status(self, values):
         """由设备数据层回填状态值，values 的 key 对应 voltage 等固定字段。"""
+        changed = False
         for key, value in values.items():
-            if key in self.indicators:
+            display = str(value)
+            if key in ("error", "warnings"):
+                if getattr(self, key) != display:
+                    setattr(self, key, display)
+                    changed = True
+            elif key in self.indicators:
                 label = self.indicators[key]
-                display = str(value)
                 if label.text() != display:
-                    if key == "limits":
-                        label.setStyleSheet("color: #e59a25;" if display != "—" else "")
                     label.setText(display)
-                self.status_changed.emit(key, value)
+            else:
+                continue
+            self.status_changed.emit(key, value)
+        if changed:
+            self._refresh_alert()
+
+    def _refresh_alert(self):
+        dark = isDarkTheme()
+        if self.error not in ("—", "NONE", "0", ""):
+            text = f"错误 · {self.error}"
+            color = "#ff9393" if dark else "#b42318"
+        elif self.warnings not in ("—", ""):
+            text = f"警告 · {self.warnings}"
+            color = "#ffcc75" if dark else "#945000"
+        else:
+            text, color = "—", None
+        self.alert.setStyleSheet(f"color: {color};" if color else "")
+        self.alert.setAccessibleName(text)
+        self.alert.setToolTip(text)
+        self.alert.setText(self.alert.fontMetrics().elidedText(text, Qt.ElideRight, self.alert.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refresh_alert()
 
     def set_host_text(self, text):
         """日志终端只保留当前一行输出。"""
@@ -262,3 +332,4 @@ class StatusBar(QWidget):
     def _toggle_theme(self):
         setTheme(Theme.LIGHT if isDarkTheme() else Theme.DARK, save=False)
         self._update_theme_hint()
+        self._refresh_alert()

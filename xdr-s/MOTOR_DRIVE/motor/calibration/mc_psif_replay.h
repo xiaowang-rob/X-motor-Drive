@@ -18,6 +18,9 @@ typedef struct {
     float psi_wb, intercept_v, mse_v2;
 } tPsifReplay;
 
+// Shared fit for validated windows, normalized to the positive direction.
+void psif_fit_add(tPsifReplay *ctx, float speed, float voltage);
+
 /* Transport accepts SIMULATED window summaries. No plant or parameter writes. */
 void psif_replay_reset(tPsifReplay *ctx, int direction);
 void psif_replay_window(tPsifReplay *ctx, uint8_t stage, uint8_t ordinal,
@@ -25,4 +28,3 @@ void psif_replay_window(tPsifReplay *ctx, uint8_t stage, uint8_t ordinal,
                         float omega_e, float q_voltage_corrected);
 void psif_replay_finish(tPsifReplay *ctx);
 #endif
-

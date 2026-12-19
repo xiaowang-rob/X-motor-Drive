@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 
 // 队列状态枚举
 typedef enum
@@ -19,7 +20,9 @@ typedef struct
     uint8_t *buffer;         // 数据缓冲区
     volatile uint16_t front; // 队首索引（读）
     volatile uint16_t rear;  // 队尾索引（写）
-    volatile uint16_t count; // 当前元素个数
+    // Non-overwriting SPSC queue. ISR and main loop share only the count.
+    // Clear and overwrite mode require exclusive access.
+    _Atomic uint16_t count;
     uint16_t capacity;       // 容量（必须为2的幂，最大元素数）
     uint16_t mask;           // 容量掩码 = capacity - 1
     bool cover;              // 是否允许覆盖旧数据

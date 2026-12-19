@@ -32,12 +32,11 @@ static tMcuAdcDev mcu_adc;
 #define VT_ADC_FULL_SCALE 4095.0f
 static const float vbus_scale = 3.3f * SENSE_VBUS_GAIN / VT_ADC_FULL_SCALE;
 
-#if XDR_PSIF_BENCH
-static volatile uint32_t psif_vt_dwt;
-static volatile uint16_t psif_vbus_raw, psif_temp_raw;
-static volatile bool psif_vt_valid;
+static volatile uint32_t vt_dwt;
+static volatile uint16_t vt_bus, vt_temp;
+static volatile bool vt_valid;
 
-void bsp_adc_psif_vdc_irq(void) {
+void bsp_adc_vt_irq(void) {
     if (!LL_DMA_IsActiveFlag_TC4(VT_ADC_DMA))
         return;
     const uint16_t bus = mcu_adc.vt_adc_buf[VBUS_CH];
@@ -46,22 +45,30 @@ void bsp_adc_psif_vdc_irq(void) {
     LL_DMA_ClearFlag_TC4(VT_ADC_DMA);
     uint32_t mask = __get_PRIMASK();
     __disable_irq();
-    psif_vbus_raw = bus;
-    psif_temp_raw = temp;
-    psif_vt_dwt = dwt;
-    psif_vt_valid = !LL_ADC_IsActiveFlag_OVR(VT_ADC);
+    vt_bus = bus;
+    vt_temp = temp;
+    vt_dwt = dwt;
+    vt_valid = !LL_ADC_IsActiveFlag_OVR(VT_ADC) && !LL_DMA_IsActiveFlag_TE4(VT_ADC_DMA);
     __set_PRIMASK(mask);
 }
 
-bool bsp_adc_psif_vdc(float *vdc, uint32_t *dwt) {
+static bool vt_read(float *vdc, uint16_t *ntc, uint32_t *dwt) {
     uint32_t mask = __get_PRIMASK();
     __disable_irq();
-    bool valid = psif_vt_valid;
-    uint16_t bus = psif_vbus_raw;
-    *dwt = psif_vt_dwt;
+    // Invalidate stalled DMA snapshots after three trigger periods, even across DWT wrap.
+    if (DWT->CYCCNT - vt_dwt > 510000U)
+        vt_valid = false;
+    bool valid = vt_valid;
+    uint16_t bus = vt_bus;
+    if (ntc) *ntc = vt_temp;
+    if (dwt) *dwt = vt_dwt;
     __set_PRIMASK(mask);
     *vdc = vbus_scale * bus;
     return valid;
+}
+#if XDR_PSIF_LIVE
+bool bsp_adc_psif_vdc(float *vdc, uint32_t *dwt) {
+    return vt_read(vdc, NULL, dwt);
 }
 #endif
 
@@ -89,6 +96,12 @@ static bool adc_enable(ADC_TypeDef *adc) {
 static bool vt_open(volatile uint16_t *adc_buf) {
     if (LL_ADC_IsEnabled(VT_ADC))
         return false;
+    // TIM2 ticks at 1 MHz. Two ranks at 42.5 MHz take ~98 us per 1 ms trigger.
+    LL_TIM_SetAutoReload(VT_ADC_TIM, 999U);
+    LL_ADC_SetOverSamplingDiscont(VT_ADC, LL_ADC_OVS_REG_CONT);
+    LL_ADC_SetOverSamplingScope(VT_ADC, LL_ADC_OVS_GRP_REGULAR_CONTINUED);
+    LL_ADC_ConfigOverSamplingRatioShift(VT_ADC, LL_ADC_OVS_RATIO_8, LL_ADC_OVS_SHIFT_RIGHT_3);
+    vt_valid = false;
     if (!adc_enable(VT_ADC))
         return false;
     LL_DMA_DisableChannel(VT_ADC_DMA, VT_ADC_DMA_CH);
@@ -99,10 +112,8 @@ static bool vt_open(volatile uint16_t *adc_buf) {
     LL_DMA_SetMemoryAddress(VT_ADC_DMA, VT_ADC_DMA_CH, (uint32_t)adc_buf);
     LL_DMA_SetDataLength(VT_ADC_DMA, VT_ADC_DMA_CH, VT_ADC_SEQ_LEN);
     LL_DMA_ClearFlag_GI4(VT_ADC_DMA);
-#if XDR_PSIF_BENCH
     NVIC_SetPriority(DMA1_Channel4_IRQn, NVIC_EncodePriority(NVIC_GetPriorityGrouping(), 1U, 0U));
     LL_DMA_EnableIT_TC(VT_ADC_DMA, VT_ADC_DMA_CH);
-#endif
     LL_DMA_EnableChannel(VT_ADC_DMA, VT_ADC_DMA_CH);
     LL_ADC_REG_StartConversion(VT_ADC);
     LL_TIM_EnableCounter(VT_ADC_TIM);
@@ -242,26 +253,16 @@ static tFrameStatus arm(void *dev, tCurrentPair next) {
 }
 
 static bool sample_vt(void *dev, float *vbus, uint8_t *temp) {
-#if XDR_PSIF_BENCH
     (void)dev;
-    uint32_t mask = __get_PRIMASK();
-    __disable_irq();
-    bool valid = psif_vt_valid;
-    uint16_t ntc = psif_temp_raw;
-    float bus = psif_vbus_raw * vbus_scale;
-    __set_PRIMASK(mask);
-    if (!valid)
+    uint16_t ntc;
+    float bus;
+    if (!vt_read(&bus, &ntc, NULL))
         return false;
-#else
-    // TC4 stays set after the first complete VBUS/NTC sequence.
-    if (!LL_DMA_IsActiveFlag_TC4(VT_ADC_DMA))
-        return false;
-    tMcuAdcDev *adc = (tMcuAdcDev *)dev;
-    float bus = adc->vt_adc_buf[VBUS_CH] * vbus_scale;
-    const uint16_t ntc = adc->vt_adc_buf[TEMP_CH];
-#endif
     if (vbus)
         *vbus = bus;
+    // A saturated temperature input must not decode as the coldest table entry.
+    if (ntc >= 4095U)
+        return false;
     if (temp && bus >= 0.1f) {
         // 查表前沿用 24 V 标定基准补偿，再压到 8 位索引。
         const float index = ntc * (255.0f / VT_ADC_FULL_SCALE) * (24.0f / bus);

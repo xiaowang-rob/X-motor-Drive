@@ -10,6 +10,7 @@ from gen_protocol import _render_c_headers, _render_devices, _render_init
 from schema import load_yaml, normalize
 
 SOURCE = Path(__file__).resolve().parent
+CC = os.environ.get("CC", "gcc" if os.name == "nt" else "cc")
 
 
 def _write_protocol_headers(root, headers):
@@ -41,7 +42,7 @@ class GeneratorTest(unittest.TestCase):
                 f'_Static_assert(VERSION_ENCODE({a}, {b}, {c}) == {encode(a, b, c)}U, "version");'
                 for a, b, c in cases)
             source.write_text(header + assertions + "\nint main(void) { return 0; }\n")
-            subprocess.run(["cc", "-std=c11", str(source), "-o", str(program)], check=True)
+            subprocess.run([CC, "-std=c11", str(source), "-o", str(program)], check=True)
             subprocess.run([str(program)], check=True)
         self.assertEqual(encode(1, 2, 3), 0x010203)
 
@@ -73,8 +74,18 @@ class GeneratorTest(unittest.TestCase):
         self.assertEqual(headers["cmd_list.h"].count("#define"), 1)  # include guard
         self.assertNotIn("#include", headers["cmd_list.h"])
         self.assertEqual(headers["cmd_list.h"].count("typedef enum"), 4)
-        self.assertEqual(set(headers), {"cmd_list.h", "fieldvaluetype.h",
+        self.assertEqual(set(headers), {"cmd_list.h", "can_id.h", "fieldvaluetype.h",
                                         "parameter_list.h", "data_list.h"})
+
+    def test_can_codes_are_distinct_six_bit_values(self):
+        changed = copy.deepcopy(self.source)
+        changed["commands"][0]["can_code"] = 63
+        self.assertEqual(normalize(changed)["commands"][0]["can_code"], 63)
+        for bad in (0, 64, True, 1):
+            changed = copy.deepcopy(self.source)
+            changed["commands"][0]["can_code"] = bad
+            with self.assertRaises(ValueError):
+                normalize(changed)
 
     def test_duplicate_command_id_rejected(self):
         changed = copy.deepcopy(self.source)
@@ -108,6 +119,12 @@ int main(void) {
     unsigned char high[] = {MOTOR_MIT_MODE, 16, 255, 255, 255, 0, 0, 128};
     DEPACK_CTRL_CONFIG_MIT_REQUEST(high, kp, kd);
     assert(kp > 255.99f && kd == 128.0f);
+    for (unsigned exp = 0; exp < 256; ++exp) {
+        high[1] = (unsigned char)exp;
+        DEPACK_CTRL_CONFIG_MIT_REQUEST(high, kp, kd);
+        assert(kp == (float)ldexp(16777215.0, -(int)exp));
+        assert(kd == (float)ldexp(8388608.0, -(int)exp));
+    }
     unsigned char normal[] = {MOTOR_OPENLOOP, 1};
     DEPACK_CTRL_MODE_REQUEST(normal, mode);
     assert(mode == MOTOR_OPENLOOP);
@@ -130,7 +147,7 @@ int main(void) {
             root = Path(directory)
             _write_protocol_headers(root, headers)
             (root / "config.c").write_text(program)
-            subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+            subprocess.run([CC, "-std=c99", "-Wall", "-Wextra", "-Werror",
                             str(root / "config.c"), "-o", str(root / "config")], check=True)
             subprocess.run([str(root / "config")], check=True)
 
@@ -157,7 +174,7 @@ int main(void) {
                 source.write_text(program, encoding="utf-8")
                 for standard in ("c99", "c11"):
                     binary = root / standard
-                    subprocess.run(["cc", f"-std={standard}", "-Wall", "-Wextra", "-Werror",
+                    subprocess.run([CC, f"-std={standard}", "-Wall", "-Wextra", "-Werror",
                                     str(source), "-o", str(binary)], check=True,
                                    capture_output=True, text=True)
                     subprocess.run([str(binary)], check=True, capture_output=True, text=True)
@@ -172,6 +189,24 @@ int main(void) {
 int main(void) {
     uint8_t packet[16], length = 0, mode = 0, id = 0;
     float value = 0, duty = 0, position = 0, velocity = 0, torque = 0, kp = 0, kd = 0;
+    const uint8_t status[] = {0x24,0xfa,0xff,0x19,0,0xa7,0xf9,19};
+    payload_can_status(packet, -1.5f, 2.5f, -3.25f, 19);
+    assert(memcmp(packet, status, 8) == 0);
+    payload_can_status(packet, NAN, INFINITY, -INFINITY, 255);
+    assert(payload_i24(packet) == -8388608 && payload_i16(packet+3) == -32768);
+    assert(payload_i16(packet+5) == -32768 && packet[7] == 255);
+    payload_can_status(packet, 8389.f, -3277.f, 66.f, 0);
+    assert(payload_i24(packet) == -8388608 && payload_i16(packet+3) == -32768);
+    assert(payload_i16(packet+5) == -32768 && packet[7] == 0);
+    payload_can_status(packet, 8388.607f, -3276.7f, 65.534f, 0);
+    assert(payload_i24(packet) == 8388607 && payload_i16(packet+3) == -32767);
+    assert(payload_i16(packet+5) == 32767);
+    payload_can_status(packet, -8388.607f, 3276.7f, -65.534f, 0);
+    assert(payload_i24(packet) == -8388607 && payload_i16(packet+3) == 32767);
+    assert(payload_i16(packet+5) == -32767);
+    payload_can_status(packet, -0.0005f, 0.05f, -0.001f, 0);
+    assert(payload_i24(packet) == -1 && payload_i16(packet+3) == 1);
+    assert(payload_i16(packet+5) == -1);
     const uint8_t heartbeat[] = {1, 2, 0x80, 0x30, 40, 0};
     payload_heartbeat(packet, 1, 2, 48.5f, 40);
     assert(memcmp(packet, heartbeat, sizeof(heartbeat)) == 0);
@@ -222,7 +257,7 @@ int main(void) {
             source.write_text(program, encoding="utf-8")
             for standard in ("c99", "c11"):
                 binary = root / standard
-                subprocess.run(["cc", f"-std={standard}", "-Wall", "-Wextra", "-Werror",
+                subprocess.run([CC, f"-std={standard}", "-Wall", "-Wextra", "-Werror",
                                 str(source), "-o", str(binary)], check=True, capture_output=True, text=True)
                 subprocess.run([str(binary)], check=True, capture_output=True, text=True)
 

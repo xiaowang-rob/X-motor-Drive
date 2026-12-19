@@ -2,6 +2,7 @@
 #define __BSP_FLASH_H
 
 #include "storage.h"
+#define PARAM_PAGE_BYTES 4096U
 
 // ============================================================
 //  Flash 介质驱动
