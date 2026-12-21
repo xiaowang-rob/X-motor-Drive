@@ -37,7 +37,7 @@ class MechanicalTests(unittest.TestCase):
         s._sweep_timer.isActive.return_value = False
         s.config_page.get_parameter.return_value = .1
         s._set_subscription.side_effect = lambda: setattr(s, "_stream_pending", True)
-        DeviceService._start_sweep(s)
+        DeviceService._start_sweep(s, 20.)
         self.assertEqual(tuple(s._wave_map.values()), CHANNELS)
         s.mechanical.subscription(CHANNELS, True, True)
         for n in (99, 1):
@@ -47,7 +47,7 @@ class MechanicalTests(unittest.TestCase):
             if n == 99:
                 s._send_payload.assert_not_called()
         cmd, payload, _ = s._send_payload.call_args.args
-        self.assertEqual((cmd, payload), (CmdId.CMD_MECH_TUNNING, struct.pack("<f", .1)))
+        self.assertEqual((cmd, payload), (CmdId.CMD_MECH_TUNNING, struct.pack("<ff", .1, 20.)))
         self.assertFalse(s.mechanical.frames)
         s._sweep_timer.isActive.return_value = True
         DeviceService._on_frame(s, cmd, bytes([FbId.FB_EXECUTE, 0]))

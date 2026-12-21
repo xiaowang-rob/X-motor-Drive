@@ -687,12 +687,14 @@ class DeviceService(QObject):
         self._set_subscription()
         self._event(reason + "，请确认电机已释放。")
 
-    def _start_sweep(self):
+    def _start_sweep(self, current):
         if not self._timed_stream or self._stream_channels or self._stream_pending is not None or self._wave_map:
             raise ValueError("请先暂停波形并确认 USB 定时采样可用。")
         if self._reads or self._write_steps or self._sweep_timer.isActive():
             raise ValueError("请等待当前操作完成。")
-        self.mechanical.start(self.config_page.get_parameter(Pidx.PARAM_MOTOR_KE))
+        kt = self.config_page.get_parameter(Pidx.PARAM_MOTOR_KE)
+        self._sweep_request = codec.pack_mechanical_sweep(kt, current)
+        self.mechanical.start(kt)
         self._sweep_waiting = True
         self._sweep_fit = False
         self._mechanical_rx = monotonic()
@@ -716,7 +718,7 @@ class DeviceService(QObject):
             if (any(abs(v) > 1 for v, _, _ in capture.frames) or
                     capture.kt != self.config_page.get_parameter(Pidx.PARAM_MOTOR_KE)):
                 raise ValueError("请先停机并核对 Kt")
-            request = codec.pack_mechanical_sweep(capture.kt)
+            request = self._sweep_request
         except ValueError as error:
             self._abort_sweep(str(error))
             return
@@ -772,7 +774,7 @@ class DeviceService(QObject):
                     self._host("控制器校准需要 USB 连接")
                     return
                 if command == CmdId.CMD_PID_TUNNING and payload.get("values", {}).get("scope") == 2:
-                    self._start_sweep()
+                    self._start_sweep(payload["values"]["tune_current"])
                     return
                 precise = command == "rl_precision"
                 if precise:

@@ -300,11 +300,11 @@ class UITest(unittest.TestCase):
             serial.stream_stats.return_value = (0,)*6
             serial.take_stream_frames.side_effect = [([(0,0,0)]*100, 0), (list(samples(.0005)), 0)]
             confirm.return_value.exec_.return_value = True
-            s._handle_config_action("calibrate", dict(command=CmdId.CMD_PID_TUNNING, values=dict(scope=2)))
+            s._handle_config_action("calibrate", dict(command=CmdId.CMD_PID_TUNNING, values=dict(scope=2, tune_current=20.)))
             self.assertEqual(serial.send.call_args.args[0], stream)
             s._on_frame(stream, ack)
             s._drain_stream()
-            self.assertEqual(serial.send.call_args.args[0], CmdId.CMD_MECH_TUNNING)
+            self.assertEqual(serial.send.call_args.args, (CmdId.CMD_MECH_TUNNING, struct.pack("<ff", .1, 20.)))
             s._on_frame(CmdId.CMD_MECH_TUNNING, done)
             self.assertEqual(serial.send.call_args.args[0], stream)
             s._on_frame(stream, ack)
@@ -320,6 +320,9 @@ class UITest(unittest.TestCase):
         from app.services.device_service import DeviceService
         from unittest.mock import Mock
         card = self.window.config_page.motor_calibration
+        editor = card.inputs["tune_current"]
+        self.addCleanup(editor.setText, editor.text())
+        editor.setText("2.75")
         button = next(b for b in card.findChildren(PushButton) if b.text() == "控制器校准")
         actions = []
         def record(action, payload):
@@ -333,12 +336,13 @@ class UITest(unittest.TestCase):
                 for scope in (1, 2):
                     button.clicked.emit()
                     action, payload = actions[-1]
-                    self.assertEqual(payload["values"], {"scope": scope})
+                    self.assertEqual(payload["values"], {"scope": 1} if scope == 1 else
+                                     {"scope": 2, "tune_current": 2.75})
                     service = Mock()
                     service._connected = service.serial.is_usb = True
                     DeviceService._handle_config_action(service, action, payload)
                     if scope == 2:
-                        service._start_sweep.assert_called_once()
+                        service._start_sweep.assert_called_once_with(2.75)
                         service._send_payload.assert_not_called()
                     else:
                         self.assertEqual(service._send_payload.call_args.args[:2],

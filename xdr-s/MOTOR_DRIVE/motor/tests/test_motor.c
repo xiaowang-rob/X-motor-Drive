@@ -602,17 +602,21 @@ static void test_mechanical_sweep(void) {
     tMock h;
     tParameter p = parameters();
     fixture(&m, &h, p);
-    assert(!motor_sweep_start(&m, p.motor_ke)); // tighter configured ramps
+    assert(!motor_sweep_start(&m, p.motor_ke, 2.75f)); // tighter configured ramps
     p.acceleration_limit = p.deceleration_limit = 40.f;
     p.fw_enable = false;
     fixture(&m, &h, p);
     h.sample.angle_timed = true; // feed simulated PLL velocity directly
-    assert(!motor_sweep_start(&m, NAN));
-    assert(!motor_sweep_start(&m, p.motor_ke * 2));
+    assert(!motor_sweep_start(&m, NAN, 2.75f));
+    assert(!motor_sweep_start(&m, p.motor_ke * 2, 2.75f));
+    assert(!motor_sweep_start(&m, p.motor_ke, 0));
+    assert(!motor_sweep_start(&m, p.motor_ke, -1));
+    assert(!motor_sweep_start(&m, p.motor_ke, NAN));
+    assert(!motor_sweep_start(&m, p.motor_ke, INFINITY));
     m.sensor.rotor.vel = 2;
-    assert(!motor_sweep_start(&m, p.motor_ke));
+    assert(!motor_sweep_start(&m, p.motor_ke, 2.75f));
     m.sensor.rotor.vel = 0;
-    assert(motor_sweep_start(&m, p.motor_ke));
+    assert(motor_sweep_start(&m, p.motor_ke, 2.75f));
     assert(!motor_cmd_set(&m, &(tCmdValue){.mode=MOTOR_SPEED_MODE,.value.vel=90}));
     int peaks = 0;
     float prev = 0;
@@ -623,13 +627,13 @@ static void test_mechanical_sweep(void) {
         float v = m.motion.ref.vel;
         assert(v >= 0 && v <= 25.001f && fabsf(v-prev) <= 40.f*m.motion.dt+.0001f);
         if (v > 24 && prev <= 24) ++peaks;
-        if (h.enabled) assert(m.ctrl.imax == .5f);
+        if (h.enabled) assert(m.ctrl.imax == 2.75f);
         prev = v;
     }
     assert(peaks == 3 && !h.enabled && m.mode == MOTOR_IDLE && m.sweep.result == CAL_OK);
     for (int i=0; i<4; ++i) {
         m.sensor.rotor.vel = 0;
-        assert(motor_sweep_start(&m, p.motor_ke));
+        assert(motor_sweep_start(&m, p.motor_ke, 2.75f));
         if (i == 0) motor_stop(&m);
         for (int k=0; k<16000 && m.sweep.active; ++k) {
             m.sensor.rotor.vel = i == 1 ? 31 : i == 2 ? -3 : 0;

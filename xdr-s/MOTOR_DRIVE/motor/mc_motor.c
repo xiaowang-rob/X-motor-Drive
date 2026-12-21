@@ -44,7 +44,7 @@ static void sweep_step(tMotorCtrl *m) {
     float v = m->sensor.rotor.vel;
     float time = (m->sweep.elapsed += m->motion.dt);
     if (!isfinite(v) || v < -2.f || v > 30.f ||
-        !isfinite(m->sensor.i_dq.q) || fabsf(m->sensor.i_dq.q) > .8f ||
+        !isfinite(m->sensor.i_dq.q) || // Overcurrent is handled by the common gate driver.
         (time > .4f && fabsf(v - m->motion.ref.vel) > 8.f)) {
         m->sweep.result = CAL_INVALID_DATA;
         motor_stop(m);
@@ -255,15 +255,15 @@ bool motor_cmd_cfg(tMotorCtrl *m, const tCmdCfg *cfg) {
     return accepted;
 }
 
-bool motor_sweep_start(tMotorCtrl *m, float kt) {
+bool motor_sweep_start(tMotorCtrl *m, float kt, float current) {
     const tParameter *p = &m->param;
     // Never override tighter user limits, or rely on field weakening.
     if (!(kt > 0.f && isfinite(kt) && kt == p->motor_ke && p->vlkp > 0.f &&
-          p->velocity_limit >= 30.f && p->motor_rated_current >= .5f &&
+          p->velocity_limit >= 30.f && isfinite(current) && current > 0.f &&
           (!p->acceleration_limit || p->acceleration_limit >= 40.f) &&
           (!p->deceleration_limit || p->deceleration_limit >= 40.f)) || p->fw_enable)
         return false;
-    tCmdCfg cfg = {.mode = MOTOR_SPEED_MODE, .speed_current_cap = .5f};
+    tCmdCfg cfg = {.mode = MOTOR_SPEED_MODE, .speed_current_cap = current};
     uint32_t token = bsp_critical_enter();
     bool ok = !m->pwm.enabled && fabsf(m->sensor.rotor.vel) <= 1.f && motor_cmd_cfg(m, &cfg);
     if (ok) {

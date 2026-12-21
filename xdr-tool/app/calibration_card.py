@@ -89,7 +89,8 @@ class CalibrationCard(PlainCard):
         dialog.viewLayout.addWidget(BodyLabel(
             "速度环需要稳定的初始速度 PI。请核对 Kt、关闭弱磁并暂停波形。\n"
             "请确认电机已固定且可自由转动。正向 5–25 rad/s，约 4 秒。\n"
-            "Iq 指令上限 0.5 A，加减速度 40 rad/s²，可用“释放电机”中止。\n"
+            f"校准电流 {self.inputs['tune_current'].text().strip()} A，Iq 指令同时受额定电流限制。\n"
+            "加减速度 40 rad/s²，可用“释放电机”中止。\n"
             "自动采样并拟合，确认结果后一起应用 J、B 和两环 PI。"))
         dialog.yesButton.setText("整定电流环")
         speed.toggled.connect(lambda on: dialog.yesButton.setText(
@@ -110,7 +111,10 @@ class CalibrationCard(PlainCard):
             values["scope"] = scope
         try:
             for key, editor in self.inputs.items():
-                fields = ("tune_current",) if command == "rl_precision" else CALIBRATION_FIELDS.get(command, ())
+                if command == "rl_precision" or (command == CmdId.CMD_PID_TUNNING and values["scope"] == 2):
+                    fields = ("tune_current",)
+                else:
+                    fields = CALIBRATION_FIELDS.get(command, ())
                 if key not in fields:
                     continue
                 try:

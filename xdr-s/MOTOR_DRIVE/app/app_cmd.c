@@ -833,7 +833,7 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             break;
         }
         case CMD_MECH_TUNNING:
-            if (len != 4U || port != PORT_USB)
+            if (len != 8U || port != PORT_USB)
                 _calibration_reply(services, port, cmd_id, CAL_INVALID_REQUEST);
             else if (!_host_connected || _host_port != PORT_USB ||
                      bsp_time_ms() - _last_host_ping_ms >= RL_FEEDBACK_TIMEOUT_MS ||
@@ -842,7 +842,7 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
                      _stream_ids[2] != DATA_CURRENT_D ||
                      services->gate->enable || services->gate->fault != FAULT_NONE ||
                      !em_feedback_ready(services->enc) ||
-                     !motor_sweep_start(services->motor, payload_f32(data)))
+                     !motor_sweep_start(services->motor, payload_f32(data), payload_f32(data + 4)))
                 _calibration_reply(services, port, cmd_id, CAL_NOT_READY);
             else
                 calibration_started(port, cmd_id);

@@ -72,7 +72,7 @@ bool motor_config(tMotorCtrl *motor, const tParameter *param);
 void motor_apply_idle_config(tMotorCtrl *motor, const tParameter *param);
 /* IDLE 时提交配置，配置时隙完成后开始运行。 */
 bool motor_cmd_cfg(tMotorCtrl *motor, const tCmdCfg *cfg);
-bool motor_sweep_start(tMotorCtrl *motor, float kt);
+bool motor_sweep_start(tMotorCtrl *motor, float kt, float current);
 /* 提交当前模式的新目标值，在下一个运动时隙消费。 */
 bool motor_cmd_set(tMotorCtrl *motor, const tCmdValue *cmd);
 /* 服务层调用此接口立即关断 PWM。 */
