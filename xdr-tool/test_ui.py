@@ -285,6 +285,25 @@ class UITest(unittest.TestCase):
             QTimer.singleShot(50, choose)
             self.assertEqual(card._controller_scope(), expected)
 
+    def test_passive_mechanical_actions(self):
+        from PyQt5.QtCore import QTimer
+        from qfluentwidgets import MessageBoxBase
+        card = self.window.config_page.motor_calibration
+        actions = []
+        def record(action, payload):
+            actions.append(action)
+        card.action_requested.connect(record)
+        try:
+            for label in ("采集机械参数波形", "辨识 J / B"):
+                def choose():
+                    dialog = next(d for d in self.window.findChildren(MessageBoxBase) if d.isVisible())
+                    next(b for b in dialog.findChildren(PushButton) if b.text() == label).click()
+                QTimer.singleShot(50, choose)
+                self.assertIsNone(card._controller_scope())
+            self.assertEqual(actions, ["mechanical_capture", "mechanical_fit"])
+        finally:
+            card.action_requested.disconnect(record)
+
     def test_controller_tuning_action(self):
         from app.services.device_service import DeviceService
         from unittest.mock import Mock

@@ -7,6 +7,7 @@ from time import monotonic
 from PyQt5.QtWidgets import QDialog
 from PyQt5.QtCore import QObject, QTimer, QProcess
 from qfluentwidgets import FluentIcon as FIF, MessageBox
+from app.mechanical import Capture, CHANNELS as MECHANICAL_CHANNELS
 
 from protocol import (
     CAN_NODE_MASK,
@@ -51,6 +52,7 @@ class DeviceService(QObject):
         self.terminal = window.terminal_page
         self.config_page = window.config_page
         self.control_page = window.control_page
+        self.mechanical = Capture()
         self.pages = (self.config_page, self.control_page)
 
         self.serial = SerialService(self)
@@ -207,6 +209,7 @@ class DeviceService(QObject):
         self._host(f"正在握手：{entry.get('display', entry.get('device'))}")
 
     def _on_disconnected(self, reason):
+        self.mechanical.invalidate("连接或配置变化，请重新采集。")
         self._handshake.stop()
         self._cancel_reads()
         self._write_timer.stop()
@@ -393,6 +396,8 @@ class DeviceService(QObject):
     def _handle_heartbeat(self, payload):
         """传输层独立检查心跳，界面只更新状态。"""
         status_values = codec.unpack_heartbeat(payload)
+        if status_values[1] and self.mechanical.kt is not None:
+            self.mechanical.invalidate("检测到设备故障，请重新采集。")
         for channel_id, value in zip(STATUS_CHANNELS, status_values):
             self._update_observed(channel_id, value)
         self.status.set_motor_output(*status_values[5:8])
@@ -418,6 +423,8 @@ class DeviceService(QObject):
                 f"电脑缓存溢出 {overruns} 点，解码异常 {errors} 包\n"
                 "横轴按接收点排列，缺点不占位"
                 + (f"\n设备序号 {seq}，调度时刻 {tick} ms" if seq is not None else ""))
+        if self._stream_channels == MECHANICAL_CHANNELS:
+            self.mechanical.append(frames, dropped)
         if dropped:
             self.control_page.record_stream_loss(dropped)
         if not frames or not self._stream_channels:
@@ -631,8 +638,41 @@ class DeviceService(QObject):
         elif page is self.control_page:
             self._handle_control_action(action, payload)
 
+    def _mechanical_action(self, action):
+        page, control = self.config_page, self.control_page
+        if not (self._connected and self.serial.is_usb and self._timed_stream):
+            raise ValueError("机械辨识需要支持定时波形的 USB 连接。")
+        if self._stream_channels or self._stream_pending is not None or self._wave_map:
+            raise ValueError("请先暂停全部波形并等待设备确认。")
+        kt = page.get_parameter(Pidx.PARAM_MOTOR_KE)
+        if action == "mechanical_capture":
+            if not control.developer_mode.isChecked() or any(
+                    combo.findData(ch) < 0 for combo, ch in zip(control.wave_ch, MECHANICAL_CHANNELS)):
+                raise ValueError("请在控制页开启开发者模式。")
+            self.mechanical.start(kt)
+            control._start_preset(MECHANICAL_CHANNELS)
+            return
+        fit = self.mechanical.fit(kt)
+        box = MessageBox("机械参数辨识",
+                         f"转子侧 J = {fit.j:.6g} kg·m²\nB = {fit.b:.6g} N·m·s/rad\n"
+                         f"Kt = {kt:.6g} N·m/A，{fit.directions} 个方向，最大相对残差 {fit.residual:.1%}\n"
+                         "仅回填本地。请核对后停机写入并应用，再整定速度环。", self.window)
+        box.yesButton.setText("回填参数页")
+        box.cancelButton.setText("取消")
+        if box.exec_():
+            if not self.mechanical.ready or page.get_parameter(Pidx.PARAM_MOTOR_KE) != kt:
+                raise ValueError("采集已失效，请重新采集。")
+            page.set_parameter(Pidx.PARAM_MOTOR_J, fit.j)
+            page.set_parameter(Pidx.PARAM_MOTOR_B, fit.b)
+            self._event("已回填本地 J、B，尚未写入设备。")
+
     def _handle_config_action(self, action, payload):
-        if action == "load_config":
+        if action in ("mechanical_capture", "mechanical_fit"):
+            try:
+                self._mechanical_action(action)
+            except ValueError as error:
+                self._event(str(error))
+        elif action == "load_config":
             self._load_config(self.config_page.config_file.currentText())
         elif action == "save_config_as":
             self._save_config_as()
@@ -889,12 +929,14 @@ class DeviceService(QObject):
             return
         if payload != bytes((FbId.FB_EXECUTE,)):
             self._event("设备拒绝示波订阅")
+            self.mechanical.invalidate("设备拒绝订阅，请重新采集。")
             self.control_page.set_stream_status("订阅未生效")
             self._stream_active_layout = None
             self._stream_channels = []
             return
         self._stream_active_layout = layout
         self._stream_channels = channels
+        self.mechanical.subscription(channels, self._timed_stream, self._paired_stream)
         self._rows_by_channel = {
             channel: [row for row, selected in layout if selected == channel]
             for channel in channels
@@ -937,6 +979,7 @@ class DeviceService(QObject):
         return values
 
     def _load_config(self, name, announce=True):
+        self.mechanical.invalidate("连接或配置变化，请重新采集。")
         try:
             values = self.config_store.load(name)
             # Validate the entire preset before changing any visible control.

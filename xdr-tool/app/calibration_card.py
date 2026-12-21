@@ -6,7 +6,7 @@ import math
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout
 from qfluentwidgets import (BodyLabel, CheckBox, LineEdit, FluentIcon as FIF,
-                            MessageBoxBase, SubtitleLabel, MessageBox)
+                            MessageBoxBase, PushButton, SubtitleLabel, MessageBox)
 
 from app.services.payload_codec import CALIBRATION_FIELDS
 from protocol import CmdId
@@ -89,10 +89,26 @@ class CalibrationCard(PlainCard):
         dialog.viewLayout.addWidget(speed)
         dialog.viewLayout.addWidget(BodyLabel(
             "仅在已确认转子侧总惯量 J、粘滞摩擦 B 和转矩常数 Kt 时勾选。\n"
-            "不会辨识机械参数，也不会更改位置环或 MIT 参数。"))
+            "计算并应用不会更改位置环或 MIT 参数。"))
+        dialog.viewLayout.addWidget(SubtitleLabel("机械参数辨识（可选）"))
+        dialog.viewLayout.addWidget(BodyLabel(
+            "先读回并核对 Kt，开启 USB 开发者模式，暂停全部波形。\n"
+            "采集会清空旧波形，仅订阅速度、Iq、Id，不发送运动指令。\n"
+            "恒定负载下记录同向加速和减速，限 30000 点（双采样 15 秒）。\n"
+            "暂停全部波形并停机后，回到此处辨识。回填后需写入并应用参数。"))
+        capture = PushButton("采集机械参数波形")
+        fit = PushButton("辨识 J / B")
+        capture.clicked.connect(lambda: dialog.done(3))
+        fit.clicked.connect(lambda: dialog.done(4))
+        dialog.viewLayout.addWidget(capture)
+        dialog.viewLayout.addWidget(fit)
         dialog.yesButton.setText("计算并应用")
         dialog.cancelButton.setText("取消")
-        if not dialog.exec_():
+        choice = dialog.exec_()
+        if choice in (3, 4):
+            self.action_requested.emit("mechanical_capture" if choice == 3 else "mechanical_fit", {})
+            return None
+        if choice != 1:
             return None
         return 2 if speed.isChecked() else 1
 
