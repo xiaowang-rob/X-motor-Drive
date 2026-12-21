@@ -106,6 +106,16 @@ tAfResult af_update(tActiveFlux *o, const tAfSample *s) {
     } else {
         float w=500.f*MATH_ATAN2(f.beta*old.alpha-f.alpha*old.beta,
                                  f.alpha*old.alpha+f.beta*old.beta);
+        // A 2 ms phase difference wraps above pi/2ms. Reject a direction
+        // or rate incompatible with the shorter 0.5 ms baseline.
+        tAb recent=o->history[(k+AF_WINDOW-10u)%AF_WINDOW].flux;
+        float fast=2000.f*MATH_ATAN2(f.beta*recent.alpha-f.alpha*recent.beta,
+                                     f.alpha*recent.alpha+f.beta*recent.beta);
+        if (!(fabsf(fast-w)<500.f)) {
+            o->good=0;
+            r.status=AF_INCONSISTENT;
+            return r;
+        }
         r.speed=w;
         if (!(fabsf(w)>=60.f && fabsf(w)<=1200.f)) {
             r.status=AF_SPEED;
