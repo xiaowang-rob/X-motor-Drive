@@ -106,6 +106,7 @@ CONTROLLER_PAGES = (
 MOTION_SECTIONS = (
     ("速度处理", (Pidx.PARAM_ACCELERATION_LIMIT, Pidx.PARAM_DECELERATION_LIMIT)),
     ("弱磁控制", (
+        Pidx.PARAM_FW_ENABLE,
         Pidx.PARAM_FW_DUTY_THRESHOLD,
         Pidx.PARAM_FWLKP,
         Pidx.PARAM_FWLKI,

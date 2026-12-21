@@ -69,6 +69,7 @@ typedef enum
     PARAM_FW_DUTY_THRESHOLD = 0x4A, /* 弱磁触发阈值 */
     PARAM_FW_CURRENT_RATIO = 0x4B, /* 弱磁电流上限比例 */
     PARAM_CURRENT_FEEDFORWARD = 0x4C, /* 电流环前馈 */
+    PARAM_FW_ENABLE = 0x50, /* 启用弱磁 */
     PARAM_MOTOR_MAX_CURRENT = 0x4D, /* 电机最大电流 */
     PARAM_ALL = 0xFF, /* 全部参数；写入时仅发送此 ID 表示应用全部已写入参数，重置时表示全部重置，不携带 value */
 } eParameter;
@@ -206,10 +207,11 @@ typedef struct
     float fw_duty_threshold;
     float fw_current_ratio;
     uint8_t current_feedforward;
+    bool fw_enable;
     float motor_max_current;
 } tParameter;
 
-#define PARAM_NUM 0x4E
+#define PARAM_NUM 0x51
 
 #define PARAM_FIELDS(X) \
     X(PARAM_MOTOR_TYPE, motor_type, FLD_U8, 0u) \
@@ -275,5 +277,6 @@ typedef struct
     X(PARAM_FW_DUTY_THRESHOLD, fw_duty_threshold, FLD_F32, 0.95f) \
     X(PARAM_FW_CURRENT_RATIO, fw_current_ratio, FLD_F32, 1.0f) \
     X(PARAM_CURRENT_FEEDFORWARD, current_feedforward, FLD_U8, 0u) \
+    X(PARAM_FW_ENABLE, fw_enable, FLD_BOOL, false) \
     X(PARAM_MOTOR_MAX_CURRENT, motor_max_current, FLD_F32, 3.3f)
 #endif

@@ -37,7 +37,7 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
     case MOTOR_SPEED_MODE:
         pi_init(&c->vel, cfg->flux_calibration ? .10f : p->vlkp,
                 cfg->flux_calibration ? .08f : p->vlki, c->medium_dt, -c->imax, c->imax);
-        c->fw_enable = cfg->config.fw_enable;
+        c->fw_enable = p->fw_enable && !cfg->flux_calibration;
         if (c->fw_enable) {
             c->fw_duty_threshold = p->fw_duty_threshold;
             float fw_current_max = c->imax * p->fw_current_ratio;

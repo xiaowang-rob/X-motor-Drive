@@ -400,7 +400,7 @@ static void _config_ctrl(const tAppCmdServices *services, ePort port, const uint
             DEPACK_CTRL_CONFIG_REQUEST(data, cfg.config.torque_control);
             break;
         case MOTOR_SPEED_MODE:
-            DEPACK_CTRL_CONFIG_REQUEST(data, cfg.config.fw_enable);
+            // Preserve the wire layout. The legacy speed control byte is ignored.
 #ifdef XDR_SPEED_ACCEPTANCE
             cfg.speed_current_cap = 2.f;
             cfg.acceleration_cap = 180.f / 14.f;

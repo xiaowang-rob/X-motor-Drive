@@ -391,7 +391,15 @@ static void test_current_limits_and_weakening(void) {
     p.fwlkp = 0;
     p.fwlki = 1;
     tCtrl c;
-    tCmdCfg cfg = {.mode = MOTOR_SPEED_MODE, .config.fw_enable = true};
+    tCmdCfg cfg = {.mode = MOTOR_SPEED_MODE};
+    p.fw_enable = false;
+    ctrl_configure(&c, &p, &timing, &cfg);
+    assert(!c.fw_enable);
+    p.fw_enable = true;
+    cfg.flux_calibration = true;
+    ctrl_configure(&c, &p, &timing, &cfg);
+    assert(!c.fw_enable);
+    cfg.flux_calibration = false;
     ctrl_configure(&c, &p, &timing, &cfg);
     c.qref = p.motor_rated_current;
     ctrl_step(&c, NULL, (tDq){0}, 1.0f, 0.0f);
@@ -684,7 +692,7 @@ static void test_ripple(void) {
     assert(m.ctrl.ripple_ff==0);
     motor_stop(&m);
     cfg.flux_calibration=false;
-    cfg.config.fw_enable=true;
+    p.fw_enable=true;
     p.fwlkp=10;
     p.fw_current_ratio=.6f;
     p.fw_duty_threshold=.8f;

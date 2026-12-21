@@ -106,6 +106,7 @@ typedef struct
     float fw_duty_threshold;
     float fw_current_ratio;
     uint8_t current_feedforward;
+    bool fw_enable;
     float motor_max_current;
 } tLegacyParameter;
 
@@ -157,8 +158,12 @@ static bool find_record(tParamService *param, tRecordBody *out, unsigned *size) 
         unsigned dir = n == LEGACY_SIZE ? offsetof(tLegacyParameter, positive_dir) :
                                           offsetof(tParameter, positive_dir);
         if (((const uint8_t *)&body)[dir] > 1U) continue;
-        if (n == sizeof(tStoredParameter) &&
-            (body.saved.schema != 6 || body.saved.end != 0x58445236U)) continue;
+        if (n == sizeof(tStoredParameter)) {
+            if (body.saved.schema == 6 && body.saved.end == 0x58445236U)
+                body.saved.value.fw_enable = false; // Never import former padding.
+            else if (body.saved.schema != 9 || body.saved.end != 0x58445239U ||
+                     ((const uint8_t *)&body)[offsetof(tParameter,fw_enable)] > 1U) continue;
+        }
         memcpy(out, &body, n);
         *size = n;
         param->sequence = seq;
@@ -245,6 +250,7 @@ bool param_init(tParamService *param) {
         if (param->value.abs_pos_enc == 2U)
             param->value.abs_pos_enc = param_default.abs_pos_enc;
     }
+    param->value.fw_enable = false;
     // One-time migration preserves the old trip point independently of
     // subsequent edits to rated current.
     param->value.motor_max_current = param->value.motor_rated_current *
@@ -261,7 +267,7 @@ bool param_init(tParamService *param) {
 // 保存参数到存储单元
 static bool save_record(tParamService *param, const tParameter *value) {
     struct { tParamHdr hdr; tStoredParameter body; } record = {
-        .body = {.value = *value, .schema = 6, .end = 0x58445236U}
+        .body = {.value = *value, .schema = 9, .end = 0x58445239U}
     };
     _Static_assert(sizeof(record) == PARAM_BLOB_SIZE, "S6 record layout");
     tStorage *s = &param->storage;
@@ -325,6 +331,7 @@ bool param_reset(tParamService *param) {
 
 void param_set(tParamService *param, eParameter para, const uint8_t *value) {
     if (!value || (unsigned)para >= PARAM_NUM || !fields[para].size) return;
+    if (fields[para].type == FLD_BOOL && *value > 1U) return;
     memcpy((uint8_t *)&param->value + fields[para].offset, value, fields[para].size);
 }
 

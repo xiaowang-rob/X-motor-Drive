@@ -9,7 +9,6 @@ typedef struct {
     union {
         bool openloop_speed_control;
         bool torque_control;
-        bool fw_enable;
         bool pvt_enable;
         struct { float kp, kd; } mit;
     } config;

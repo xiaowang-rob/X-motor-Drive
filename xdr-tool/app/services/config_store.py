@@ -69,6 +69,8 @@ class ConfigStore:
             for key in ("PARAM_DCLKP", "PARAM_DCLKI", "PARAM_QCLKP", "PARAM_QCLKI"):
                 if key in params:
                     params[key] = 0.0
+        if any(key.startswith("PARAM_FW") for key in params):
+            params.setdefault("PARAM_FW_ENABLE", False)
         return params
 
     def save(self, name, values):

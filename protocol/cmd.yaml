@@ -323,7 +323,7 @@ commands:
           offset: 0
         - name: control
           type: FLD_U8
-          enum: { normal: 0, field_weakening: 1 }
+          enum: { reserved: 0 }  # Ignored. Use PARAM_FW_ENABLE.
           size: 1
           offset: 1
       pid_position:

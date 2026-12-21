@@ -272,6 +272,16 @@ class UITest(unittest.TestCase):
             config.pivot.items[route].click()
             self.assertIs(config.stack.currentWidget(), tab)
 
+    def test_parameter_weakening(self):
+        service = self.window.device_service
+        page = service.config_page
+        self.addCleanup(page.set_parameter, Pidx.PARAM_FW_ENABLE, page.get_parameter(Pidx.PARAM_FW_ENABLE))
+        for flag in (True, False):
+            page.set_parameter(Pidx.PARAM_FW_ENABLE, flag)
+            self.assertEqual(page.get_parameter(Pidx.PARAM_FW_ENABLE), flag)
+            mode = eMotorState.MOTOR_SPEED_MODE
+            self.assertEqual(service._ctrl_config_payload(mode), codec.pack_ctrl_config(mode, 0))
+
     def test_configuration_structure(self):
         page = self.window.config_page
         self.assertIsInstance(page.motor_scroll, ScrollCard)
@@ -290,7 +300,7 @@ class UITest(unittest.TestCase):
         self.assertEqual(
             [field.protocol_id for field in page.motion_scroll.parameters.values()],
             [Pidx.PARAM_ACCELERATION_LIMIT, Pidx.PARAM_DECELERATION_LIMIT,
-             Pidx.PARAM_FW_DUTY_THRESHOLD, Pidx.PARAM_FWLKP, Pidx.PARAM_FWLKI,
+             Pidx.PARAM_FW_ENABLE, Pidx.PARAM_FW_DUTY_THRESHOLD, Pidx.PARAM_FWLKP, Pidx.PARAM_FWLKI,
              Pidx.PARAM_FW_CURRENT_RATIO],
         )
         self.assertEqual(

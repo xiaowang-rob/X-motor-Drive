@@ -345,7 +345,27 @@ static void test_field_offsets(void) {
     }
 }
 
+static void test_weakening_storage(void) {
+    tParamService p;
+    memset(flash,0xff,sizeof flash);
+    assert(param_init(&p) && !p.value.fw_enable);
+    uint8_t invalid=2;
+    param_set(&p,PARAM_FW_ENABLE,&invalid);
+    assert(!p.value.fw_enable);
+    p.value.fw_enable=true;
+    assert(param_save(&p) && param_init(&p) && p.value.fw_enable);
+    // Old images stored padding here. Even a nonzero byte must import as off.
+    unsigned n=sizeof(tParameter);
+    uint32_t legacy[] = {6,0x58445230U+6};
+    memcpy(flash+16+n,legacy,sizeof legacy);
+    flash[16+offsetof(tParameter,fw_enable)]=0xff;
+    uint32_t crc=crc32(flash+16,n+sizeof legacy);
+    memcpy(flash+12,&crc,sizeof crc);
+    assert(param_init(&p) && !p.recovery_required && !p.value.fw_enable);
+}
+
 int main(void) {
+    test_weakening_storage();
     test_field_offsets();
     test_torn_write();
     test_page_rotation();

@@ -196,6 +196,17 @@ class ProtocolTest(unittest.TestCase):
 
 
 class PresetStorageTests(unittest.TestCase):
+    def test_legacy_weakening_defaults_off(self):
+        import tempfile
+        from pathlib import Path
+        from app.services.config_store import ConfigStore
+        with tempfile.TemporaryDirectory() as folder:
+            store = ConfigStore(Path(folder))
+            store.save("weak", {"PARAM_FW_CURRENT_RATIO": .5})
+            self.assertIs(store.load("weak")["PARAM_FW_ENABLE"], False)
+            store.save("weak", {"PARAM_FW_ENABLE": True})
+            self.assertIs(store.load("weak")["PARAM_FW_ENABLE"], True)
+
     def test_atomic_save_and_reserved_names(self):
         from tempfile import TemporaryDirectory
         from unittest.mock import patch

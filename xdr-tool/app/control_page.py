@@ -472,11 +472,6 @@ class ControlPage(ContentPage):
             self.current_torque_control.set_spec("力矩", "N·m", 5)
 
     def _build_pid_speed_page(self):
-        self.field_weakening_kind = ComboBox()
-        self.field_weakening_kind.setFixedHeight(32)
-        self.field_weakening_kind.addItem("禁用弱磁", userData=0)
-        self.field_weakening_kind.addItem("启用弱磁", userData=1)
-        self.field_weakening_kind.setAccessibleName("模式")
         self.speed_control = self._make_target("速度", "rad/s", 100)
         tools = QHBoxLayout()
         self.speed_watch = PushButton("速度采样")
@@ -502,7 +497,7 @@ class ControlPage(ContentPage):
         for button in (self.speed_watch, self.speed_iq, self.speed_analysis, guide, self.ripple_button):
             tools.addWidget(button)
         tools.addStretch()
-        return self._mode_page(self.field_weakening_kind, self.speed_control, self._page(tools))
+        return self._mode_page(None, self.speed_control, self._page(tools))
 
     def _show_ripple(self):
         if not hasattr(self,"_ripple_dialog"):

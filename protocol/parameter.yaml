@@ -581,6 +581,13 @@ fields:
         - { id_name: CURRENT_FF_OFF, comment: 关闭 }
         - { id_name: CURRENT_FF_L, comment: 电感解耦 }
         - { id_name: CURRENT_FF_FLUX, comment: 电感解耦和反电势 }
+  - field: fw_enable
+    name: 启用弱磁
+    id_name: PARAM_FW_ENABLE
+    id: 0x50
+    unit: ""
+    val_type: FLD_BOOL
+    default: false
   - field: motor_max_current
     name: 电机最大电流
     id_name: PARAM_MOTOR_MAX_CURRENT

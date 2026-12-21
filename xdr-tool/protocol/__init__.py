@@ -77,10 +77,11 @@ class Pidx:
     PARAM_FW_DUTY_THRESHOLD = 74  # 弱磁触发阈值
     PARAM_FW_CURRENT_RATIO = 75  # 弱磁电流上限比例
     PARAM_CURRENT_FEEDFORWARD = 76  # 电流环前馈
+    PARAM_FW_ENABLE = 80  # 启用弱磁
     PARAM_MOTOR_MAX_CURRENT = 77  # 电机最大电流
     PARAM_ALL = 255  # 全部参数；写入时仅发送此 ID 表示应用全部已写入参数，重置时表示全部重置，不携带 value
-    NUM_OF_PARAM = 78  # PARAM总数
-PARAM_NUM = 78
+    NUM_OF_PARAM = 81  # PARAM总数
+PARAM_NUM = 81
 
 class Didx:
     DATA_CURRENT_U = 1  # U相电流
@@ -403,6 +404,7 @@ PARAMETERS = {
     74: ProtocolField(74, 'PARAM_FW_DUTY_THRESHOLD', 'fw_duty_threshold', '弱磁触发阈值', '0~1', 'FLD_F32', 0.95, None),
     75: ProtocolField(75, 'PARAM_FW_CURRENT_RATIO', 'fw_current_ratio', '弱磁电流上限比例', '0~1', 'FLD_F32', 1.0, None),
     76: ProtocolField(76, 'PARAM_CURRENT_FEEDFORWARD', 'current_feedforward', '电流环前馈', '', 'FLD_U8', 0, [('关闭', 0), ('电感解耦', 1), ('电感解耦和反电势', 2)]),
+    80: ProtocolField(80, 'PARAM_FW_ENABLE', 'fw_enable', '启用弱磁', '', 'FLD_BOOL', False, None),
     77: ProtocolField(77, 'PARAM_MOTOR_MAX_CURRENT', 'motor_max_current', '电机最大电流', 'A', 'FLD_F32', 3.3, None),
 }
 PARAM_BY_NAME = {field.id_name: field for field in PARAMETERS.values()}
