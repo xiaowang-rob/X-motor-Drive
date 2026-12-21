@@ -24,6 +24,7 @@ static void af_peak(void) {
     s->correction=(tAb){0};
     af_pending.config=(tAfConfig){motor.param.motor_rs,motor.param.motor_lq,
         motor.param.motor_psif,340000u};
+    af_pending.ld=motor.param.motor_ld;
     const tCtrl *c=&motor.ctrl;
     af_pending.boost=(tBoostInput){c->iref.q,c->imax,c->voltage.d,c->voltage.q,
         c->voltage_limit,gate_drv.Temp,gate_drv.max_temp,c->fw_enable || c->iref.d<0,c->saturated};

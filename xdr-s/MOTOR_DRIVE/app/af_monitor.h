@@ -2,12 +2,14 @@
 #include "sensor/observer/mc_sliding.h"
 #include "control/mc_boost.h"
 #include "gd_dpwm.h"
+#include "sensor/observer/mc_hfi.h"
 
 typedef struct {
     tAfSample sample;
     tAfConfig config;
     tBoostInput boost;
     unsigned margin;
+    float ld;
     float encoder_angle; // NAN if no time-aligned independent reference
 } tAfPacket;
 
@@ -21,6 +23,10 @@ typedef struct {
     float candidate_id;
     tDpCandidate candidate_pwm;
     uint32_t modes[6], clamped[3];
+    tAb candidate_pulse;
+    float selected_angle;
+    eAngleSource source;
+    bool injection_room;
 } tAfTelemetry;
 
 // SWD diagnostic only. Read version before and after, require equal even values,

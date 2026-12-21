@@ -11,6 +11,7 @@ static tActiveFlux observer;
 static tSlidingObserver sliding;
 static tDpHistory dp_history;
 static float candidate_id;
+static tAngleChoice choice;
 volatile tAfTelemetry af_telemetry;
 
 void af_monitor_submit(const tAfPacket *p) {
@@ -26,6 +27,7 @@ void af_monitor_submit(const tAfPacket *p) {
 static void publish(const tAfPacket *p,tAfResult r,unsigned drops,bool changed) {
     bool lost=changed && sliding.tracking;
     if(changed || !observer.primed) {
+        choice=(tAngleChoice){0};
         candidate_id=0;
         dp_history=(tDpHistory){0};
     }
@@ -35,6 +37,16 @@ static void publish(const tAfPacket *p,tAfResult r,unsigned drops,bool changed) 
     float error=y.tracking && isfinite(p->encoder_angle) && fabsf(p->encoder_angle)<=MATH_2PI ?
         MATH_ANGLE_PI(y.angle-p->encoder_angle) : NAN;
     float cross=y.tracking ? af_encoder_error(&r,y.angle) : NAN;
+    // No synchronized applied pulses on the live path. Never substitute
+    // encoder feedback or unmodulated current for a qualified HFI angle.
+    float high=isfinite(cross) && fabsf(cross)<.174533f ? y.angle : NAN;
+    angle_choice(&choice,p->sample.sequence,NAN,high,y.speed,false);
+    tAb pulse={0};
+    const tBoostInput *b=&p->boost;
+    float lq=p->config.lq;
+    bool room=observer.primed && !b->weakening && !b->saturated &&
+        isfinite(p->ld) && p->ld>0 && fabsf(p->ld-lq)>=.05f*(p->ld+lq) &&
+        hfi_candidate(p->sample.sequence,(tAb){b->vd,b->vq},b->vmax,.25f,&pulse);
     tDpCandidate dp={0};
     if(observer.primed) {
         // Evaluation assumptions only: 0.5 A, 100 timer ticks, 40 carrier periods.
@@ -49,6 +61,10 @@ static void publish(const tAfPacket *p,tAfResult r,unsigned drops,bool changed) 
     af_telemetry.losses+=r.lost;
     ++af_telemetry.processed;
     af_telemetry.result=r;
+    af_telemetry.injection_room=room;
+    af_telemetry.candidate_pulse=pulse;
+    af_telemetry.source=choice.source;
+    af_telemetry.selected_angle=choice.angle;
     af_telemetry.sliding=y;
     af_telemetry.sliding_error=error;
     af_telemetry.flux_minus_sliding=cross;
