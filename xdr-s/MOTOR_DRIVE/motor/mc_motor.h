@@ -72,6 +72,7 @@ bool motor_cmd_set(tMotorCtrl *motor, const tCmdValue *cmd);
 /* 服务层调用此接口立即关断 PWM。 */
 void motor_stop(tMotorCtrl *motor);
 void motor_zero(tMotorCtrl *motor);
+bool motor_rl_precision_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 // 保留三方向扫幅入口供对照验证。
 bool motor_rl_sweep_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);

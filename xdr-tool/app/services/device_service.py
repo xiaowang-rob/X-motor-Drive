@@ -212,7 +212,7 @@ class DeviceService(QObject):
         self._write_timer.stop()
         self._write_steps.clear()
         self._write_locked = False
-        self._psif_timer.stop()
+        self._set_psif_running(False)
         self._connected = False
         self._position_limit_timer.stop()
         self._position_limit_target = None
@@ -332,7 +332,7 @@ class DeviceService(QObject):
                 if failure is not None:
                     self._event(f"{name} 失败：{failure}")
                 elif cmd_id == CmdId.CMD_RL_TUNNING:
-                    self._event("RL 校准完成，Rs、等效电感和电流环增益已应用，可核对后保存")
+                    self._event("RL 校准完成，Rs、电感和电流环增益已应用，可核对后保存")
                     for parameter in (
                         Pidx.PARAM_MOTOR_RS, Pidx.PARAM_MOTOR_LD, Pidx.PARAM_MOTOR_LQ,
                         Pidx.PARAM_CLBW_COEF, Pidx.PARAM_DCLBW, Pidx.PARAM_QCLBW,
@@ -648,7 +648,15 @@ class DeviceService(QObject):
                 self._psif_action(command)
                 return
             try:
+                precise = command == "rl_precision"
+                if precise:
+                    if not self._connected or not self.serial.is_usb:
+                        self._host("精确RL校准需要 USB 连接")
+                        return
+                    command = CmdId.CMD_RL_TUNNING
                 data = codec.pack_calibration(command, payload.get("values") or {})
+                if precise:
+                    data = b"\xa1" + data
             except (KeyError, TypeError, ValueError, OverflowError, struct.error) as error:
                 self._host(f"校准输入无效：{error}")
                 return
@@ -658,6 +666,13 @@ class DeviceService(QObject):
             )
         elif action == "calibration_invalid":
             self._host(f"校准输入无效：{payload.get('error')}")
+
+    def _set_psif_running(self, running):
+        if running:
+            self._psif_timer.start()
+        else:
+            self._psif_timer.stop()
+        self.config_page.motor_calibration.set_psif_running(running)
 
     def _psif_action(self, action):
         if not self._connected or not self.serial.is_usb:
@@ -671,11 +686,11 @@ class DeviceService(QObject):
             "psif_stop": b"\xb6\x03",
         }[action]
         if action == "psif_stop":
-            self._psif_timer.stop()
+            self._set_psif_running(False)
         if self._send_payload(CmdId.CMD_PSIF_TUNNING, request, "ψf 校准"):
             if action == "psif_start":
                 self._psif_deadline = monotonic() + 0.35
-                self._psif_timer.start()
+                self._set_psif_running(True)
 
     def _poll_psif(self):
         if monotonic() >= self._psif_deadline:
@@ -690,7 +705,7 @@ class DeviceService(QObject):
         )
         psi, request, speed, frames, missed, peak, vdc, id_fb, iq_fb, _ = values
         if ack != FbId.FB_EXECUTE:
-            self._psif_timer.stop()
+            self._set_psif_running(False)
             self._event(f"ψf 请求被拒绝（校准状态 {result}）")
             return
         if mode:
@@ -700,7 +715,7 @@ class DeviceService(QObject):
                 f"ωe {speed:.1f} rad/s，iq {iq_fb:.2f}/{request:.2f} A"
             )
             return
-        self._psif_timer.stop()
+        self._set_psif_running(False)
         states = ("已释放", "候选", "配置无效", "保护停机", "反馈无效",
                   "测量超时", "拟合失败", "已中止", "扫速完成", "校准完成")
         reasons = ("", "相电流超限", "母线电压超限", "超速", "母线数据过期", "配对帧缺失")

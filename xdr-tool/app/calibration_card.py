@@ -32,7 +32,7 @@ class CalibrationCard(PlainCard):
 
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(8)
+        row.setSpacing(5)
 
         self.help_button = icon_action(FIF.INFO, f"{spec.scope}说明")
         self.help_button.clicked.connect(self._show_help)
@@ -50,7 +50,7 @@ class CalibrationCard(PlainCard):
                 editor = LineEdit()
                 editor.setText(default)
                 editor.setFixedHeight(32)
-                editor.setMinimumWidth(80)
+                editor.setMinimumWidth(54)
                 editor.setAccessibleName(label.text())
                 label.setBuddy(editor)
                 row.addWidget(label)
@@ -59,7 +59,16 @@ class CalibrationCard(PlainCard):
 
         for command, text in spec.actions:
             button = preview_button(text)
-            button.setIcon(FIF.UPDATE)
+            if command == "controller":
+                button.setProperty("deviceAction", False)
+                button.setEnabled(False)
+                button.setToolTip("当前固件暂不支持 PID / MIT 校准")
+                row.addWidget(button)
+                continue
+            if command == "psif_start":
+                self.psif_button = button
+            if command == "rl_precision":
+                button.setToolTip("先完成观测器校准，固定转子，使用 USB 和 3～5 A 校准电流")
             button.setProperty("calibrationScope", spec.scope)
             button.setProperty("calibrationCommand", command)
             button.clicked.connect(lambda _=False, b=button: self._emit_action(b))
@@ -67,11 +76,18 @@ class CalibrationCard(PlainCard):
 
         self.content.addLayout(row)
 
+    def set_psif_running(self, running):
+        self.psif_button.setText("停止PSIF" if running else "PSIF校准")
+        self.psif_button.setProperty("calibrationCommand", "psif_stop" if running else "psif_start")
+
     def _emit_action(self, button):
         command = button.property("calibrationCommand")
         values = {}
         try:
             for key, editor in self.inputs.items():
+                fields = ("tune_current",) if command == "rl_precision" else CALIBRATION_FIELDS.get(command, ())
+                if key not in fields:
+                    continue
                 try:
                     value = float(editor.text().strip())
                 except ValueError:
@@ -84,6 +100,8 @@ class CalibrationCard(PlainCard):
                     )
                 if value <= 0:
                     raise ValueError(f"{editor.accessibleName()}必须大于 0")
+                if command == "rl_precision" and not 3 <= value <= 5:
+                    raise ValueError("精确RL校准需要 3～5 A 的校准电流")
                 values[key] = value
         except (TypeError, ValueError) as error:
             self.action_requested.emit(

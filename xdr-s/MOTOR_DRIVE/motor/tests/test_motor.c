@@ -1108,6 +1108,43 @@ static void run_spectral_rl(tMotorCtrl *motor, tMock *mock, float rs, float indu
     }
 }
 
+static void test_precision_rl(void) {
+    const tMotorRlLimits limits = {.min_voltage=12,.max_voltage=30,.max_current=5};
+    for (int failure=0; failure<3; ++failure) {
+        tMotorCtrl m;
+        tMock mock;
+        tParameter p=parameters();
+        p.motor_rated_current=5;
+        p.motor_rs=.09f;
+        p.motor_ld=p.motor_lq=9.4e-6f;
+        fixture(&m,&mock,p);
+        mock.sample.vbus=16;
+        mock.sample.pwm_period=4249;
+        mock.sample.angle_timed=true;
+        mock.sample.angle_valid=failure!=1;
+        assert(!motor_rl_precision_start(&m,2,limits));
+        assert(motor_rl_precision_start(&m,5,limits));
+        if (failure==2) {
+            for (int j=0;j<30;j++) motor_tick(&m);
+            assert(m.rl.precision.seeded);
+            mock.sample.angle+=.1f;
+        }
+        run_spectral_rl(&m,&mock,.08f,9e-6f);
+        assert(!mock.enabled);
+        if (failure) {
+            assert(m.rl.state==MOTOR_RL_FAILED && !motor_rl_apply(&m,&p));
+            continue;
+        }
+        assert(m.rl.state==MOTOR_RL_DONE && m.rl.precision.axis==2);
+        for (int j=0;j<3;j++) NEAR(m.rl.precision.resistance.phase[j],.08f,.002f);
+        assert(!m.rl.precision.split && motor_rl_apply(&m,&p));
+        NEAR(p.motor_rs,.08f,.001f);
+        assert(p.motor_ld==p.motor_lq);
+        assert(motor_rl_start(&m,5,limits) && !m.rl.precision.active);
+        motor_rl_abort(&m,CAL_ABORTED);
+    }
+}
+
 static void test_combined_rl_apply(void) {
     const tMotorRlLimits limits = {.min_voltage=12, .max_voltage=30, .max_current=5};
     for (int failure = 0; failure <= 2; ++failure) {
@@ -2070,6 +2107,7 @@ int main(int argc, char **argv) {
     test_rs_staircase();
 #endif
     test_rl_current_sweep();
+    test_precision_rl();
     test_combined_rl_apply();
     test_rl_searches_above_low_impedance_prior();
     test_rl_applies_spectral_results();

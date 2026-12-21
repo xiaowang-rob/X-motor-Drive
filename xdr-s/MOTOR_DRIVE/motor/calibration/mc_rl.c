@@ -98,11 +98,14 @@ static void rs_begin(tMotorRl *t, float current) {
 }
 
 static bool rl_spectral_start(tMotorCtrl *motor, float current, tMotorRlLimits limits,
-                              bool apply_allowed) {
+                              bool apply_allowed, bool precise) {
     if (!rl_can_start(motor, current, limits))
         return false;
 
     tMotorRl *tune = &motor->rl;
+    if (precise && (!motor->sensor.encoder_enabled || !(motor->sensor.polepairs > 0) ||
+        !isfinite(motor->sensor.commutation_offset))) return false;
+    tune->precision = (tPrecisionRl){.active=precise};
     xmc_cfg_t *cfg = &tune->spectral_cfg;
     xmc_default_config(cfg);
     cfg->fs = 1.0f / motor->timing.dt;
@@ -143,6 +146,8 @@ static bool rl_spectral_start(tMotorCtrl *motor, float current, tMotorRlLimits l
     if (current >= 3 && current <= 5 && motor->timing.dt == 0.00005f &&
         0.75f * current * cfg->rs_est <= 0.65f)
         rs_begin(tune, current);
+    else if (precise)
+        return false;
     return rl_activate(motor, limits, true, apply_allowed);
 }
 
@@ -153,6 +158,7 @@ bool motor_low_rs_start(tMotorCtrl *motor, unsigned axis, tMotorRlLimits limits)
         motor->timing.dt != .00005f)
         return false;
     tMotorRl *t = &motor->rl;
+    t->precision = (tPrecisionRl){0};
     rs_begin(t, limit);
     t->rs_only = true;
     t->low_axis = axis;
@@ -169,6 +175,7 @@ bool motor_rs_bench_start(tMotorCtrl *motor, float current, tMotorRlLimits limit
         motor->timing.dt != 0.00005f)
         return false;
     tMotorRl *t = &motor->rl;
+    t->precision = (tPrecisionRl){0};
     rs_begin(t, current);
     t->rs_only = true;
     t->low_axis = 0;
@@ -181,11 +188,15 @@ bool motor_rs_bench_start(tMotorCtrl *motor, float current, tMotorRlLimits limit
 #endif
 
 bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits) {
-    return rl_spectral_start(motor, current, limits, true);
+    return rl_spectral_start(motor, current, limits, true, false);
+}
+
+bool motor_rl_precision_start(tMotorCtrl *motor, float current, tMotorRlLimits limits) {
+    return rl_spectral_start(motor, current, limits, true, true);
 }
 
 bool motor_rl_diagnostic_start(tMotorCtrl *motor, float current, tMotorRlLimits limits) {
-    return rl_spectral_start(motor, current, limits, false);
+    return rl_spectral_start(motor, current, limits, false, false);
 }
 
 void motor_rl_abort(tMotorCtrl *motor, eCalibrationResult result) {
@@ -236,9 +247,35 @@ void motor_rl_poll(tMotorCtrl *motor) {
             motor_rl_abort(motor, CAL_INVALID_DATA);
             return;
         }
-        xmc_start_l(&tune->spectral, rs_fit.ohm, rs_fit.rms_v/span, rs_fit.direction);
+        tPrecisionRl *p = &tune->precision;
+        if (p->active) {
+            p->slope[p->axis] = rs_fit.ohm;
+            p->residual = fmaxf(p->residual, rs_fit.rms_v/span);
+            p->consistency = fmaxf(p->consistency, rs_fit.direction);
+            if (p->axis < 2) {
+                ++p->axis;
+                p->command = 0;
+                tune->spectral.v_alpha = tune->spectral.v_beta = 0;
+                rs_begin(tune, tune->diagnostic_limit);
+                uint32_t key = bsp_critical_enter();
+                if (tune->state == MOTOR_RL_RUNNING) tune->solve_pending = false;
+                bsp_critical_exit(key);
+                return;
+            }
+            if (!star_resistance(p->slope, &p->resistance)) {
+                motor_rl_abort(motor, CAL_INVALID_DATA);
+                return;
+            }
+            xmc_start_l(&tune->spectral, p->resistance.rs, p->residual, p->consistency);
+        } else {
+            xmc_start_l(&tune->spectral, rs_fit.ohm, rs_fit.rms_v/span, rs_fit.direction);
+        }
     } else {
         xmc_poll(&tune->spectral);
+        tPrecisionRl *p = &tune->precision;
+        if (p->active && xmc_finished(&tune->spectral))
+            p->split = rotor_inductance(&tune->spectral, p->theta, p->maximum_motion,
+                                         p->seeded, &p->inductance);
     }
     uint32_t token = bsp_critical_enter();
     if (tune->state == MOTOR_RL_RUNNING && tune->solve_pending) {
@@ -298,6 +335,26 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         ub = motor->pwm.voltage.beta * ratio;
     }
     if (tune->diagnostic) {
+        tPrecisionRl *p = &tune->precision;
+        if (p->active) {
+            if (!sample->angle_timed || !sample->angle_valid || !isfinite(sample->angle) ||
+                !sample->pwm_period || phase_peak > tune->diagnostic_limit) {
+                motor_rl_abort(motor, phase_peak > tune->diagnostic_limit ?
+                               CAL_OVERCURRENT : CAL_INVALID_DATA);
+                return false;
+            }
+            float theta = sensor_electrical_angle(&motor->sensor, sample->angle, 0);
+            if (!p->seeded) {
+                p->theta = theta;
+                p->seeded = true;
+            }
+            float motion = fabsf(MATH_ANGLE_PI(theta-p->theta));
+            if (!(motion <= .035f)) {
+                motor_rl_abort(motor, CAL_INVALID_DATA);
+                return false;
+            }
+            p->maximum_motion = fmaxf(p->maximum_motion, motion);
+        }
         const float *i = motor->sensor.is;
         xmc_t *spectral = &tune->spectral;
         xmc_phase_t previous = spectral->phase;
@@ -332,7 +389,15 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
                 spectral->v_beta = y*tune->low_command;
             } else
 #endif
+            if (p->active) {
+                float x = p->axis ? -.5f : 1.f;
+                float y = p->axis == 0 ? 0.f : (p->axis == 1 ? MATH_SQRT3_2 : -MATH_SQRT3_2);
+                running = rs_tick(x*ua+y*ub, i[p->axis], &p->command, false);
+                spectral->v_alpha = x*p->command;
+                spectral->v_beta = y*p->command;
+            } else {
                 running = rs_tick(ua, i[0], &spectral->v_alpha, false);
+            }
             if (running)
                 return true;
             if (rs_trace.count != 14) {
@@ -492,8 +557,13 @@ bool motor_rl_apply(tMotorCtrl *motor, tParameter *param) {
         if (!result->r_valid || !result->l0_valid)
             return false;
         p->motor_rs = result->Rs;
-        // 主轴身份尚未独立标定，d/q 电流环使用已验证的等效电感。
-        p->motor_ld = p->motor_lq = result->L0;
+        const tPrecisionRl *fit = &tune->precision;
+        if (fit->active && fit->split) {
+            p->motor_ld = fit->inductance.ld;
+            p->motor_lq = fit->inductance.lq;
+        } else {
+            p->motor_ld = p->motor_lq = result->L0;
+        }
     } else {
         p->motor_rs = tune->rl_ctx.out.rs;
         p->motor_ld = tune->rl_ctx.out.ldq[0];

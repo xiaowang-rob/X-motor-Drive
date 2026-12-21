@@ -4,6 +4,7 @@
 #include "tune_alg.h"
 #include "cmd_list.h"
 #include "xmotor_calib.h"
+#include "mc_phase_fit.h"
 
 typedef enum {
     MOTOR_RL_IDLE,
@@ -42,6 +43,7 @@ typedef struct {
     xmc_phase_t diagnostic_overcurrent_phase;
     xmc_cfg_t spectral_cfg;
     xmc_t spectral;
+    tPrecisionRl precision;
 } tMotorRl;
 
 typedef struct { float target, u, i, ripple, drift; } tRsPoint;

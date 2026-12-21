@@ -133,12 +133,11 @@ CALIBRATIONS = {
         with_inputs=True,
         actions=(
             (CmdId.CMD_RL_TUNNING, "RL校准"),
-            (CmdId.CMD_RL_DIAGNOSTIC, "RL参数诊断"),
+            ("rl_precision", "精确RL校准"),
         ),
         help_text=(
             "-------RL 校准-------\n"
             "测量 Rs 和 L0，两项均合格后应用电机参数和电流环增益。\n20 kHz、3～5 A 且预估激励电压足够时采用阶梯测阻，其余情况采用频域测阻。\n电流输入为相电流上限，请在电机与驱动器允许范围内设置。\n"
-            "-------RL 参数诊断-------\n测量 Rs 和 L0，结果仅显示，校准电流为硬上限。\n"
             "请先固定转子。完成后核对读回的参数，再保存到设备。"
         ),
     ),
@@ -302,17 +301,20 @@ class ConfigPage(TabbedPage):
         self.motor_scroll = ScrollCard("电机参数")
         self.motor_scroll.add_protocol_fields(*MOTOR_PARAMS)
         layout.addWidget(self.motor_scroll, 1)
-        self.motor_calibration = CalibrationCard(CALIBRATIONS["motor"])
-        layout.addWidget(self.motor_calibration)
-        self.psif_calibration = CalibrationCard(CalibrationSpec(
-            scope="ψf 磁链校准（USB）",
-            actions=(("psif_start", "正转校准"), ("psif_status", "查询"),
-                     ("psif_stop", "停止")),
-            help_text="支持 14 极对、SPI 编码器、额定电流至少 2 A 的电机。先完成编码器与 RL 校准。"
+        motor, observer = CALIBRATIONS["motor"], CALIBRATIONS["observer"]
+        self.motor_calibration = CalibrationCard(CalibrationSpec(
+            scope="电机校准", with_inputs=True,
+            actions=(motor.actions[0], *observer.actions, motor.actions[1],
+                     ("psif_start", "PSIF校准"), ("controller", "控制器校准")),
+            help_text=motor.help_text + "\n\n观测器校准\n" + observer.help_text +
+                      "\n\n精确RL校准（USB）\n先完成基础 RL 和观测器校准，再固定转子。"
+                      "使用 3～5 A 范围内且不超过额定值的校准电流，要求 20 kHz 和有效的编码器反馈。"
+                      "分三个方向测阻，双频测量电感。轴向不可信时保留等效电感 L0。"
+                      "未接编码器时跳过精确 RL。核对 RAM 参数后手动保存。\n\n" + "支持 14 极对、SPI 编码器、额定电流至少 2 A 的电机。先完成编码器与 RL 校准。"
                       "请固定外壳，保持转子空载、轴端净空。正转目标最高约 215 rpm，期间保持 USB 连接。"
                       "成功后磁链立即应用到 RAM，核对后手动保存。",
         ))
-        layout.addWidget(self.psif_calibration)
+        layout.addWidget(self.motor_calibration)
 
     def _build_observer(self):
         layout = self.add_tab("observer", "观测器")
@@ -322,8 +324,6 @@ class ConfigPage(TabbedPage):
             card.add_protocol_fields(*params)
             self.observer_nav.add_page(title, page_with(card))
         layout.addWidget(self.observer_nav, 1)
-        self.observer_calibration = CalibrationCard(CALIBRATIONS["observer"])
-        layout.addWidget(self.observer_calibration)
 
     def _build_controller(self):
         layout = self.add_tab("controller", "控制器")

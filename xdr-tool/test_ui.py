@@ -304,18 +304,14 @@ class UITest(unittest.TestCase):
         )
 
         self.assertEqual(
-            set(page.motor_calibration.inputs), {"tune_current"})
+            set(page.motor_calibration.inputs), {"tune_current", "tune_vel"})
         self.assertFalse(page.motor_calibration.parameters)
         self.assertEqual(
             {button.text() for button in page.motor_calibration.findChildren(PushButton)},
-            {"RL校准", "RL参数诊断"},
+            {"RL校准", "观测器校准", "精确RL校准", "PSIF校准", "控制器校准"},
         )
         self.assertIsInstance(page.motor_calibration.help_button, ToolButton)
         self.assertIn("电机校准", page.motor_calibration.spec.scope)
-        self.assertIn("观测器校准", page.observer_calibration.spec.scope)
-        self.assertIn("电机额定电流", page.observer_calibration.spec.help_text)
-        self.assertIn("降低扫描速度", page.observer_calibration.spec.help_text)
-        self.assertEqual(set(page.observer_calibration.inputs), {"tune_current", "tune_vel"})
         unsupported = {CmdId.CMD_MECH_TUNNING, CmdId.CMD_PID_TUNNING, CmdId.CMD_MIT_TUNNING}
         for card in page.findChildren(CalibrationCard):
             self.assertFalse(unsupported.intersection(cmd for cmd, _ in card.spec.actions))

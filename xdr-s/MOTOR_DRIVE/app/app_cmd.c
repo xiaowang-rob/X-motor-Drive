@@ -699,7 +699,10 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
                 break;
             }
 #endif
-            const float current = len == 4U ? payload_f32(data) : 0.0f;
+            // A separate tagged USB request leaves the original four-byte RL command intact.
+            const bool precise = cmd_id == CMD_RL_TUNNING && port == PORT_USB &&
+                                 len == 5U && data[0] == 0xA1U;
+            const float current = precise ? payload_f32(data+1) : len == 4U ? payload_f32(data) : 0.0f;
             tMotorRlLimits limits = {
                 .min_voltage = services->gate->min_voltage,
                 .max_voltage = services->gate->max_voltage,
@@ -714,7 +717,9 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             } else if (!gd_can_enable(services->gate) ||
                        !(cmd_id == CMD_RL_DIAGNOSTIC
                          ? motor_rl_diagnostic_start(motor, current, limits)
-                         : motor_rl_start(motor, current, limits))) {
+                         : precise ? (em_feedback_ready(services->enc) &&
+                                      motor_rl_precision_start(motor, current, limits))
+                                   : motor_rl_start(motor, current, limits))) {
                 _rl_reply(services, port, cmd_id, CAL_NOT_READY, NULL);
             } else {
                 calibration_started(port, cmd_id);
