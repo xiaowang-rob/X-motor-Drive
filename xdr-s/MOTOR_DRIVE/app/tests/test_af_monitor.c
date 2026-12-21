@@ -7,6 +7,7 @@ static void submit(unsigned k,float rs) {
     float theta=.007f*k;
     float v=140.f*.000664f;
     tAfPacket p={
+        .boost={1,5,1,2,12,30,70,false,false},.margin=534,
         .config={rs,26.69e-6f,.000664f,17000},
         .sample={.sequence=k,.pwm_sequence=k,.current_tick=k*8500,.bus_tick=k*8500,
             .compare={2125,2125,2125},.period=4249,.bus=24,.valid=true,
@@ -22,9 +23,13 @@ int main(void) {
         if(k%4==3) af_monitor_poll();
     }
     assert(af_telemetry.result.status==AF_TRACKING && fabsf(af_telemetry.encoder_error)<.01f);
+    assert(af_telemetry.paired && fabsf(af_telemetry.flux_minus_sliding)<.01f);
+    assert(af_telemetry.candidate_id==.5f && af_telemetry.modes[DP_BASE]==10000);
     assert(af_telemetry.version==20000 && !af_telemetry.losses);
     for(unsigned k=10000;k<10017;k++) submit(k,.19f);
     af_monitor_poll();
+    assert(af_telemetry.sliding_losses==1 && isnan(af_telemetry.sliding_error));
+    assert(!af_telemetry.candidate_id && isnan(af_telemetry.flux_minus_sliding));
     assert(af_telemetry.dropped==1 && af_telemetry.losses==1);
     assert(af_telemetry.result.status==AF_GAP && isnan(af_telemetry.encoder_error));
     for(unsigned k=10017;k<20017;k++) {

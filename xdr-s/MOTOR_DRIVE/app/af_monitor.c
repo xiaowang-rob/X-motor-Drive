@@ -1,4 +1,5 @@
 #include "af_monitor.h"
+#include "bsp_math.h"
 #include <stdatomic.h>
 #include <math.h>
 
@@ -7,6 +8,9 @@ _Static_assert(ATOMIC_INT_LOCK_FREE==2,"ISR must not wait on an atomic lock");
 static tAfPacket queue[DEPTH];
 static atomic_uint written, read_count, dropped;
 static tActiveFlux observer;
+static tSlidingObserver sliding;
+static tDpHistory dp_history;
+static float candidate_id;
 volatile tAfTelemetry af_telemetry;
 
 void af_monitor_submit(const tAfPacket *p) {
@@ -19,7 +23,24 @@ void af_monitor_submit(const tAfPacket *p) {
     atomic_store_explicit(&written,w+1,memory_order_release);
 }
 
-static void publish(const tAfPacket *p,tAfResult r,unsigned drops) {
+static void publish(const tAfPacket *p,tAfResult r,unsigned drops,bool changed) {
+    bool lost=changed && sliding.tracking;
+    if(changed || !observer.primed) {
+        candidate_id=0;
+        dp_history=(tDpHistory){0};
+    }
+    if(changed) sliding=(tSlidingObserver){0};
+    tSlidingResult y=sliding_step(&sliding,&observer);
+    y.lost |= lost;
+    float error=y.tracking && isfinite(p->encoder_angle) && fabsf(p->encoder_angle)<=MATH_2PI ?
+        MATH_ANGLE_PI(y.angle-p->encoder_angle) : NAN;
+    float cross=y.tracking ? af_encoder_error(&r,y.angle) : NAN;
+    tDpCandidate dp={0};
+    if(observer.primed) {
+        // Evaluation assumptions only: 0.5 A, 100 timer ticks, 40 carrier periods.
+        candidate_id=boost_step(candidate_id,.5f,p->boost);
+        dp=dpwm1_step(&dp_history,p->sample.compare,p->sample.period,p->margin,100,40);
+    }
     ++af_telemetry.version;
     atomic_thread_fence(memory_order_release);
     af_telemetry.sequence=p->sample.sequence;
@@ -28,6 +49,19 @@ static void publish(const tAfPacket *p,tAfResult r,unsigned drops) {
     af_telemetry.losses+=r.lost;
     ++af_telemetry.processed;
     af_telemetry.result=r;
+    af_telemetry.sliding=y;
+    af_telemetry.sliding_error=error;
+    af_telemetry.flux_minus_sliding=cross;
+    af_telemetry.sliding_losses+=y.lost;
+    af_telemetry.paired+=isfinite(cross)!=0;
+    af_telemetry.candidate_id=candidate_id;
+    af_telemetry.candidate_pwm=dp;
+    if(observer.primed) {
+        ++af_telemetry.modes[dp.mode];
+        if(dp.mode==DP_LOW || dp.mode==DP_HIGH)
+            for(int j=0;j<3;j++)
+                if(!dp.compare[j] || dp.compare[j]>p->sample.period) ++af_telemetry.clamped[j];
+    }
     af_telemetry.encoder_error=af_encoder_error(&r,p->encoder_angle);
     atomic_thread_fence(memory_order_release);
     ++af_telemetry.version;
@@ -45,7 +79,7 @@ void af_monitor_poll(void) {
             atomic_store_explicit(&read_count,w,memory_order_release);
             tAfResult lost={.status=AF_GAP,.angle=NAN,.lost=observer.tracking};
             af_reset(&observer);
-            publish(&last,lost,drops);
+            publish(&last,lost,drops,true);
             break;
         }
         tAfPacket p=queue[rd%DEPTH];
@@ -58,6 +92,6 @@ void af_monitor_poll(void) {
         if(changed) af_init(&observer,c);
         tAfResult result=af_update(&observer,&p.sample);
         result.lost |= lost;
-        publish(&p,result,drops);
+        publish(&p,result,drops,changed);
     }
 }

@@ -24,6 +24,10 @@ static void af_peak(void) {
     s->correction=(tAb){0};
     af_pending.config=(tAfConfig){motor.param.motor_rs,motor.param.motor_lq,
         motor.param.motor_psif,340000u};
+    const tCtrl *c=&motor.ctrl;
+    af_pending.boost=(tBoostInput){c->iref.q,c->imax,c->voltage.d,c->voltage.q,
+        c->voltage_limit,gate_drv.Temp,gate_drv.max_temp,c->fw_enable || c->iref.d<0,c->saturated};
+    af_pending.margin=CUR_HALF_TICKS+(unsigned)((GATE_T_DIED+GATE_T_NOISE)*170000000.f+1.f);
     uint32_t age=s->current_tick-enc_manager.raw_sample.ts_us*170u;
     af_pending.encoder_angle=enc_manager.raw_sample.referenced && age<=170000u ?
         sensor_electrical_angle(&motor.sensor,enc_manager.theta_r,(float)age/170000000.f) : NAN;
