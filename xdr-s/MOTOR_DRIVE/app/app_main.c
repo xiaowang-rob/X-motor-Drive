@@ -26,6 +26,9 @@ static tGateDrv gate_drv;
 static tEncManager enc_manager;
 static tComm comm;
 static tObsDataService obs_service;
+#if XDR_AF_MONITOR
+#include "af_capture.h"
+#endif
 
 static bool motor_diagnostic_running(void) {
     return motor.rl.state == MOTOR_RL_RUNNING && motor.rl.diagnostic;
@@ -566,6 +569,9 @@ static void arm_current_frame(void) {
     }
 #endif
     control_slot = sample_ready && sample_armed ? RUN_PEAK : SKIP_PEAK;
+#if XDR_AF_MONITOR
+    af_valley(sample_ready && sample_armed);
+#endif
 #if XDR_LOSS_TRIAL == 2
     loss_cache.q = motor.ctrl.iref.q;
     loss_cache.valid = control_slot == RUN_PEAK && gate_drv.enable && loss_mode() &&
@@ -753,6 +759,9 @@ static void sweep_tick(bool ready) {
 #endif
 
 static void motors_main_tick(void) {
+#if XDR_AF_MONITOR
+    af_peak();
+#endif
 #if defined(XDR_SPEED_ACCEPTANCE) || defined(XDR_POSITION_ACCEPTANCE)
     static unsigned ticks;
 #ifdef XDR_POSITION_ACCEPTANCE
@@ -1078,6 +1087,9 @@ void app_main_start(void) {
         motor_rl_poll(&motor);
         app_cmd_loop_task(&cmd_services);
         em_loop_task(&enc_manager);
+#if XDR_AF_MONITOR
+        af_monitor_poll();
+#endif
         fault_log_led(gate_drv.fault, gate_drv.enable);
     }
 }
