@@ -284,7 +284,7 @@ CALIBRATION_FIELDS = {
     CmdId.CMD_RL_TUNNING: ("tune_current",),
     CmdId.CMD_RL_DIAGNOSTIC: ("tune_current",),
     CmdId.CMD_PSIF_TUNNING: ("tune_vel",),
-    CmdId.CMD_MECH_TUNNING: ("tune_current", "tune_vel"),
+    CmdId.CMD_MECH_TUNNING: (),  # dedicated opt-in only
     CmdId.CMD_OBS_TUNNING: ("tune_current", "tune_vel"),
     CmdId.CMD_PID_TUNNING: ("scope",),
     CmdId.CMD_MIT_TUNNING: ("tune_current", "tune_vel"),
@@ -337,13 +337,26 @@ def unpack_rl_diagnostic(payload):
     return failure, flags, r_status, l_status, rs, l0, residual, stage, peak, limit
 
 
+def pack_mechanical_sweep(kt):
+    if _finite(kt) <= 0:
+        raise ValueError("请输入有效 Kt")
+    return pack_single(kt)
+
+
 def pack_calibration(command, values):
     """校准输入直接放入命令 payload，不经过参数读写协议。"""
     if command == CmdId.CMD_PID_TUNNING:
         scope = values.get("scope")
         if type(scope) is not int or scope not in (1, 2):
             raise ValueError("控制器整定范围无效")
-        return bytes([scope])
+        if scope == 1:
+            return bytes([scope])
+        kt, j, b = (_finite(values.get(key, 0)) for key in ("kt", "j", "b"))
+        if kt <= 0 or j <= 0 or b < 0 or "b" not in values:
+            raise ValueError("速度环需要有效的 Kt、J 和 B")
+        return bytes([scope]) + pack_single(kt) + pack_single(j) + pack_single(b)
+    if command == CmdId.CMD_MECH_TUNNING:
+        raise ValueError("主动机械辨识需单独确认")
     fields = CALIBRATION_FIELDS.get(command)
     if fields is None:
         raise ValueError("未知校准命令")

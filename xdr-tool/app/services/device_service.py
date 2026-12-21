@@ -53,6 +53,13 @@ class DeviceService(QObject):
         self.config_page = window.config_page
         self.control_page = window.control_page
         self.mechanical = Capture()
+        self._mechanical_rx = 0.
+        self._read_model = False
+        self._sweep_waiting = False
+        self._sweep_fit = False
+        self._sweep_timer = QTimer(self)
+        self._sweep_timer.setSingleShot(True)
+        self._sweep_timer.timeout.connect(lambda: self._abort_sweep("主动辨识超时"))
         self.pages = (self.config_page, self.control_page)
 
         self.serial = SerialService(self)
@@ -209,6 +216,9 @@ class DeviceService(QObject):
         self._host(f"正在握手：{entry.get('display', entry.get('device'))}")
 
     def _on_disconnected(self, reason):
+        self._sweep_timer.stop()
+        self._sweep_fit = False
+        self._read_model = False
         self.mechanical.invalidate("连接或配置变化，请重新采集。")
         self._handshake.stop()
         self._cancel_reads()
@@ -241,6 +251,25 @@ class DeviceService(QObject):
 
     # ---------- 接收 ----------
     def _on_frame(self, cmd_id, payload):
+        if cmd_id == CmdId.CMD_MECH_TUNNING and self._sweep_timer.isActive():
+            if self._sweep_waiting:
+                self._abort_sweep("校准响应时序异常")
+                return
+            try:
+                failure = codec.unpack_calibration_feedback(payload)
+            except ValueError as error:
+                self._abort_sweep(str(error))
+                return
+            self._sweep_timer.stop()
+            if failure:
+                self.mechanical.invalidate(failure)
+                self._event(f"主动辨识失败：{failure}")
+            else:
+                self._drain_stream()
+                self._sweep_fit = True
+            self._wave_map = {}
+            self._set_subscription()
+            return
         if cmd_id == CmdId.CMD_FAULT_LOG:
             text = self._decode_text(payload)
             self._terminal(text)
@@ -340,6 +369,10 @@ class DeviceService(QObject):
                                       Pidx.PARAM_QCLKP, Pidx.PARAM_QCLKI,
                                       Pidx.PARAM_CFALPHA, Pidx.PARAM_VLKP, Pidx.PARAM_VLKI):
                         self._read_parameter(parameter)
+                    if self._read_model:
+                        self._read_model = False
+                        self._read_parameter(Pidx.PARAM_MOTOR_J)
+                        self._read_parameter(Pidx.PARAM_MOTOR_B)
                 elif cmd_id == CmdId.CMD_RL_TUNNING:
                     self._event("RL 校准完成，Rs、电感和电流环增益已应用，可核对后保存")
                     for parameter in (
@@ -423,8 +456,14 @@ class DeviceService(QObject):
                 f"电脑缓存溢出 {overruns} 点，解码异常 {errors} 包\n"
                 "横轴按接收点排列，缺点不占位"
                 + (f"\n设备序号 {seq}，调度时刻 {tick} ms" if seq is not None else ""))
-        if self._stream_channels == MECHANICAL_CHANNELS:
+        if self._stream_channels == MECHANICAL_CHANNELS and self.mechanical.kt is not None:
             self.mechanical.append(frames, dropped)
+            if self._sweep_timer.isActive():
+                self._sweep_samples(frames)
+            return
+        if self._sweep_timer.isActive() and self.mechanical.error:
+            self._abort_sweep(self.mechanical.error)
+            return
         if dropped:
             self.control_page.record_stream_loss(dropped)
         if not frames or not self._stream_channels:
@@ -638,41 +677,76 @@ class DeviceService(QObject):
         elif page is self.control_page:
             self._handle_control_action(action, payload)
 
-    def _mechanical_action(self, action):
-        page, control = self.config_page, self.control_page
-        if not (self._connected and self.serial.is_usb and self._timed_stream):
-            raise ValueError("机械辨识需要支持定时波形的 USB 连接。")
-        if self._stream_channels or self._stream_pending is not None or self._wave_map:
-            raise ValueError("请先暂停全部波形并等待设备确认。")
-        kt = page.get_parameter(Pidx.PARAM_MOTOR_KE)
-        if action == "mechanical_capture":
-            if not control.developer_mode.isChecked() or any(
-                    combo.findData(ch) < 0 for combo, ch in zip(control.wave_ch, MECHANICAL_CHANNELS)):
-                raise ValueError("请在控制页开启开发者模式。")
-            self.mechanical.start(kt)
-            control._start_preset(MECHANICAL_CHANNELS)
+    def _abort_sweep(self, reason):
+        self._sweep_timer.stop()
+        self._sweep_fit = False
+        self.mechanical.invalidate(reason)
+        if not self._sweep_waiting:
+            self._send_empty(CmdId.CMD_DISABLE, "中止主动辨识")
+        self._wave_map = {}
+        self._set_subscription()
+        self._event(reason + "，请确认电机已释放。")
+
+    def _start_sweep(self):
+        if not self._timed_stream or self._stream_channels or self._stream_pending is not None or self._wave_map:
+            raise ValueError("请先暂停波形并确认 USB 定时采样可用。")
+        if self._reads or self._write_steps or self._sweep_timer.isActive():
+            raise ValueError("请等待当前操作完成。")
+        self.mechanical.start(self.config_page.get_parameter(Pidx.PARAM_MOTOR_KE))
+        self._sweep_waiting = True
+        self._sweep_fit = False
+        self._mechanical_rx = monotonic()
+        self._wave_map = dict(enumerate(MECHANICAL_CHANNELS))
+        self._sweep_timer.start(1500)
+        self._set_subscription()
+        if self._stream_pending is None:
+            self._abort_sweep("未能订阅辨识波形")
+
+    def _sweep_samples(self, frames):
+        capture = self.mechanical
+        now = monotonic()
+        if capture.error or now - self._mechanical_rx > .25:
+            self._abort_sweep(capture.error or "主动辨识波形超时")
             return
+        if frames:
+            self._mechanical_rx = now
+        if not self._sweep_waiting or len(capture.frames) < 100:
+            return
+        try:
+            if (any(abs(v) > 1 for v, _, _ in capture.frames) or
+                    capture.kt != self.config_page.get_parameter(Pidx.PARAM_MOTOR_KE)):
+                raise ValueError("请先停机并核对 Kt")
+            request = codec.pack_mechanical_sweep(capture.kt)
+        except ValueError as error:
+            self._abort_sweep(str(error))
+            return
+        capture.frames.clear()
+        if not self._send_payload(CmdId.CMD_MECH_TUNNING, request, "主动机械辨识"):
+            self._abort_sweep("启动辨识失败")
+            return
+        self._sweep_waiting = False
+        self._sweep_timer.start(5500)
+        self._event("控制器校准中，可用释放电机中止。")
+
+    def _confirm_sweep(self):
+        page = self.config_page
+        kt = page.get_parameter(Pidx.PARAM_MOTOR_KE)
         fit = self.mechanical.fit(kt)
         box = MessageBox("机械参数辨识",
                          f"转子侧 J = {fit.j:.6g} kg·m²\nB = {fit.b:.6g} N·m·s/rad\n"
                          f"Kt = {kt:.6g} N·m/A，{fit.directions} 个方向，最大相对残差 {fit.residual:.1%}\n"
-                         "仅回填本地。请核对后停机写入并应用，再整定速度环。", self.window)
-        box.yesButton.setText("回填参数页")
+                         "确认后将 J、B 和两环 PI 一起应用到设备 RAM。", self.window)
+        box.yesButton.setText("整定并应用")
         box.cancelButton.setText("取消")
         if box.exec_():
             if not self.mechanical.ready or page.get_parameter(Pidx.PARAM_MOTOR_KE) != kt:
-                raise ValueError("采集已失效，请重新采集。")
-            page.set_parameter(Pidx.PARAM_MOTOR_J, fit.j)
-            page.set_parameter(Pidx.PARAM_MOTOR_B, fit.b)
-            self._event("已回填本地 J、B，尚未写入设备。")
+                raise ValueError("采集已失效，请重新校准。")
+            data = codec.pack_calibration(CmdId.CMD_PID_TUNNING,
+                                          dict(scope=2, kt=kt, j=fit.j, b=fit.b))
+            self._send_payload(CmdId.CMD_PID_TUNNING, data, "控制器校准")
 
     def _handle_config_action(self, action, payload):
-        if action in ("mechanical_capture", "mechanical_fit"):
-            try:
-                self._mechanical_action(action)
-            except ValueError as error:
-                self._event(str(error))
-        elif action == "load_config":
+        if action == "load_config":
             self._load_config(self.config_page.config_file.currentText())
         elif action == "save_config_as":
             self._save_config_as()
@@ -696,6 +770,9 @@ class DeviceService(QObject):
             try:
                 if command == CmdId.CMD_PID_TUNNING and not (self._connected and self.serial.is_usb):
                     self._host("控制器校准需要 USB 连接")
+                    return
+                if command == CmdId.CMD_PID_TUNNING and payload.get("values", {}).get("scope") == 2:
+                    self._start_sweep()
                     return
                 precise = command == "rl_precision"
                 if precise:
@@ -891,6 +968,9 @@ class DeviceService(QObject):
         )
 
     def _set_subscription(self):
+        if self._sweep_timer.isActive() and self._wave_map != dict(enumerate(MECHANICAL_CHANNELS)):
+            self._abort_sweep("波形订阅已变化")
+            return
         desired = tuple(self._wave_map.items())
         if not self._connected or self._stream_pending is not None or desired == self._stream_active_layout:
             return
@@ -953,6 +1033,12 @@ class DeviceService(QObject):
             self._stream_timer.start()
         else:
             self.control_page.set_stream_status("已暂停")
+            if self._sweep_fit:
+                self._sweep_fit = False
+                try:
+                    self._confirm_sweep()
+                except ValueError as error:
+                    self._event(str(error))
 
     # ---------- 本地配置 ----------
     def _refresh_configs(self, initial=False):
@@ -1146,6 +1232,15 @@ class DeviceService(QObject):
         return self._send_payload(cmd_id, b"", description)
 
     def _send_payload(self, cmd_id, payload, description):
+        if self._sweep_timer.isActive() and cmd_id != CmdId.CMD_DATA_STREAM_SET and not (
+                self._sweep_waiting and cmd_id == CmdId.CMD_MECH_TUNNING):
+            if cmd_id != CmdId.CMD_DISABLE:
+                self._host("主动辨识中，请先释放电机")
+                return False
+            self._sweep_timer.stop()
+            self.mechanical.invalidate("主动辨识已取消")
+            self._wave_map = {}
+            QTimer.singleShot(0, self._set_subscription)
         name = self._cmd_names.get(cmd_id, f"0x{cmd_id:02X}")
         if not self._connected:
             self._host(f"未连接，忽略：{description} ({name})")
@@ -1169,6 +1264,8 @@ class DeviceService(QObject):
             self._host("参数尚未核对完成，操作未发送")
             return False
         sent = self.serial.send(cmd_id, payload)
+        if sent and cmd_id == CmdId.CMD_PID_TUNNING:
+            self._read_model = payload[0] == 2
         self._host(
             f"已入队 {name}：{description} ({len(payload)}B)"
             if sent

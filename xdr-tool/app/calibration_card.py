@@ -6,7 +6,7 @@ import math
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout
 from qfluentwidgets import (BodyLabel, CheckBox, LineEdit, FluentIcon as FIF,
-                            MessageBoxBase, PushButton, SubtitleLabel, MessageBox)
+                            MessageBoxBase, SubtitleLabel, MessageBox)
 
 from app.services.payload_codec import CALIBRATION_FIELDS
 from protocol import CmdId
@@ -82,33 +82,20 @@ class CalibrationCard(PlainCard):
         dialog = MessageBoxBase(self.window())
         dialog.viewLayout.addWidget(SubtitleLabel("控制器校准"))
         dialog.viewLayout.addWidget(BodyLabel(
-            "请先停机，并确认设备已应用最新参数。\n"
-            "按设备中的 Rs、Ld、Lq 和带宽整定电流环 PI 及滤波系数。\n"
-            "不会驱动电机。结果应用到 RAM，核对后可手动保存。"))
-        speed = CheckBox("同时整定速度环 PI")
+            "请停机并确认已应用最新参数。默认仅整定电流环，不转动电机。\n"
+            "结果应用到 RAM，核对后可手动保存。"))
+        speed = CheckBox("同时辨识 J、B 并整定速度环（电机会转动）")
         dialog.viewLayout.addWidget(speed)
         dialog.viewLayout.addWidget(BodyLabel(
-            "仅在已确认转子侧总惯量 J、粘滞摩擦 B 和转矩常数 Kt 时勾选。\n"
-            "计算并应用不会更改位置环或 MIT 参数。"))
-        dialog.viewLayout.addWidget(SubtitleLabel("机械参数辨识（可选）"))
-        dialog.viewLayout.addWidget(BodyLabel(
-            "先读回并核对 Kt，开启 USB 开发者模式，暂停全部波形。\n"
-            "采集会清空旧波形，仅订阅速度、Iq、Id，不发送运动指令。\n"
-            "恒定负载下记录同向加速和减速，限 30000 点（双采样 15 秒）。\n"
-            "暂停全部波形并停机后，回到此处辨识。回填后需写入并应用参数。"))
-        capture = PushButton("采集机械参数波形")
-        fit = PushButton("辨识 J / B")
-        capture.clicked.connect(lambda: dialog.done(3))
-        fit.clicked.connect(lambda: dialog.done(4))
-        dialog.viewLayout.addWidget(capture)
-        dialog.viewLayout.addWidget(fit)
-        dialog.yesButton.setText("计算并应用")
+            "速度环需要稳定的初始速度 PI。请核对 Kt、关闭弱磁并暂停波形。\n"
+            "请确认电机已固定且可自由转动。正向 5–25 rad/s，约 4 秒。\n"
+            "Iq 指令上限 0.5 A，加减速度 40 rad/s²，可用“释放电机”中止。\n"
+            "自动采样并拟合，确认结果后一起应用 J、B 和两环 PI。"))
+        dialog.yesButton.setText("整定电流环")
+        speed.toggled.connect(lambda on: dialog.yesButton.setText(
+            "启动电机并校准" if on else "整定电流环"))
         dialog.cancelButton.setText("取消")
-        choice = dialog.exec_()
-        if choice in (3, 4):
-            self.action_requested.emit("mechanical_capture" if choice == 3 else "mechanical_fit", {})
-            return None
-        if choice != 1:
+        if not dialog.exec_():
             return None
         return 2 if speed.isChecked() else 1
 

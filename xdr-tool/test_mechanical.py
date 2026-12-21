@@ -5,7 +5,7 @@ import numpy as np
 
 from app.mechanical import Capture, CHANNELS, estimate
 from app.services.device_service import DeviceService
-from protocol import Pidx
+from protocol import Pidx, CmdId, FbId
 
 
 def samples(dt=.001, sign=1, j=.0001, b=.0002):
@@ -17,6 +17,47 @@ def samples(dt=.001, sign=1, j=.0001, b=.0002):
 
 
 class MechanicalTests(unittest.TestCase):
+    def test_sweep_profile(self):
+        # Simulate the three firmware ramps with a constant load.
+        dt = .0005
+        t = np.arange(0, 4, dt)
+        v = np.minimum(40*t, 5)
+        ramp = (t >= .25) & (t < 3.25)
+        v[ramp] = 25 - 40*np.abs((t[ramp]-.25) % 1 - .5)
+        v[t >= 3.25] = np.maximum(0, 5-40*(t[t >= 3.25]-3.25))
+        iq = (.0001*np.gradient(v, dt) + .0002*v + .002)/.1
+        fit = estimate(np.column_stack((v, iq, np.zeros_like(v))), dt, .1)
+        self.assertAlmostEqual(fit.j, .0001, delta=1e-7)
+        self.assertAlmostEqual(fit.b, .0002, delta=1e-7)
+
+    def test_sweep_requires_live_data(self):
+        import struct
+        s = Mock(_stream_channels=(), _stream_pending=None, _wave_map={}, _reads=[],
+                 _write_steps=[], mechanical=Capture())
+        s._sweep_timer.isActive.return_value = False
+        s.config_page.get_parameter.return_value = .1
+        s._set_subscription.side_effect = lambda: setattr(s, "_stream_pending", True)
+        DeviceService._start_sweep(s)
+        self.assertEqual(tuple(s._wave_map.values()), CHANNELS)
+        s.mechanical.subscription(CHANNELS, True, True)
+        for n in (99, 1):
+            frames = [(0, 0, 0)]*n
+            s.mechanical.append(frames, 0)
+            DeviceService._sweep_samples(s, frames)
+            if n == 99:
+                s._send_payload.assert_not_called()
+        cmd, payload, _ = s._send_payload.call_args.args
+        self.assertEqual((cmd, payload), (CmdId.CMD_MECH_TUNNING, struct.pack("<f", .1)))
+        self.assertFalse(s.mechanical.frames)
+        s._sweep_timer.isActive.return_value = True
+        DeviceService._on_frame(s, cmd, bytes([FbId.FB_EXECUTE, 0]))
+        self.assertFalse(s._wave_map)
+        self.assertIs(s._sweep_fit, True)
+        DeviceService._abort_sweep(s, "丢点")
+        self.assertFalse(s._sweep_fit)
+        self.assertEqual(s._send_empty.call_args.args[0], CmdId.CMD_DISABLE)
+        self.assertEqual(s.mechanical.error, "丢点")
+
     def test_two_rates_and_directions(self):
         for dt in (.001, .0005):
             for signs in ((1,), (-1,), (1, -1)):
@@ -53,16 +94,12 @@ class MechanicalTests(unittest.TestCase):
                 c.fit(.1)
 
     @patch('app.services.device_service.MessageBox')
-    def test_only_confirmed_local_write(self, box):
-        s = Mock(_connected=True, _stream_channels=(), _stream_pending=None,
-                 _wave_map={}, _timed_stream=True, mechanical=Capture())
+    def test_confirmed_controller_apply(self, box):
+        import struct
+        s = Mock(mechanical=Capture())
         s.config_page.get_parameter.return_value = .1
-        s.control_page.wave_ch = [Mock() for _ in CHANNELS]
-        for combo in s.control_page.wave_ch:
-            combo.findData.return_value = 0
-        DeviceService._mechanical_action(s, 'mechanical_capture')
-        s.control_page._start_preset.assert_called_once_with(CHANNELS)
         c = s.mechanical
+        c.start(.1)
         c.subscription(CHANNELS, True, True)
         c.append(samples(.0005), 0)
         with self.assertRaises(ValueError):
@@ -71,14 +108,18 @@ class MechanicalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             c.fit(.2)
         box.return_value.exec_.return_value = False
-        DeviceService._mechanical_action(s, 'mechanical_fit')
-        s.config_page.set_parameter.assert_not_called()
-        box.return_value.exec_.return_value = True
-        DeviceService._mechanical_action(s, 'mechanical_fit')
-        values = dict(call.args for call in s.config_page.set_parameter.call_args_list)
-        self.assertAlmostEqual(values[Pidx.PARAM_MOTOR_J], .0001, places=8)
-        self.assertAlmostEqual(values[Pidx.PARAM_MOTOR_B], .0002, places=8)
+        DeviceService._confirm_sweep(s)
         s._send_payload.assert_not_called()
+        box.return_value.exec_.return_value = True
+        DeviceService._confirm_sweep(s)
+        cmd, payload, _ = s._send_payload.call_args.args
+        self.assertEqual(cmd, CmdId.CMD_PID_TUNNING)
+        scope, kt, j, b = struct.unpack("<Bfff", payload)
+        self.assertEqual(scope, 2)
+        self.assertAlmostEqual(kt, .1)
+        self.assertAlmostEqual(j, .0001, places=8)
+        self.assertAlmostEqual(b, .0002, places=8)
+        s.config_page.set_parameter.assert_not_called()
         c.invalidate("断连")
         with self.assertRaises(ValueError):
             c.fit(.1)

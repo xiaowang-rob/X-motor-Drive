@@ -38,7 +38,34 @@ static void pwm_off(tMotorCtrl *m) {
 
 _Static_assert(MC_SLOT_VELOCITY + 1 == MC_MEDIUM_MIN_DIV, "invalid medium schedule");
 
+// Rotor-side calibration. The ISR owns the trajectory and its deadline,
+// independent of USB servicing. All target changes pass through the ramp.
+static void sweep_step(tMotorCtrl *m) {
+    float v = m->sensor.rotor.vel;
+    float time = (m->sweep.elapsed += m->motion.dt);
+    if (!isfinite(v) || v < -2.f || v > 30.f ||
+        !isfinite(m->sensor.i_dq.q) || fabsf(m->sensor.i_dq.q) > .8f ||
+        (time > .4f && fabsf(v - m->motion.ref.vel) > 8.f)) {
+        m->sweep.result = CAL_INVALID_DATA;
+        motor_stop(m);
+        return;
+    }
+    if (time >= 4.f) {
+        m->sweep.result = fabsf(v) <= 2.f ? CAL_OK : CAL_INVALID_DATA;
+        motor_stop(m);
+        return;
+    }
+    // 250 ms initial dwell, then three 5 -> 25 -> 5 rad/s cycles.
+    m->motion.target_speed = time < .25f ? 5.f : time >= 3.25f ? 0.f :
+        (((unsigned)((time - .25f) * 2.f) & 1U) ? 5.f : 25.f);
+    motion_step(&m->motion);
+}
+
 static void run_motion_slot(tMotorCtrl *m, eMotorState mode) {
+    if (mode == MOTOR_SPEED_MODE && m->sweep.active) {
+        sweep_step(m);
+        return;
+    }
     // Only the ISR owns the trajectory. No mailbox access between commands.
     if (mode != MOTOR_STARTING && !m->value_pending) {
         motion_step(&m->motion);
@@ -63,6 +90,8 @@ static void run_motion_slot(tMotorCtrl *m, eMotorState mode) {
 
     if (starting)
         motion_begin(&m->motion, &cfg, &m->param, &m->sensor.rotor, &m->timing);
+    if (starting && m->sweep.active)
+        m->motion.accel_step = m->motion.decel_step = 40.f * m->motion.dt;
     if (pending)
         motion_accept(&m->motion, &value, &m->param);
     motion_step(&m->motion);
@@ -226,13 +255,33 @@ bool motor_cmd_cfg(tMotorCtrl *m, const tCmdCfg *cfg) {
     return accepted;
 }
 
+bool motor_sweep_start(tMotorCtrl *m, float kt) {
+    const tParameter *p = &m->param;
+    // Never override tighter user limits, or rely on field weakening.
+    if (!(kt > 0.f && isfinite(kt) && kt == p->motor_ke && p->vlkp > 0.f &&
+          p->velocity_limit >= 30.f && p->motor_rated_current >= .5f &&
+          (!p->acceleration_limit || p->acceleration_limit >= 40.f) &&
+          (!p->deceleration_limit || p->deceleration_limit >= 40.f)) || p->fw_enable)
+        return false;
+    tCmdCfg cfg = {.mode = MOTOR_SPEED_MODE, .speed_current_cap = .5f};
+    uint32_t token = bsp_critical_enter();
+    bool ok = !m->pwm.enabled && fabsf(m->sensor.rotor.vel) <= 1.f && motor_cmd_cfg(m, &cfg);
+    if (ok) {
+        m->sweep.elapsed = 0.f;
+        m->sweep.result = CAL_ABORTED;
+        m->sweep.active = true;
+    }
+    bsp_critical_exit(token);
+    return ok;
+}
+
 bool motor_cmd_set(tMotorCtrl *m, const tCmdValue *cmd) {
     if (!cmd_value_valid(cmd))
         return false;
     uint32_t token = bsp_critical_enter();
     eMotorState mode = m->mode == MOTOR_STARTING ? m->pending_config.mode : m->mode;
     bool accepted = m->port.can_enable() && m->rl.state != MOTOR_RL_RUNNING &&
-                    mc_mode_is_active(mode) && cmd->mode == mode;
+                    !m->sweep.active && mc_mode_is_active(mode) && cmd->mode == mode;
     if (accepted) {
         m->pending_value = *cmd;
         m->value_pending = true;
@@ -243,6 +292,7 @@ bool motor_cmd_set(tMotorCtrl *m, const tCmdValue *cmd) {
 
 void motor_stop(tMotorCtrl *m) {
     uint32_t token = bsp_critical_enter();
+    m->sweep.active = false;
     pwm_off(m);
     m->mode = MOTOR_IDLE;
     m->medium_slot = MC_SLOT_MOTION;

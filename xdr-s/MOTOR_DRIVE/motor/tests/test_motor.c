@@ -597,6 +597,49 @@ static void test_speed_enable(void) {
     motor_stop(&m);
 }
 
+static void test_mechanical_sweep(void) {
+    tMotorCtrl m;
+    tMock h;
+    tParameter p = parameters();
+    fixture(&m, &h, p);
+    assert(!motor_sweep_start(&m, p.motor_ke)); // tighter configured ramps
+    p.acceleration_limit = p.deceleration_limit = 40.f;
+    p.fw_enable = false;
+    fixture(&m, &h, p);
+    h.sample.angle_timed = true; // feed simulated PLL velocity directly
+    assert(!motor_sweep_start(&m, NAN));
+    assert(!motor_sweep_start(&m, p.motor_ke * 2));
+    m.sensor.rotor.vel = 2;
+    assert(!motor_sweep_start(&m, p.motor_ke));
+    m.sensor.rotor.vel = 0;
+    assert(motor_sweep_start(&m, p.motor_ke));
+    assert(!motor_cmd_set(&m, &(tCmdValue){.mode=MOTOR_SPEED_MODE,.value.vel=90}));
+    int peaks = 0;
+    float prev = 0;
+    for (int i=0; i<81000 && m.sweep.active; ++i) {
+        m.sensor.rotor.vel = prev;
+        motor_tick(&m);
+        if (!m.sweep.active) break;
+        float v = m.motion.ref.vel;
+        assert(v >= 0 && v <= 25.001f && fabsf(v-prev) <= 40.f*m.motion.dt+.0001f);
+        if (v > 24 && prev <= 24) ++peaks;
+        if (h.enabled) assert(m.ctrl.imax == .5f);
+        prev = v;
+    }
+    assert(peaks == 3 && !h.enabled && m.mode == MOTOR_IDLE && m.sweep.result == CAL_OK);
+    for (int i=0; i<4; ++i) {
+        m.sensor.rotor.vel = 0;
+        assert(motor_sweep_start(&m, p.motor_ke));
+        if (i == 0) motor_stop(&m);
+        for (int k=0; k<16000 && m.sweep.active; ++k) {
+            m.sensor.rotor.vel = i == 1 ? 31 : i == 2 ? -3 : 0;
+            motor_tick(&m);
+        }
+        assert(!h.enabled && !m.sweep.active && m.mode == MOTOR_IDLE);
+        assert(m.sweep.result == (i ? CAL_INVALID_DATA : CAL_ABORTED));
+    }
+}
+
 static void test_speed_caps(void) {
     tParameter p = parameters();
     p.motor_rated_current = 5.f;
@@ -1130,20 +1173,22 @@ static void test_controller_tune(void) {
     p.motor_j=0;
     fixture(&m,&mock,p);
     tParameter before=p;
-    assert(motor_controller_tune(&m,&p,true)==CAL_INVALID_DATA);
+    assert(motor_controller_tune(&m,&p,&(tMechanicalFit){m.param.motor_ke,m.param.motor_j,m.param.motor_b})==CAL_INVALID_DATA);
     assert(!memcmp(&p,&before,sizeof p) && m.param.dclkp==before.dclkp);
     p.motor_rs=.12f;
-    assert(motor_controller_tune(&m,&p,false)==CAL_NOT_READY);
+    assert(motor_controller_tune(&m,&p,NULL)==CAL_NOT_READY);
     assert(p.dclkp==before.dclkp && m.param.dclkp==before.dclkp);
     p=before;
-    assert(motor_controller_tune(&m,&p,false)==CAL_OK);
+    assert(motor_controller_tune(&m,&p,NULL)==CAL_OK);
     assert(p.vlkp==before.vlkp && p.vlki==before.vlki);
     assert(p.dclkp<p.qclkp && p.dclki==p.qclki && p.cfalpha==m.sensor.current_alpha);
     NEAR(p.dclki,160.f,.001f);
-    p.motor_j=1e-4f;
-    p.motor_b=.0001f;
-    assert(motor_config(&m,&p));
-    assert(motor_controller_tune(&m,&p,true)==CAL_OK);
+    tMechanicalFit fit = {p.motor_ke*2, 1e-4f, .0001f};
+    assert(motor_controller_tune(&m,&p,&fit)==CAL_NOT_READY);
+    assert(p.motor_j==before.motor_j && m.param.motor_j==before.motor_j);
+    fit.kt = p.motor_ke;
+    assert(motor_controller_tune(&m,&p,&fit)==CAL_OK);
+    assert(p.motor_j==fit.j && p.motor_b==fit.b && m.param.motor_j==fit.j && m.param.motor_b==fit.b);
     float w=20.f*MATH_PI;
     NEAR(p.vlkp,(2*p.motor_j*w-p.motor_b)/p.motor_ke,1e-6f);
     NEAR(p.vlki,p.motor_j*w*w/p.motor_ke,1e-5f);
@@ -1165,16 +1210,16 @@ static void test_controller_tune(void) {
     assert(!mock.enabled && !mock.enables && m.mode==MOTOR_IDLE);
     before=p;
     m.param.motor_b=1;
-    assert(motor_controller_tune(&m,&p,true)==CAL_INVALID_DATA);
+    assert(motor_controller_tune(&m,&p,&(tMechanicalFit){m.param.motor_ke,m.param.motor_j,m.param.motor_b})==CAL_INVALID_DATA);
     m.param.motor_b=0;
     m.param.motor_ke=NAN;
-    assert(motor_controller_tune(&m,&p,true)==CAL_INVALID_DATA);
+    assert(motor_controller_tune(&m,&p,&(tMechanicalFit){m.param.motor_ke,m.param.motor_j,m.param.motor_b})==CAL_INVALID_DATA);
     m.param=before;
     m.param.motor_ld=0;
-    assert(motor_controller_tune(&m,&p,false)==CAL_INVALID_DATA);
+    assert(motor_controller_tune(&m,&p,NULL)==CAL_INVALID_DATA);
     m.param=before;
     m.mode=MOTOR_SPEED_MODE;
-    assert(motor_controller_tune(&m,&p,true)==CAL_BUSY);
+    assert(motor_controller_tune(&m,&p,&(tMechanicalFit){m.param.motor_ke,m.param.motor_j,m.param.motor_b})==CAL_BUSY);
     assert(!memcmp(&p,&before,sizeof p) && !mock.enables);
 }
 
@@ -2162,6 +2207,7 @@ int main(int argc, char **argv) {
     test_openloop_duty_limit();
     test_current_and_torque_command();
     test_speed_enable();
+    test_mechanical_sweep();
     test_speed_caps();
     test_velocity_ramp();
     test_ripple();

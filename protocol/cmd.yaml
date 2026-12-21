@@ -109,12 +109,12 @@ commands:
     response:
       - { name: status, type: FLD_U8, size: 1, offset: 0 }
       - { name: result, type: FLD_U8, size: 1, offset: 1 }
+  # USB only, requires timed velocity/Iq/Id. Kt must match the active motor.
   - id_name: CMD_MECH_TUNNING
     id: "0xE3"
     comment: 机械参数校准
     request:
-      - { name: tune_current, type: FLD_F32, size: 4, offset: 0 }
-      - { name: tune_vel, type: FLD_F32, size: 4, offset: 4 }
+      - { name: kt, type: FLD_F32, size: 4, offset: 0 }
     response:
       - { name: status, type: FLD_U8, size: 1, offset: 0 }
       - { name: result, type: FLD_U8, size: 1, offset: 1 }
@@ -132,6 +132,10 @@ commands:
     comment: 控制器校准
     request:
       - { name: scope, type: FLD_U8, size: 1, offset: 0, enum: { current: 1, current_and_speed: 2 } }
+      # Scope 1 ends after the first byte. Scope 2 includes the confirmed fit.
+      - { name: kt, type: FLD_F32, size: 4, offset: 1, when: 2 }
+      - { name: j, type: FLD_F32, size: 4, offset: 5, when: 2 }
+      - { name: b, type: FLD_F32, size: 4, offset: 9, when: 2 }
     response:
       - { name: status, type: FLD_U8, size: 1, offset: 0 }
       - { name: result, type: FLD_U8, size: 1, offset: 1 }

@@ -285,24 +285,36 @@ class UITest(unittest.TestCase):
             QTimer.singleShot(50, choose)
             self.assertEqual(card._controller_scope(), expected)
 
-    def test_passive_mechanical_actions(self):
-        from PyQt5.QtCore import QTimer
-        from qfluentwidgets import MessageBoxBase
-        card = self.window.config_page.motor_calibration
-        actions = []
-        def record(action, payload):
-            actions.append(action)
-        card.action_requested.connect(record)
-        try:
-            for label in ("采集机械参数波形", "辨识 J / B"):
-                def choose():
-                    dialog = next(d for d in self.window.findChildren(MessageBoxBase) if d.isVisible())
-                    next(b for b in dialog.findChildren(PushButton) if b.text() == label).click()
-                QTimer.singleShot(50, choose)
-                self.assertIsNone(card._controller_scope())
-            self.assertEqual(actions, ["mechanical_capture", "mechanical_fit"])
-        finally:
-            card.action_requested.disconnect(record)
+    def test_controller_sweep_round_trip(self):
+        from test_mechanical import samples
+        s = self.window.device_service
+        ack = bytes([FbId.FB_EXECUTE])
+        done = ack + bytes([0])
+        stream = CmdId.CMD_DATA_STREAM_SET
+        with (patch.object(s, "serial") as serial, patch.object(s, "_connected", True),
+              patch.object(s, "_timed_stream", True), patch.object(s, "_paired_stream", True),
+              patch.object(s.config_page, "get_parameter", return_value=.1),
+              patch("app.services.device_service.MessageBox") as confirm,
+              patch.object(s, "_read_parameter") as read):
+            serial.is_usb = serial.send.return_value = True
+            serial.stream_stats.return_value = (0,)*6
+            serial.take_stream_frames.side_effect = [([(0,0,0)]*100, 0), (list(samples(.0005)), 0)]
+            confirm.return_value.exec_.return_value = True
+            s._handle_config_action("calibrate", dict(command=CmdId.CMD_PID_TUNNING, values=dict(scope=2)))
+            self.assertEqual(serial.send.call_args.args[0], stream)
+            s._on_frame(stream, ack)
+            s._drain_stream()
+            self.assertEqual(serial.send.call_args.args[0], CmdId.CMD_MECH_TUNNING)
+            s._on_frame(CmdId.CMD_MECH_TUNNING, done)
+            self.assertEqual(serial.send.call_args.args[0], stream)
+            s._on_frame(stream, ack)
+            confirm.return_value.exec_.assert_called_once()
+            cmd, data = serial.send.call_args.args
+            self.assertEqual((cmd, len(data)), (CmdId.CMD_PID_TUNNING, 13))
+            s._on_frame(cmd, done)
+            self.assertEqual(read.call_count, 9)
+            self.assertFalse(s._sweep_timer.isActive())
+            self.assertFalse(s._stream_channels)
 
     def test_controller_tuning_action(self):
         from app.services.device_service import DeviceService
@@ -325,8 +337,12 @@ class UITest(unittest.TestCase):
                     service = Mock()
                     service._connected = service.serial.is_usb = True
                     DeviceService._handle_config_action(service, action, payload)
-                    self.assertEqual(service._send_payload.call_args.args[:2],
-                                     (CmdId.CMD_PID_TUNNING, bytes([scope])))
+                    if scope == 2:
+                        service._start_sweep.assert_called_once()
+                        service._send_payload.assert_not_called()
+                    else:
+                        self.assertEqual(service._send_payload.call_args.args[:2],
+                                         (CmdId.CMD_PID_TUNNING, bytes([scope])))
             service = self.window.device_service
             with patch.object(service, "_read_parameter") as read, patch.object(service, "_event"):
                 service._on_frame(CmdId.CMD_PID_TUNNING, bytes([FbId.FB_FAILURE, 8]))

@@ -554,14 +554,16 @@ bool motor_current_tune(tParameter *p, float pwm_hz) {
 // Idle-only model-based tuning. No PWM, test motion or persistent writes.
 // The speed PI drives peak Iq. Match J*s^2+(B+Kt*Kp)*s+Kt*Ki
 // to a critically damped pair, with a decade below the slower current loop.
-eCalibrationResult motor_controller_tune(tMotorCtrl *m, tParameter *settings, bool speed) {
+eCalibrationResult motor_controller_tune(tMotorCtrl *m, tParameter *settings, const tMechanicalFit *fit) {
     if (!m || !settings) return CAL_INVALID_REQUEST;
     if (m->mode != MOTOR_IDLE || m->pwm.enabled || m->rl.state == MOTOR_RL_RUNNING)
         return CAL_BUSY;
     tParameter p = m->param;
     if (!mc_config_valid(&p, &m->timing) ||
         !motor_current_tune(&p, 1.f/m->timing.dt)) return CAL_INVALID_DATA;
-    if (speed) {
+    if (fit) {
+        p.motor_j = fit->j;
+        p.motor_b = fit->b;
         const float kt = mc_torque_constant(&p);
         if (!tune_positive(p.motor_j) || !tune_positive(kt) ||
             !isfinite(p.motor_b) || p.motor_b < 0) return CAL_INVALID_DATA;
@@ -577,9 +579,8 @@ eCalibrationResult motor_controller_tune(tMotorCtrl *m, tParameter *settings, bo
     if (settings->motor_rs != p.motor_rs || settings->motor_ld != p.motor_ld ||
         settings->motor_lq != p.motor_lq || settings->clbw_coef != p.clbw_coef ||
         settings->dclbw != p.dclbw || settings->qclbw != p.qclbw ||
-        (speed && (settings->motor_j != p.motor_j || settings->motor_b != p.motor_b ||
-                   settings->motor_ke != p.motor_ke))) return CAL_NOT_READY;
-    // Only publish gains. A full motor reconfiguration clears ripple calibration.
+        (fit && (fit->kt != p.motor_ke || settings->motor_ke != p.motor_ke))) return CAL_NOT_READY;
+    // Publish the fitted model and gains together without resetting ripple calibration.
     // The next enable builds the PI state from m->param.
     uint32_t key = bsp_critical_enter();
     bool idle = m->mode == MOTOR_IDLE && !m->pwm.enabled && m->rl.state != MOTOR_RL_RUNNING;
@@ -589,7 +590,9 @@ eCalibrationResult motor_controller_tune(tMotorCtrl *m, tParameter *settings, bo
         m->param.qclkp = settings->qclkp = p.qclkp;
         m->param.qclki = settings->qclki = p.qclki;
         m->sensor.current_alpha = m->param.cfalpha = settings->cfalpha = p.cfalpha;
-        if (speed) {
+        if (fit) {
+            m->param.motor_j = settings->motor_j = p.motor_j;
+            m->param.motor_b = settings->motor_b = p.motor_b;
             m->param.vlkp = settings->vlkp = p.vlkp;
             m->param.vlki = settings->vlki = p.vlki;
         }

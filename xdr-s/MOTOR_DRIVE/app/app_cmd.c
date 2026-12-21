@@ -61,7 +61,10 @@ static void calibration_started(ePort port, uint8_t cmd_id) {
 }
 
 static void calibration_abort(const tAppCmdServices *services, eCalibrationResult result) {
-    if (_cal_cmd == CMD_OBS_TUNNING)
+    if (_cal_cmd == CMD_MECH_TUNNING) {
+        motor_stop(services->motor);
+        services->motor->sweep.result = result;
+    } else if (_cal_cmd == CMD_OBS_TUNNING)
         em_cal_abort(services->enc, result);
     else
         motor_rl_abort(services->motor, result);
@@ -814,18 +817,36 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             eCalibrationResult result;
             if (port != PORT_USB)
                 result = CAL_UNSUPPORTED;
-            else if (len != 1U || (data[0] != 1U && data[0] != 2U))
+            else if (!((len == 1U && data[0] == 1U) || (len == 13U && data[0] == 2U)))
                 result = CAL_INVALID_REQUEST;
             else if (services->gate->enable)
                 result = CAL_BUSY;
             else if (services->gate->fault != FAULT_NONE)
                 result = CAL_NOT_READY;
-            else
-                result = motor_controller_tune(services->motor, &services->param->value, data[0] == 2U);
+            else {
+                tMechanicalFit fit;
+                if (len == 13U)
+                    fit = (tMechanicalFit){payload_f32(data+1), payload_f32(data+5), payload_f32(data+9)};
+                result = motor_controller_tune(services->motor, &services->param->value, len == 13U ? &fit : NULL);
+            }
             _calibration_reply(services, port, cmd_id, result);
             break;
         }
         case CMD_MECH_TUNNING:
+            if (len != 4U || port != PORT_USB)
+                _calibration_reply(services, port, cmd_id, CAL_INVALID_REQUEST);
+            else if (!_host_connected || _host_port != PORT_USB ||
+                     bsp_time_ms() - _last_host_ping_ms >= RL_FEEDBACK_TIMEOUT_MS ||
+                     _stream_port != PORT_USB || !_stream_timed || _stream_count != 3U ||
+                     _stream_ids[0] != DATA_VELOCITY || _stream_ids[1] != DATA_CURRENT_Q ||
+                     _stream_ids[2] != DATA_CURRENT_D ||
+                     services->gate->enable || services->gate->fault != FAULT_NONE ||
+                     !em_feedback_ready(services->enc) ||
+                     !motor_sweep_start(services->motor, payload_f32(data)))
+                _calibration_reply(services, port, cmd_id, CAL_NOT_READY);
+            else
+                calibration_started(port, cmd_id);
+            break;
         case CMD_MIT_TUNNING:
             _calibration_reply(services, port, cmd_id, CAL_UNSUPPORTED);
             break;
@@ -892,11 +913,14 @@ static void app_cmd_dispatch(const void *context, ePort port, uint8_t cmd_id,
             calibration_abort(services, CAL_ABORTED);
             break;
         case CMD_CONNECT:
-            if (port == _cal_port && len && data[0] == 0U)
+            if (_cal_cmd == CMD_MECH_TUNNING || (port == _cal_port && len && data[0] == 0U))
+                calibration_abort(services, CAL_ABORTED);
+            break;
+        case CMD_DATA_STREAM_SET:
+            if (_cal_cmd == CMD_MECH_TUNNING)
                 calibration_abort(services, CAL_ABORTED);
             break;
         case CMD_HEARTBEAT:
-        case CMD_DATA_STREAM_SET:
         case CMD_DATA_ASK:
         case CMD_PARAM_READ:
             break;
@@ -941,7 +965,11 @@ void app_cmd_loop_task(const tAppCmdServices *services) {
             if (now - _cal_last_ping_ms >= RL_FEEDBACK_TIMEOUT_MS)
                 calibration_abort(services, CAL_LINK_TIMEOUT);
             bool finished;
-            if (_cal_cmd == CMD_OBS_TUNNING) {
+            if (_cal_cmd == CMD_MECH_TUNNING) {
+                finished = !motor->sweep.active;
+                if (finished)
+                    _cal_result = motor->sweep.result;
+            } else if (_cal_cmd == CMD_OBS_TUNNING) {
                 finished = em_cal_finished(services->enc, &_cal_result);
                 if (finished && _cal_result == CAL_OK && !em_cal_apply(services->enc))
                     _cal_result = CAL_APPLY_FAILED;

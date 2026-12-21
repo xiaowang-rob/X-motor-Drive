@@ -164,8 +164,13 @@ class ProtocolTest(unittest.TestCase):
                          struct.pack("<f", 2.0))
 
     def test_controller_tune_bytes(self):
-        for scope in (1, 2):
-            self.assertEqual(codec.pack_calibration(CmdId.CMD_PID_TUNNING, {"scope": scope}), bytes([scope]))
+        self.assertEqual(codec.pack_calibration(CmdId.CMD_PID_TUNNING, {"scope": 1}), bytes([1]))
+        full = dict(scope=2, kt=.5, j=.25, b=0)
+        self.assertEqual(codec.pack_calibration(CmdId.CMD_PID_TUNNING, full).hex(),
+                         "020000003f0000803e00000000")
+        for invalid in (dict(scope=2), dict(full, j=0), dict(full, b=-1)):
+            with self.assertRaises(ValueError):
+                codec.pack_calibration(CmdId.CMD_PID_TUNNING, invalid)
         for scope in (0, True, 3, None, 1.5):
             with self.assertRaises(ValueError):
                 codec.pack_calibration(CmdId.CMD_PID_TUNNING, {"scope": scope})
@@ -176,8 +181,13 @@ class ProtocolTest(unittest.TestCase):
                                                {"tune_current": 1.0}).hex(), "0000803f")
         self.assertEqual(codec.pack_calibration(CmdId.CMD_PSIF_TUNNING,
                                                {"tune_vel": -2.0}).hex(), "000000c0")
-        for command in (CmdId.CMD_MECH_TUNNING, CmdId.CMD_OBS_TUNNING,
-                        CmdId.CMD_MIT_TUNNING):
+        with self.assertRaises(ValueError):
+            codec.pack_calibration(CmdId.CMD_MECH_TUNNING, values)
+        for kt in (0, -1, float("nan")):
+            with self.assertRaises(ValueError):
+                codec.pack_mechanical_sweep(kt)
+        self.assertEqual(codec.pack_mechanical_sweep(1.).hex(), "0000803f")
+        for command in (CmdId.CMD_OBS_TUNNING, CmdId.CMD_MIT_TUNNING,):
             self.assertEqual(codec.pack_calibration(command, values).hex(),
                              "0000803f000000c0")
 

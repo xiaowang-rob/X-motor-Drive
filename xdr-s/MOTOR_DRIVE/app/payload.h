@@ -143,7 +143,7 @@ static inline void payload_connect_versions(uint8_t *out, uint32_t app,
         (_out_length) = 4;                                                     \
     } while (0)
 
-#define DEPACK_MECH_TUNNING_REQUEST(                                           \
+#define DEPACK_TWO_FLOAT_REQUEST(                                           \
     _out_length, _packet, _tune_current, _tune_vel)                            \
     do {                                                                       \
         const uint8_t *_payload_in = (_packet);                                \
@@ -154,13 +154,13 @@ static inline void payload_connect_versions(uint8_t *out, uint32_t app,
 
 #define DEPACK_OBS_TUNNING_REQUEST(                                            \
     _out_length, _packet, _tune_current, _tune_vel)                            \
-    DEPACK_MECH_TUNNING_REQUEST(_out_length, _packet, _tune_current, _tune_vel)
+    DEPACK_TWO_FLOAT_REQUEST(_out_length, _packet, _tune_current, _tune_vel)
 #define DEPACK_PID_TUNNING_REQUEST(                                            \
     _out_length, _packet, _tune_current, _tune_vel)                            \
-    DEPACK_MECH_TUNNING_REQUEST(_out_length, _packet, _tune_current, _tune_vel)
+    DEPACK_TWO_FLOAT_REQUEST(_out_length, _packet, _tune_current, _tune_vel)
 #define DEPACK_MIT_TUNNING_REQUEST(                                            \
     _out_length, _packet, _tune_current, _tune_vel)                            \
-    DEPACK_MECH_TUNNING_REQUEST(_out_length, _packet, _tune_current, _tune_vel)
+    DEPACK_TWO_FLOAT_REQUEST(_out_length, _packet, _tune_current, _tune_vel)
 
 #define DEPACK_PARAM_RELOAD_REQUEST(_out_length, _packet, _id)                 \
     do {                                                                       \
