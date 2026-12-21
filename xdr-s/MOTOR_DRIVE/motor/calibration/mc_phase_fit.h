@@ -2,6 +2,9 @@
 #include "xmotor_calib.h"
 #include <math.h>
 #include <stdbool.h>
+#if defined(STM32G474xx)
+#include "bsp_math.h"
+#endif
 
 // Excite one terminal against two equipotential terminals. The projected
 // slope is 2/3 of that input resistance. Invert via delta conductances.
@@ -52,7 +55,13 @@ static inline bool rotor_inductance(const xmc_t *x,float theta_d,float movement,
        fabsf(movement)>.035f || !x || x->phase!=XMC_FINISHED ||
        !x->have_l750 || !x->have_l1000 || !x->res.l0_valid ||
        !x->res.axis_valid || !x->res.saliency_valid || x->res.status!=XMC_OK) return false;
-    float c=cosf(2*theta_d),s=sinf(2*theta_d);
+    float c,s;
+#if defined(STM32G474xx)
+    MATH_SIN_COS(2.f*theta_d,&s,&c);
+#else
+    c=cosf(2.f*theta_d);
+    s=sinf(2.f*theta_d);
+#endif
     float mean=.5f*(x->L11+x->L22),half=.5f*(x->L11-x->L22);
     float diff=half*c+x->L12*s;
     tRotorL l={mean+diff,mean-diff,x->L12*c-half*s};

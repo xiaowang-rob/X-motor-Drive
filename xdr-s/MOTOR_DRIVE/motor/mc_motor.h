@@ -74,8 +74,10 @@ void motor_stop(tMotorCtrl *motor);
 void motor_zero(tMotorCtrl *motor);
 bool motor_rl_precision_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 bool motor_rl_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
+#ifndef XDR_SPECTRAL_RL_ONLY
 // 保留三方向扫幅入口供对照验证。
 bool motor_rl_sweep_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
+#endif
 #if XDR_RS_BENCH
 bool motor_low_rs_start(tMotorCtrl *motor, unsigned axis, tMotorRlLimits limits);
 bool motor_rs_bench_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);

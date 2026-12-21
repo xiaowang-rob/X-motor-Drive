@@ -60,6 +60,11 @@ target_include_directories(motor_drive PUBLIC
 )
 
 target_link_libraries(motor_drive PUBLIC bsp protocol)
+# Normal RL, precision RL and read-only diagnostics all use the spectral path.
+option(XDR_LEGACY_RL_SWEEP "Include the legacy RL comparison algorithm" OFF)
+if(NOT XDR_LEGACY_RL_SWEEP)
+    target_compile_definitions(motor_drive PUBLIC XDR_SPECTRAL_RL_ONLY=1)
+endif()
 # Limit IPO to the algorithm archive. Leave ISR entry points, HAL and USB
 # in separate translation units, and keep Debug free of LTO.
 option(XDR_MOTOR_LTO "Link-time optimization for Release motor algorithms" ON)

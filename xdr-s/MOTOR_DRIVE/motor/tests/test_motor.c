@@ -939,6 +939,7 @@ static void test_config_and_instance_isolation(void) {
 
 }
 
+#ifndef XDR_SPECTRAL_RL_ONLY
 static void test_rl_runs_and_stops_in_motor_tick(void) {
     tMotorCtrl motor;
     tMock mock;
@@ -1055,6 +1056,7 @@ static void test_rl_runs_and_stops_in_motor_tick(void) {
     assert(motor.rl.state == MOTOR_RL_FAILED && motor.rl.result == CAL_UNDERVOLTAGE);
     assert(!mock.enabled && mock.enables == enables);
 }
+#endif
 
 #if XDR_RS_BENCH
 static bool nonlinear_drop;
@@ -2109,7 +2111,9 @@ int main(int argc, char **argv) {
     test_first_closed_loop_angle_and_modes();
     test_stop_interrupt();
     test_config_and_instance_isolation();
+#ifndef XDR_SPECTRAL_RL_ONLY
     test_rl_runs_and_stops_in_motor_tick();
+#endif
     test_rl_diagnostic_is_read_only();
 #if XDR_RS_BENCH
     test_rs_staircase();

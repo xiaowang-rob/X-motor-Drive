@@ -51,6 +51,7 @@ static bool rl_activate(tMotorCtrl *motor, tMotorRlLimits limits,
     return accepted;
 }
 
+#ifndef XDR_SPECTRAL_RL_ONLY
 bool motor_rl_sweep_start(tMotorCtrl *motor, float current, tMotorRlLimits limits) {
     if (!rl_can_start(motor, current, limits))
         return false;
@@ -84,6 +85,7 @@ bool motor_rl_sweep_start(tMotorCtrl *motor, float current, tMotorRlLimits limit
 
     return rl_activate(motor, limits, false, true);
 }
+#endif
 
 static void rs_begin(tMotorRl *t, float current) {
     rs_trace = (tRsTrace){.limit = current};
@@ -476,6 +478,11 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         }
         return true;
     }
+#ifdef XDR_SPECTRAL_RL_ONLY
+    // A non-spectral state cannot be entered in this build.
+    motor_rl_abort(motor, CAL_INVALID_DATA);
+    return false;
+#else
     float sin = motor->sensor.sin, cos = motor->sensor.cos;
     eTuneOneState state = tune_rl_update(&tune->rl_ctx,
                                        motor->sensor.i_dq.d,
@@ -507,6 +514,7 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
     // This command belongs to the next PWM period, not the motion slot.
     motion_accept(&motor->motion, &next, &motor->param);
     return true;
+#endif
 }
 
 bool motor_current_tune(tParameter *p, float pwm_hz) {
@@ -565,9 +573,13 @@ bool motor_rl_apply(tMotorCtrl *motor, tParameter *param) {
             p->motor_ld = p->motor_lq = result->L0;
         }
     } else {
+#ifdef XDR_SPECTRAL_RL_ONLY
+        return false;
+#else
         p->motor_rs = tune->rl_ctx.out.rs;
         p->motor_ld = tune->rl_ctx.out.ldq[0];
         p->motor_lq = tune->rl_ctx.out.ldq[1];
+#endif
     }
     if (!tune_positive(Vbus) || !tune_positive(p->motor_rs) ||
         !tune_positive(p->motor_ld) || !tune_positive(p->motor_lq))
