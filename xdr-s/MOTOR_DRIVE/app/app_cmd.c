@@ -810,8 +810,22 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
 #endif
             _calibration_reply(services, port, cmd_id, CAL_UNSUPPORTED);
             break;
+        case CMD_PID_TUNNING: {
+            eCalibrationResult result;
+            if (port != PORT_USB)
+                result = CAL_UNSUPPORTED;
+            else if (len != 1U || (data[0] != 1U && data[0] != 2U))
+                result = CAL_INVALID_REQUEST;
+            else if (services->gate->enable)
+                result = CAL_BUSY;
+            else if (services->gate->fault != FAULT_NONE)
+                result = CAL_NOT_READY;
+            else
+                result = motor_controller_tune(services->motor, &services->param->value, data[0] == 2U);
+            _calibration_reply(services, port, cmd_id, result);
+            break;
+        }
         case CMD_MECH_TUNNING:
-        case CMD_PID_TUNNING:
         case CMD_MIT_TUNNING:
             _calibration_reply(services, port, cmd_id, CAL_UNSUPPORTED);
             break;

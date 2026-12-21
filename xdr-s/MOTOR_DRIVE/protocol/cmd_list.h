@@ -12,7 +12,7 @@ typedef enum
     CMD_PSIF_TUNNING = 0xE2, /* Psif校准 */
     CMD_MECH_TUNNING = 0xE3, /* 机械参数校准 */
     CMD_OBS_TUNNING = 0xE4, /* 观测器校准 */
-    CMD_PID_TUNNING = 0xE5, /* PID参数校准 */
+    CMD_PID_TUNNING = 0xE5, /* 控制器校准 */
     CMD_MIT_TUNNING = 0xE6, /* MIT参数校准 */
     CMD_RL_DIAGNOSTIC = 0xE7, /* RL 频域诊断，只返回结果，不应用参数 */
     CMD_SPEED_RIPPLE = 0xE8, /* USB 速度补偿 RAM，0 查询 1 装载并关闭 2 开启 3 关闭，未用槽全部填零 */

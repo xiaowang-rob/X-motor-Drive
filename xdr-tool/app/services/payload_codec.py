@@ -286,7 +286,7 @@ CALIBRATION_FIELDS = {
     CmdId.CMD_PSIF_TUNNING: ("tune_vel",),
     CmdId.CMD_MECH_TUNNING: ("tune_current", "tune_vel"),
     CmdId.CMD_OBS_TUNNING: ("tune_current", "tune_vel"),
-    CmdId.CMD_PID_TUNNING: ("tune_current", "tune_vel"),
+    CmdId.CMD_PID_TUNNING: ("scope",),
     CmdId.CMD_MIT_TUNNING: ("tune_current", "tune_vel"),
 }
 
@@ -339,6 +339,11 @@ def unpack_rl_diagnostic(payload):
 
 def pack_calibration(command, values):
     """校准输入直接放入命令 payload，不经过参数读写协议。"""
+    if command == CmdId.CMD_PID_TUNNING:
+        scope = values.get("scope")
+        if type(scope) is not int or scope not in (1, 2):
+            raise ValueError("控制器整定范围无效")
+        return bytes([scope])
     fields = CALIBRATION_FIELDS.get(command)
     if fields is None:
         raise ValueError("未知校准命令")

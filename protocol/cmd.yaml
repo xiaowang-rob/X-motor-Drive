@@ -129,10 +129,9 @@ commands:
       - { name: result, type: FLD_U8, size: 1, offset: 1 }
   - id_name: CMD_PID_TUNNING
     id: "0xE5"
-    comment: PID参数校准
+    comment: 控制器校准
     request:
-      - { name: tune_current, type: FLD_F32, size: 4, offset: 0 }
-      - { name: tune_vel, type: FLD_F32, size: 4, offset: 4 }
+      - { name: scope, type: FLD_U8, size: 1, offset: 0, enum: { current: 1, current_and_speed: 2 } }
     response:
       - { name: status, type: FLD_U8, size: 1, offset: 0 }
       - { name: result, type: FLD_U8, size: 1, offset: 1 }

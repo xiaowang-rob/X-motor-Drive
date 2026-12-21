@@ -551,6 +551,53 @@ bool motor_current_tune(tParameter *p, float pwm_hz) {
     return true;
 }
 
+// Idle-only model-based tuning. No PWM, test motion or persistent writes.
+// The speed PI drives peak Iq. Match J*s^2+(B+Kt*Kp)*s+Kt*Ki
+// to a critically damped pair, with a decade below the slower current loop.
+eCalibrationResult motor_controller_tune(tMotorCtrl *m, tParameter *settings, bool speed) {
+    if (!m || !settings) return CAL_INVALID_REQUEST;
+    if (m->mode != MOTOR_IDLE || m->pwm.enabled || m->rl.state == MOTOR_RL_RUNNING)
+        return CAL_BUSY;
+    tParameter p = m->param;
+    if (!mc_config_valid(&p, &m->timing) ||
+        !motor_current_tune(&p, 1.f/m->timing.dt)) return CAL_INVALID_DATA;
+    if (speed) {
+        const float kt = mc_torque_constant(&p);
+        if (!tune_positive(p.motor_j) || !tune_positive(kt) ||
+            !isfinite(p.motor_b) || p.motor_b < 0) return CAL_INVALID_DATA;
+        const float inner = fminf(p.dclki, p.qclki) / p.motor_rs;
+        const float sample = m->timing.dt * m->timing.medium_div;
+        const float w = fminf(2.f*MATH_PI*10.f, fminf(.1f*inner, .05f/sample));
+        p.vlkp = (2.f*p.motor_j*w - p.motor_b)/kt;
+        p.vlki = p.motor_j*w*w/kt;
+        if (!tune_positive(p.vlkp) || !tune_positive(p.vlki)) return CAL_INVALID_DATA;
+    }
+    if (!mc_config_valid(&p, &m->timing)) return CAL_INVALID_DATA;
+    // A host can have written settings without applying them yet.
+    if (settings->motor_rs != p.motor_rs || settings->motor_ld != p.motor_ld ||
+        settings->motor_lq != p.motor_lq || settings->clbw_coef != p.clbw_coef ||
+        settings->dclbw != p.dclbw || settings->qclbw != p.qclbw ||
+        (speed && (settings->motor_j != p.motor_j || settings->motor_b != p.motor_b ||
+                   settings->motor_ke != p.motor_ke))) return CAL_NOT_READY;
+    // Only publish gains. A full motor reconfiguration clears ripple calibration.
+    // The next enable builds the PI state from m->param.
+    uint32_t key = bsp_critical_enter();
+    bool idle = m->mode == MOTOR_IDLE && !m->pwm.enabled && m->rl.state != MOTOR_RL_RUNNING;
+    if (idle) {
+        m->param.dclkp = settings->dclkp = p.dclkp;
+        m->param.dclki = settings->dclki = p.dclki;
+        m->param.qclkp = settings->qclkp = p.qclkp;
+        m->param.qclki = settings->qclki = p.qclki;
+        m->sensor.current_alpha = m->param.cfalpha = settings->cfalpha = p.cfalpha;
+        if (speed) {
+            m->param.vlkp = settings->vlkp = p.vlkp;
+            m->param.vlki = settings->vlki = p.vlki;
+        }
+    }
+    bsp_critical_exit(key);
+    return idle ? CAL_OK : CAL_BUSY;
+}
+
 bool motor_rl_apply(tMotorCtrl *motor, tParameter *param) {
     const tMotorRl *tune = &motor->rl;
     if (tune->state != MOTOR_RL_DONE || !tune->apply_allowed)

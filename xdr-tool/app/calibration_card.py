@@ -5,9 +5,11 @@ import math
 
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout
-from qfluentwidgets import BodyLabel, LineEdit, FluentIcon as FIF, MessageBox
+from qfluentwidgets import (BodyLabel, CheckBox, LineEdit, FluentIcon as FIF,
+                            MessageBoxBase, SubtitleLabel, MessageBox)
 
 from app.services.payload_codec import CALIBRATION_FIELDS
+from protocol import CmdId
 from app.ui_components import PlainCard, icon_action, preview_button
 
 
@@ -60,11 +62,7 @@ class CalibrationCard(PlainCard):
         for command, text in spec.actions:
             button = preview_button(text)
             if command == "controller":
-                button.setProperty("deviceAction", False)
-                button.setEnabled(False)
-                button.setToolTip("当前固件暂不支持 PID / MIT 校准")
-                row.addWidget(button)
-                continue
+                button.setToolTip("停机整定电流环，可选速度环。只更新设备 RAM")
             if command == "psif_start":
                 self.psif_button = button
             if command == "rl_precision":
@@ -80,9 +78,33 @@ class CalibrationCard(PlainCard):
         self.psif_button.setText("停止PSIF" if running else "PSIF校准")
         self.psif_button.setProperty("calibrationCommand", "psif_stop" if running else "psif_start")
 
+    def _controller_scope(self):
+        dialog = MessageBoxBase(self.window())
+        dialog.viewLayout.addWidget(SubtitleLabel("控制器校准"))
+        dialog.viewLayout.addWidget(BodyLabel(
+            "请先停机，并确认设备已应用最新参数。\n"
+            "按设备中的 Rs、Ld、Lq 和带宽整定电流环 PI 及滤波系数。\n"
+            "不会驱动电机。结果应用到 RAM，核对后可手动保存。"))
+        speed = CheckBox("同时整定速度环 PI")
+        dialog.viewLayout.addWidget(speed)
+        dialog.viewLayout.addWidget(BodyLabel(
+            "仅在已确认转子侧总惯量 J、粘滞摩擦 B 和转矩常数 Kt 时勾选。\n"
+            "不会辨识机械参数，也不会更改位置环或 MIT 参数。"))
+        dialog.yesButton.setText("计算并应用")
+        dialog.cancelButton.setText("取消")
+        if not dialog.exec_():
+            return None
+        return 2 if speed.isChecked() else 1
+
     def _emit_action(self, button):
         command = button.property("calibrationCommand")
         values = {}
+        if command == "controller":
+            scope = self._controller_scope()
+            if scope is None:
+                return
+            command = CmdId.CMD_PID_TUNNING
+            values["scope"] = scope
         try:
             for key, editor in self.inputs.items():
                 fields = ("tune_current",) if command == "rl_precision" else CALIBRATION_FIELDS.get(command, ())

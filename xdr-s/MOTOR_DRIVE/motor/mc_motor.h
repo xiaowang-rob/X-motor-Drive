@@ -85,6 +85,7 @@ bool motor_rs_bench_start(tMotorCtrl *motor, float current, tMotorRlLimits limit
 bool motor_rl_diagnostic_start(tMotorCtrl *motor, float current, tMotorRlLimits limits);
 void motor_rl_poll(tMotorCtrl *motor);
 void motor_rl_abort(tMotorCtrl *motor, eCalibrationResult result);
+eCalibrationResult motor_controller_tune(tMotorCtrl *motor, tParameter *settings, bool speed);
 bool motor_current_tune(tParameter *param, float pwm_hz);
 bool motor_rl_apply(tMotorCtrl *motor, tParameter *param);
 /* 每 dt 调用一次，单一周期入口，不得并发/重入。 */

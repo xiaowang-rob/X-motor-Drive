@@ -331,6 +331,12 @@ class DeviceService(QObject):
                 failure = codec.unpack_calibration_feedback(payload)
                 if failure is not None:
                     self._event(f"{name} 失败：{failure}")
+                elif cmd_id == CmdId.CMD_PID_TUNNING:
+                    self._event("控制器校准完成，已应用到 RAM，正在回读增益和滤波系数")
+                    for parameter in (Pidx.PARAM_DCLKP, Pidx.PARAM_DCLKI,
+                                      Pidx.PARAM_QCLKP, Pidx.PARAM_QCLKI,
+                                      Pidx.PARAM_CFALPHA, Pidx.PARAM_VLKP, Pidx.PARAM_VLKI):
+                        self._read_parameter(parameter)
                 elif cmd_id == CmdId.CMD_RL_TUNNING:
                     self._event("RL 校准完成，Rs、电感和电流环增益已应用，可核对后保存")
                     for parameter in (
@@ -648,6 +654,9 @@ class DeviceService(QObject):
                 self._psif_action(command)
                 return
             try:
+                if command == CmdId.CMD_PID_TUNNING and not (self._connected and self.serial.is_usb):
+                    self._host("控制器校准需要 USB 连接")
+                    return
                 precise = command == "rl_precision"
                 if precise:
                     if not self._connected or not self.serial.is_usb:

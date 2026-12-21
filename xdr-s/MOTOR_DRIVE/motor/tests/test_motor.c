@@ -1118,6 +1118,66 @@ static void run_spectral_rl(tMotorCtrl *motor, tMock *mock, float rs, float indu
     }
 }
 
+static void test_controller_tune(void) {
+    tMotorCtrl m;
+    tMock mock;
+    tParameter p = parameters();
+    p.motor_rs=.08f;
+    p.motor_ld=25e-6f;
+    p.motor_lq=35e-6f;
+    p.dclbw=p.qclbw=4000.f;
+    p.clbw_coef=.5f;
+    p.motor_j=0;
+    fixture(&m,&mock,p);
+    tParameter before=p;
+    assert(motor_controller_tune(&m,&p,true)==CAL_INVALID_DATA);
+    assert(!memcmp(&p,&before,sizeof p) && m.param.dclkp==before.dclkp);
+    p.motor_rs=.12f;
+    assert(motor_controller_tune(&m,&p,false)==CAL_NOT_READY);
+    assert(p.dclkp==before.dclkp && m.param.dclkp==before.dclkp);
+    p=before;
+    assert(motor_controller_tune(&m,&p,false)==CAL_OK);
+    assert(p.vlkp==before.vlkp && p.vlki==before.vlki);
+    assert(p.dclkp<p.qclkp && p.dclki==p.qclki && p.cfalpha==m.sensor.current_alpha);
+    NEAR(p.dclki,160.f,.001f);
+    p.motor_j=1e-4f;
+    p.motor_b=.0001f;
+    assert(motor_config(&m,&p));
+    assert(motor_controller_tune(&m,&p,true)==CAL_OK);
+    float w=20.f*MATH_PI;
+    NEAR(p.vlkp,(2*p.motor_j*w-p.motor_b)/p.motor_ke,1e-6f);
+    NEAR(p.vlki,p.motor_j*w*w/p.motor_ke,1e-5f);
+    assert(p.vlki==m.param.vlki && p.plkp==before.plkp && p.mit_kp==before.mit_kp);
+    // Exercise the actual speed PI with a first-order torque response.
+    for (int direction=-1; direction<=1; direction+=2) {
+        tCtrl c;
+        tCmdCfg cfg={.mode=MOTOR_SPEED_MODE};
+        ctrl_configure(&c,&p,&m.timing,&cfg);
+        float dt=m.timing.dt*m.timing.medium_div,iq=0,vel=0;
+        for (int k=0;k<1000;k++) {
+            ctrl_velocity_step(&c,&(tRef){.vel=direction},&(tRotor){.vel=vel});
+            iq+=(1.f-expf(-2000.f*dt))*(c.qref-iq);
+            vel+=dt*(iq*p.motor_ke-p.motor_b*vel)/p.motor_j;
+            assert(isfinite(vel) && fabsf(vel)<1.2f);
+        }
+        NEAR(vel,direction,.002f);
+    }
+    assert(!mock.enabled && !mock.enables && m.mode==MOTOR_IDLE);
+    before=p;
+    m.param.motor_b=1;
+    assert(motor_controller_tune(&m,&p,true)==CAL_INVALID_DATA);
+    m.param.motor_b=0;
+    m.param.motor_ke=NAN;
+    assert(motor_controller_tune(&m,&p,true)==CAL_INVALID_DATA);
+    m.param=before;
+    m.param.motor_ld=0;
+    assert(motor_controller_tune(&m,&p,false)==CAL_INVALID_DATA);
+    m.param=before;
+    m.mode=MOTOR_SPEED_MODE;
+    assert(motor_controller_tune(&m,&p,true)==CAL_BUSY);
+    assert(!memcmp(&p,&before,sizeof p) && !mock.enables);
+}
+
 static void test_precision_rl(void) {
     const tMotorRlLimits limits = {.min_voltage=12,.max_voltage=30,.max_current=5};
     for (int failure=0; failure<3; ++failure) {
@@ -2119,6 +2179,7 @@ int main(int argc, char **argv) {
     test_rs_staircase();
 #endif
     test_rl_current_sweep();
+    test_controller_tune();
     test_precision_rl();
     test_combined_rl_apply();
     test_rl_searches_above_low_impedance_prior();

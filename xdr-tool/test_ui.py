@@ -272,6 +272,51 @@ class UITest(unittest.TestCase):
             config.pivot.items[route].click()
             self.assertIs(config.stack.currentWidget(), tab)
 
+    def test_controller_scope_dialog(self):
+        from PyQt5.QtCore import QTimer
+        from qfluentwidgets import CheckBox, MessageBoxBase
+        card = self.window.config_page.motor_calibration
+        for expected in (None, 1, 2):
+            def choose():
+                dialog = next(d for d in self.window.findChildren(MessageBoxBase) if d.isVisible())
+                if expected == 2:
+                    dialog.findChild(CheckBox).setChecked(True)
+                (dialog.cancelButton if expected is None else dialog.yesButton).click()
+            QTimer.singleShot(50, choose)
+            self.assertEqual(card._controller_scope(), expected)
+
+    def test_controller_tuning_action(self):
+        from app.services.device_service import DeviceService
+        from unittest.mock import Mock
+        card = self.window.config_page.motor_calibration
+        button = next(b for b in card.findChildren(PushButton) if b.text() == "控制器校准")
+        actions = []
+        def record(action, payload):
+            actions.append((action, payload))
+        card.action_requested.connect(record)
+        try:
+            with patch.object(card, "_controller_scope", side_effect=[None, 1, 2]), \
+                 patch.object(self.window.device_service, "_send_payload"):
+                button.clicked.emit()
+                self.assertFalse(actions)
+                for scope in (1, 2):
+                    button.clicked.emit()
+                    action, payload = actions[-1]
+                    self.assertEqual(payload["values"], {"scope": scope})
+                    service = Mock()
+                    service._connected = service.serial.is_usb = True
+                    DeviceService._handle_config_action(service, action, payload)
+                    self.assertEqual(service._send_payload.call_args.args[:2],
+                                     (CmdId.CMD_PID_TUNNING, bytes([scope])))
+            service = self.window.device_service
+            with patch.object(service, "_read_parameter") as read, patch.object(service, "_event"):
+                service._on_frame(CmdId.CMD_PID_TUNNING, bytes([FbId.FB_FAILURE, 8]))
+                read.assert_not_called()
+                service._on_frame(CmdId.CMD_PID_TUNNING, bytes([FbId.FB_EXECUTE, 0]))
+                self.assertEqual(read.call_count, 7)
+        finally:
+            card.action_requested.disconnect(record)
+
     def test_parameter_weakening(self):
         service = self.window.device_service
         page = service.config_page

@@ -163,6 +163,13 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(codec.pack_calibration(CmdId.CMD_RL_DIAGNOSTIC, {"tune_current": 2.0}),
                          struct.pack("<f", 2.0))
 
+    def test_controller_tune_bytes(self):
+        for scope in (1, 2):
+            self.assertEqual(codec.pack_calibration(CmdId.CMD_PID_TUNNING, {"scope": scope}), bytes([scope]))
+        for scope in (0, True, 3, None, 1.5):
+            with self.assertRaises(ValueError):
+                codec.pack_calibration(CmdId.CMD_PID_TUNNING, {"scope": scope})
+
     def test_calibration_bytes(self):
         values = {"tune_current": 1.0, "tune_vel": -2.0}
         self.assertEqual(codec.pack_calibration(CmdId.CMD_RL_TUNNING,
@@ -170,7 +177,7 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(codec.pack_calibration(CmdId.CMD_PSIF_TUNNING,
                                                {"tune_vel": -2.0}).hex(), "000000c0")
         for command in (CmdId.CMD_MECH_TUNNING, CmdId.CMD_OBS_TUNNING,
-                        CmdId.CMD_PID_TUNNING, CmdId.CMD_MIT_TUNNING):
+                        CmdId.CMD_MIT_TUNNING):
             self.assertEqual(codec.pack_calibration(command, values).hex(),
                              "0000803f000000c0")
 
