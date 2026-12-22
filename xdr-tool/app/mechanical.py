@@ -7,6 +7,7 @@ import numpy as np
 from protocol import Didx
 
 CHANNELS = (Didx.DATA_VELOCITY, Didx.DATA_CURRENT_Q, Didx.DATA_CURRENT_D)
+LOW_SPEED_CHANNELS = (Didx.DATA_VELOCITY, Didx.DATA_CURRENT_Q, Didx.DATA_THETA_MECH)
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,90 @@ def estimate_sweep(frames, dt, kt):
                     max(errors), rms, peak, bias)
 
 
+@dataclass(frozen=True)
+class OrderFit:
+    target: int
+    order: int
+    cosine: float
+    sine: float
+    spread: float
+
+
+def order_fit(frames, dt, pole_pairs, kt, inertia, friction):
+    """Estimate equivalent load current in rotor coordinates, not time FFT bins."""
+    v, iq, angle = _record(frames, dt)
+    if (not all(map(math.isfinite, (kt, inertia, friction, pole_pairs))) or
+            kt <= 0 or inertia <= 0 or friction < 0 or
+            not 1 <= pole_pairs <= 16 or int(pole_pairs) != pole_pairs):
+        raise ValueError("需要有效的极对数、Kt、J 和 B。")
+    orders = (2*int(pole_pairs), 4*int(pole_pairs))
+    n = round(.005/dt)
+    weights = np.ones(n+1)/n
+    weights[[0, -1]] *= .5
+
+    def average(x):
+        return np.convolve(x, weights, 'valid')
+
+    result = []
+    for start, target in ((.6, 5), (2.35, 10)):
+        sl = slice(round(start/dt), round((start+1)/dt))
+        theta = np.unwrap(angle[sl])
+        velocity = v[sl]
+        if (np.max(np.abs(np.diff(theta))) > .1 or
+                abs(theta[-1]-theta[0]-velocity.mean()) > .15*target):
+            raise ValueError("机械角度与速度不一致。")
+        # Integrate both the disturbance model and the angular basis over
+        # the same 5 ms. This avoids point differentiation and phase shifts.
+        y = average(iq[sl] - friction/kt*velocity)
+        y -= inertia/kt*(velocity[n:]-velocity[:-n])/(n*dt)
+        columns = [np.ones_like(y)]
+        for order in orders:
+            columns.extend((average(np.cos(order*theta)), average(np.sin(order*theta))))
+        x = np.column_stack(columns)
+        coeff = []
+        for part in np.array_split(np.arange(len(y)), 2):
+            if ((theta[part[-1]]-theta[part[0]])*orders[0] < 6*np.pi or
+                    np.linalg.cond(x[part]) > 10):
+                raise ValueError("角度覆盖不足，无法验证阶次。")
+            coeff.append(np.linalg.lstsq(x[part], y[part], rcond=None)[0][1:].reshape(2, 2))
+        for order, a, b in zip(orders, *coeff):
+            c, s = (a+b)/2
+            result.append(OrderFit(target, order, float(c), float(s), float(np.linalg.norm(a-b))))
+    return result
+
+
+def compensation_candidate(terms):
+    """Screen two plateaus and return a bounded, disabled RAM-map candidate."""
+    if len(terms) != 4:
+        raise ValueError("需要两档完整的阶次数据。")
+    candidates = []
+    for left, right in zip(terms[:2], terms[2:]):
+        if (left.order != right.order or (left.target, right.target) != (5, 10)
+                or not 1 <= left.order <= 64):
+            raise ValueError("阶次或验证速度不匹配。")
+        a = np.array([left.cosine, left.sine])
+        b = np.array([right.cosine, right.sine])
+        low, high = sorted((np.linalg.norm(a), np.linalg.norm(b)))
+        if (not np.isfinite([*a, *b, left.spread, right.spread]).all() or
+                low < .005 or high > 1.5*low or max(left.spread, right.spread) > .3*low
+                or a @ b < math.cos(math.radians(20))*low*high):
+            continue
+        candidates.append((left.order, (a+b)/2))
+    if not candidates:
+        raise ValueError("两档速度未发现相位和幅值可重复的分量。")
+    # Start at half amplitude at most. Bound the sum of amplitudes before
+    # quantization to avoid flat-topping the firmware's ±200 mA lookup table.
+    gain = min(.5, .198/sum(np.linalg.norm(pair) for _, pair in candidates))
+    result = []
+    for order, pair in candidates:
+        cosine, sine = np.rint(pair*gain*1000).astype(int)
+        if cosine or sine:
+            result.append((order, int(cosine), int(sine)))
+    if not result:
+        raise ValueError("系数小于补偿表分辨率。")
+    return result
+
+
 def low_speed_report(frames, dt):
     v, _, _ = _record(frames, dt)
     result = []
@@ -171,16 +256,18 @@ def estimate(frames, dt, kt):
 class Capture:
     """One continuous subscription. Never concatenate across losses or pauses."""
     def __init__(self):
+        self.channels = CHANNELS
         self.frames = deque(maxlen=30000)
         self.dt = self.kt = None
         self.error = ""
         self.ready = False
 
-    def start(self, kt):
+    def start(self, kt, *, low_speed=False):
         if not math.isfinite(kt) or kt <= 0:
             raise ValueError("请先核对配置页的转矩常数 Kt。")
         self.__init__()
         self.kt = kt
+        self.channels = LOW_SPEED_CHANNELS if low_speed else CHANNELS
 
     def invalidate(self, reason):
         self.__init__()
@@ -191,7 +278,7 @@ class Capture:
             return
         if not channels and self.dt:
             self.ready = True
-        elif tuple(channels) != CHANNELS or not timed or self.dt:
+        elif tuple(channels) != self.channels or not timed or self.dt:
             self.invalidate("订阅变化或设备不支持定时采样，请重新采集。")
         else:
             self.dt = .0005 if paired else .001
@@ -211,4 +298,6 @@ class Capture:
             raise ValueError("请先完成采集，再暂停全部波形。")
         if kt != self.kt:
             raise ValueError("Kt 已变化，请重新采集。")
+        if self.channels != CHANNELS:
+            raise ValueError("低速验证记录不能用于整定")
         return estimate_sweep(self.frames, self.dt, kt)

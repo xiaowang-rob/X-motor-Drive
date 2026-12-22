@@ -109,7 +109,7 @@ commands:
     response:
       - { name: status, type: FLD_U8, size: 1, offset: 0 }
       - { name: result, type: FLD_U8, size: 1, offset: 1 }
-  # USB only, requires timed velocity/Iq/Id. Kt must match the active motor.
+  # USB timed velocity/Iq/Id for identification, velocity/Iq/mechanical angle for low speed.
   - id_name: CMD_MECH_TUNNING
     id: "0xE3"
     comment: 机械参数校准

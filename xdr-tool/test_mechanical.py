@@ -49,8 +49,48 @@ class MechanicalTests(unittest.TestCase):
             self.assertAlmostEqual(row[5], 13.82, places=2)
             self.assertFalse(row[-1])
 
+    def test_order_candidate(self):
+        from app.mechanical import OrderFit, compensation_candidate
+        from app.ripple import pack
+        terms = [OrderFit(t, n, .3, -.2, .01) for t in (5, 10) for n in (14, 28)]
+        selected = compensation_candidate(terms)
+        self.assertEqual([r[0] for r in selected], [14, 28])
+        self.assertLessEqual(sum(np.hypot(a,b) for _,a,b in selected), 200)
+        self.assertEqual(len(pack(1, selected)), 21)
+        terms[2] = OrderFit(10, 14, -.3, .2, .01)
+        self.assertEqual([r[0] for r in compensation_candidate(terms)], [28])
+        terms[3] = OrderFit(10, 28, .3, -.2, .3)
+        with self.assertRaises(ValueError):
+            compensation_candidate(terms)
+
+    def test_angle_locked_orders(self):
+        from app.mechanical import order_fit, LOW_SPEED_CHANNELS
+        for dt in (.001, .0005):
+            time = np.arange(0, 4.25, dt)
+            speed = np.where(time < 1.75, 5., 10.)
+            theta = (5.9 + dt*np.cumsum(speed)) % (2*np.pi)
+            iq = .25 + .13*np.cos(14*theta) - .05*np.sin(28*theta)
+            data = np.column_stack((speed, iq, theta))
+            c = Capture()
+            c.start(.02, low_speed=True)
+            c.subscription(LOW_SPEED_CHANNELS, True, dt == .0005)
+            c.append(data, 0)
+            c.subscription([], True, False)
+            with self.assertRaises(ValueError):
+                c.fit(.02)
+            terms = order_fit(c.frames, dt, 7, .02, .00001, .00002)
+            self.assertEqual([r.order for r in terms], [14, 28, 14, 28])
+            for r in terms:
+                self.assertAlmostEqual(r.cosine, .13 if r.order == 14 else 0.)
+                self.assertAlmostEqual(r.sine, -.05 if r.order == 28 else 0.)
+                self.assertLess(r.spread, 1e-9)
+            data[:, 2] = 0
+            with self.assertRaises(ValueError):
+                order_fit(data, dt, 7, .02, .00001, .00002)
+
     def test_verify_never_applies_gains(self):
         s = Mock(mechanical=Capture(), _verify_low_speed=True)
+        s.config_page.get_parameter.return_value = 0.
         s.mechanical.start(.1)
         s.mechanical.subscription(CHANNELS, True, False)
         s.mechanical.append(sweep_samples(.001), 0)

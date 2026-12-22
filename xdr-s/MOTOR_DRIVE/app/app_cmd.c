@@ -839,7 +839,7 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
                      bsp_time_ms() - _last_host_ping_ms >= RL_FEEDBACK_TIMEOUT_MS ||
                      _stream_port != PORT_USB || !_stream_timed || _stream_count != 3U ||
                      _stream_ids[0] != DATA_VELOCITY || _stream_ids[1] != DATA_CURRENT_Q ||
-                     _stream_ids[2] != DATA_CURRENT_D ||
+                     _stream_ids[2] != (data[8] == 2U ? DATA_THETA_MECH : DATA_CURRENT_D) ||
                      services->gate->enable || services->gate->fault != FAULT_NONE ||
                      !em_feedback_ready(services->enc) ||
                      !motor_sweep_start(services->motor, payload_f32(data), payload_f32(data + 4), data[8] == 2U))

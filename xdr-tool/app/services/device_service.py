@@ -7,7 +7,7 @@ from time import monotonic
 from PyQt5.QtWidgets import QDialog
 from PyQt5.QtCore import QObject, QTimer, QProcess
 from qfluentwidgets import FluentIcon as FIF, MessageBox
-from app.mechanical import Capture, CHANNELS as MECHANICAL_CHANNELS
+from app.mechanical import Capture
 
 from protocol import (
     CAN_NODE_MASK,
@@ -456,7 +456,7 @@ class DeviceService(QObject):
                 f"电脑缓存溢出 {overruns} 点，解码异常 {errors} 包\n"
                 "横轴按接收点排列，缺点不占位"
                 + (f"\n设备序号 {seq}，调度时刻 {tick} ms" if seq is not None else ""))
-        if self._stream_channels == MECHANICAL_CHANNELS and self.mechanical.kt is not None:
+        if self._stream_channels == self.mechanical.channels and self.mechanical.kt is not None:
             self.mechanical.append(frames, dropped)
             if self._sweep_timer.isActive():
                 self._sweep_samples(frames)
@@ -695,11 +695,11 @@ class DeviceService(QObject):
         kt = self.config_page.get_parameter(Pidx.PARAM_MOTOR_KE)
         self._verify_low_speed = low_speed
         self._sweep_request = codec.pack_mechanical_sweep(kt, current, low_speed=low_speed)
-        self.mechanical.start(kt)
+        self.mechanical.start(kt, low_speed=low_speed)
         self._sweep_waiting = True
         self._sweep_fit = False
         self._mechanical_rx = monotonic()
-        self._wave_map = dict(enumerate(MECHANICAL_CHANNELS))
+        self._wave_map = dict(enumerate(self.mechanical.channels))
         self._sweep_timer.start(1500)
         self._set_subscription()
         if self._stream_pending is None:
@@ -735,7 +735,7 @@ class DeviceService(QObject):
         page = self.config_page
         kt = page.get_parameter(Pidx.PARAM_MOTOR_KE)
         if self._verify_low_speed:
-            from app.mechanical import low_speed_report
+            from app.mechanical import low_speed_report, order_fit, compensation_candidate
             if not self.mechanical.ready or self.mechanical.error:
                 raise ValueError(self.mechanical.error or "低速验证采集未完成")
             report = low_speed_report(self.mechanical.frames, self.mechanical.dt)
@@ -744,6 +744,19 @@ class DeviceService(QObject):
                     self._event(f"{target} rad/s 速度波动主频 {freq} Hz，约每转 {order:.1f} 次")
                 self._event(f"低速验证 {target} rad/s · 均值 {mean:.2f} · 标准差 {ripple:.2f} · "
                             f"最低百毫秒均速 {minimum:.2f} · {'通过' if ok else '未通过'}")
+            try:
+                terms = order_fit(self.mechanical.frames, self.mechanical.dt,
+                                  page.get_parameter(Pidx.PARAM_MOTOR_POLEPAIRS), kt,
+                                  page.get_parameter(Pidx.PARAM_MOTOR_J),
+                                  page.get_parameter(Pidx.PARAM_MOTOR_B))
+                for term in terms:
+                    self._event(f"{term.target} rad/s · {term.order} 阶等效扰动电流 · "
+                                f"cos {term.cosine*1000:.1f} / sin {term.sine*1000:.1f} mA · "
+                                f"前后半段差 {term.spread*1000:.1f} mA")
+                candidate = compensation_candidate(terms)
+                self._event(f"补偿候选（阶次、cos mA、sin mA）{candidate}，未装载")
+            except ValueError as error:
+                self._event(f"未生成补偿候选：{error}")
             self._event("低速验证" + ("通过" if all(r[-1] for r in report) else "未通过") + "，详见日志，参数未修改。")
             return
         fit = self.mechanical.fit(kt)
@@ -988,7 +1001,7 @@ class DeviceService(QObject):
         )
 
     def _set_subscription(self):
-        if self._sweep_timer.isActive() and self._wave_map != dict(enumerate(MECHANICAL_CHANNELS)):
+        if self._sweep_timer.isActive() and self._wave_map != dict(enumerate(self.mechanical.channels)):
             self._abort_sweep("波形订阅已变化")
             return
         desired = tuple(self._wave_map.items())
