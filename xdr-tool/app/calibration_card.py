@@ -86,19 +86,27 @@ class CalibrationCard(PlainCard):
             "结果应用到 RAM，核对后可手动保存。"))
         speed = CheckBox("同时辨识 J、B 并整定速度环（电机会转动）")
         dialog.viewLayout.addWidget(speed)
+        verify = CheckBox("仅验证低速稳定性（电机会转动，不改参数）")
+        dialog.viewLayout.addWidget(verify)
         dialog.viewLayout.addWidget(BodyLabel(
             "速度环需要稳定的初始速度 PI。请核对 Kt、关闭弱磁并暂停波形。\n"
-            "请确认电机已固定且可自由转动。正向 5–25 rad/s，约 4 秒。\n"
+            "请固定电机并确保可自由转动。两种测试均正向运行约 4.25 秒。\n"
+            "辨识最高 60 rad/s，不受控制指令限速约束。低速验证为 5、10 rad/s。\n"
             f"校准电流 {self.inputs['tune_current'].text().strip()} A，Iq 指令同时受额定电流限制。\n"
-            "加减速度 40 rad/s²，可用“释放电机”中止。\n"
-            "自动采样并拟合，确认结果后一起应用 J、B 和两环 PI。"))
+            "加减速度最高 80 rad/s²，可用“释放电机”中止。\n"
+            "仅辨识模式会在确认结果后应用 J、B 和两环 PI。"))
         dialog.yesButton.setText("整定电流环")
-        speed.toggled.connect(lambda on: dialog.yesButton.setText(
-            "启动电机并校准" if on else "整定电流环"))
+        def select(other, enabled):
+            if enabled:
+                other.setChecked(False)
+            dialog.yesButton.setText("启动低速验证" if verify.isChecked() else
+                                     "启动电机并校准" if speed.isChecked() else "整定电流环")
+        speed.toggled.connect(lambda on: select(verify, on))
+        verify.toggled.connect(lambda on: select(speed, on))
         dialog.cancelButton.setText("取消")
         if not dialog.exec_():
             return None
-        return 2 if speed.isChecked() else 1
+        return 3 if verify.isChecked() else 2 if speed.isChecked() else 1
 
     def _emit_action(self, button):
         command = button.property("calibrationCommand")
@@ -111,7 +119,7 @@ class CalibrationCard(PlainCard):
             values["scope"] = scope
         try:
             for key, editor in self.inputs.items():
-                if command == "rl_precision" or (command == CmdId.CMD_PID_TUNNING and values["scope"] == 2):
+                if command == "rl_precision" or (command == CmdId.CMD_PID_TUNNING and values["scope"] in (2, 3)):
                     fields = ("tune_current",)
                 else:
                     fields = CALIBRATION_FIELDS.get(command, ())

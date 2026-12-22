@@ -276,17 +276,17 @@ class UITest(unittest.TestCase):
         from PyQt5.QtCore import QTimer
         from qfluentwidgets import CheckBox, MessageBoxBase
         card = self.window.config_page.motor_calibration
-        for expected in (None, 1, 2):
+        for expected in (None, 1, 2, 3):
             def choose():
                 dialog = next(d for d in self.window.findChildren(MessageBoxBase) if d.isVisible())
-                if expected == 2:
-                    dialog.findChild(CheckBox).setChecked(True)
+                if expected in (2, 3):
+                    dialog.findChildren(CheckBox)[expected-2].setChecked(True)
                 (dialog.cancelButton if expected is None else dialog.yesButton).click()
             QTimer.singleShot(50, choose)
             self.assertEqual(card._controller_scope(), expected)
 
     def test_controller_sweep_round_trip(self):
-        from test_mechanical import samples
+        from test_mechanical import sweep_samples
         s = self.window.device_service
         ack = bytes([FbId.FB_EXECUTE])
         done = ack + bytes([0])
@@ -298,13 +298,13 @@ class UITest(unittest.TestCase):
               patch.object(s, "_read_parameter") as read):
             serial.is_usb = serial.send.return_value = True
             serial.stream_stats.return_value = (0,)*6
-            serial.take_stream_frames.side_effect = [([(0,0,0)]*100, 0), (list(samples(.0005)), 0)]
+            serial.take_stream_frames.side_effect = [([(0,0,0)]*100, 0), (list(sweep_samples()), 0)]
             confirm.return_value.exec_.return_value = True
             s._handle_config_action("calibrate", dict(command=CmdId.CMD_PID_TUNNING, values=dict(scope=2, tune_current=20.)))
             self.assertEqual(serial.send.call_args.args[0], stream)
             s._on_frame(stream, ack)
             s._drain_stream()
-            self.assertEqual(serial.send.call_args.args, (CmdId.CMD_MECH_TUNNING, struct.pack("<ff", .1, 20.)))
+            self.assertEqual(serial.send.call_args.args, (CmdId.CMD_MECH_TUNNING, struct.pack("<ffB", .1, 20., 1)))
             s._on_frame(CmdId.CMD_MECH_TUNNING, done)
             self.assertEqual(serial.send.call_args.args[0], stream)
             s._on_frame(stream, ack)

@@ -16,7 +16,49 @@ def samples(dt=.001, sign=1, j=.0001, b=.0002):
     return np.column_stack((v, iq, np.zeros_like(t)))
 
 
+def sweep_samples(dt=.0005):
+    time = np.arange(0, 4.25, dt)
+    v = np.interp(time, [0, .25, .5, 1, 1.5, 2, 2.5, 3, 3.5, 3.75, 4.25],
+                  [0, 20, 20, 60, 20, 60, 20, 60, 20, 0, 0])
+    iq = (.0001*np.gradient(v, dt) + .0002*v + .002)/.1
+    return np.column_stack((v, iq, np.zeros_like(v)))
+
+
 class MechanicalTests(unittest.TestCase):
+    def test_sweep_checks(self):
+        from app.mechanical import estimate_sweep, low_speed_report
+        for dt in (.001, .0005):
+            data = sweep_samples(dt)
+            fit = estimate_sweep(data, dt, .1)
+            self.assertAlmostEqual(fit.j, .0001, delta=1e-7)
+            self.assertAlmostEqual(fit.b, .0002, delta=1e-7)
+            with self.assertRaises(ValueError):
+                estimate_sweep(data[:1000], dt, .1)
+            with self.assertRaises(ValueError):
+                estimate_sweep(data + [0, 0, .2], dt, .1)
+            data[round(1.5/dt):round(2.5/dt), 1] += .12
+            with self.assertRaises(ValueError):
+                estimate_sweep(data, dt, .1)
+            data[:, 0] = np.where(np.arange(len(data))*dt < 1.75, 5, 10)
+            self.assertTrue(all(row[-1] for row in low_speed_report(data, dt)))
+            data[round(.7/dt):round(.8/dt), 0] = 0
+            self.assertFalse(low_speed_report(data, dt)[0][-1])
+            data[:, 0] = 5 + 3*np.sin(2*np.pi*11*np.arange(len(data))*dt)
+            row = low_speed_report(data, dt)[0]
+            self.assertEqual(row[4], 11)
+            self.assertAlmostEqual(row[5], 13.82, places=2)
+            self.assertFalse(row[-1])
+
+    def test_verify_never_applies_gains(self):
+        s = Mock(mechanical=Capture(), _verify_low_speed=True)
+        s.mechanical.start(.1)
+        s.mechanical.subscription(CHANNELS, True, False)
+        s.mechanical.append(sweep_samples(.001), 0)
+        s.mechanical.subscription([], True, False)
+        DeviceService._confirm_sweep(s)
+        s._send_payload.assert_not_called()
+        self.assertIn("未通过", s._event.call_args.args[0])
+
     def test_sweep_profile(self):
         # Simulate the three firmware ramps with a constant load.
         dt = .0005
@@ -47,7 +89,7 @@ class MechanicalTests(unittest.TestCase):
             if n == 99:
                 s._send_payload.assert_not_called()
         cmd, payload, _ = s._send_payload.call_args.args
-        self.assertEqual((cmd, payload), (CmdId.CMD_MECH_TUNNING, struct.pack("<ff", .1, 20.)))
+        self.assertEqual((cmd, payload), (CmdId.CMD_MECH_TUNNING, struct.pack("<ffB", .1, 20., 1)))
         self.assertFalse(s.mechanical.frames)
         s._sweep_timer.isActive.return_value = True
         DeviceService._on_frame(s, cmd, bytes([FbId.FB_EXECUTE, 0]))
@@ -101,7 +143,8 @@ class MechanicalTests(unittest.TestCase):
         c = s.mechanical
         c.start(.1)
         c.subscription(CHANNELS, True, True)
-        c.append(samples(.0005), 0)
+        c.append(sweep_samples(), 0)
+        s._verify_low_speed = False
         with self.assertRaises(ValueError):
             c.fit(.1)
         c.subscription([], True, True)

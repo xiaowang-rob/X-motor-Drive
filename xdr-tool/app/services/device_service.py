@@ -687,13 +687,14 @@ class DeviceService(QObject):
         self._set_subscription()
         self._event(reason + "，请确认电机已释放。")
 
-    def _start_sweep(self, current):
+    def _start_sweep(self, current, *, low_speed=False):
         if not self._timed_stream or self._stream_channels or self._stream_pending is not None or self._wave_map:
             raise ValueError("请先暂停波形并确认 USB 定时采样可用。")
         if self._reads or self._write_steps or self._sweep_timer.isActive():
             raise ValueError("请等待当前操作完成。")
         kt = self.config_page.get_parameter(Pidx.PARAM_MOTOR_KE)
-        self._sweep_request = codec.pack_mechanical_sweep(kt, current)
+        self._verify_low_speed = low_speed
+        self._sweep_request = codec.pack_mechanical_sweep(kt, current, low_speed=low_speed)
         self.mechanical.start(kt)
         self._sweep_waiting = True
         self._sweep_fit = False
@@ -733,10 +734,24 @@ class DeviceService(QObject):
     def _confirm_sweep(self):
         page = self.config_page
         kt = page.get_parameter(Pidx.PARAM_MOTOR_KE)
+        if self._verify_low_speed:
+            from app.mechanical import low_speed_report
+            if not self.mechanical.ready or self.mechanical.error:
+                raise ValueError(self.mechanical.error or "低速验证采集未完成")
+            report = low_speed_report(self.mechanical.frames, self.mechanical.dt)
+            for target, mean, ripple, minimum, freq, order, ok in report:
+                if order:
+                    self._event(f"{target} rad/s 速度波动主频 {freq} Hz，约每转 {order:.1f} 次")
+                self._event(f"低速验证 {target} rad/s · 均值 {mean:.2f} · 标准差 {ripple:.2f} · "
+                            f"最低百毫秒均速 {minimum:.2f} · {'通过' if ok else '未通过'}")
+            self._event("低速验证" + ("通过" if all(r[-1] for r in report) else "未通过") + "，详见日志，参数未修改。")
+            return
         fit = self.mechanical.fit(kt)
         box = MessageBox("机械参数辨识",
                          f"转子侧 J = {fit.j:.6g} kg·m²\nB = {fit.b:.6g} N·m·s/rad\n"
-                         f"Kt = {kt:.6g} N·m/A，{fit.directions} 个方向，最大相对残差 {fit.residual:.1%}\n"
+                         f"Kt = {kt:.6g} N·m/A，残差 {fit.residual:.1%}，跨轮误差 {fit.prediction_error:.1%}\n"
+                         f"Id 有效值 {fit.id_rms:.3f} A，峰值 {fit.id_peak:.3f} A，10 ms 均值峰值 {fit.id_filtered_peak:.3f} A\n"
+                         + ("Id 原始纹波偏高，请核对反馈。\n" if fit.id_rms > .1 or fit.id_peak > .5 else "") +
                          "确认后将 J、B 和两环 PI 一起应用到设备 RAM。", self.window)
         box.yesButton.setText("整定并应用")
         box.cancelButton.setText("取消")
@@ -772,6 +787,9 @@ class DeviceService(QObject):
             try:
                 if command == CmdId.CMD_PID_TUNNING and not (self._connected and self.serial.is_usb):
                     self._host("控制器校准需要 USB 连接")
+                    return
+                if command == CmdId.CMD_PID_TUNNING and payload.get("values", {}).get("scope") == 3:
+                    self._start_sweep(payload["values"]["tune_current"], low_speed=True)
                     return
                 if command == CmdId.CMD_PID_TUNNING and payload.get("values", {}).get("scope") == 2:
                     self._start_sweep(payload["values"]["tune_current"])

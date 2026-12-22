@@ -337,12 +337,12 @@ def unpack_rl_diagnostic(payload):
     return failure, flags, r_status, l_status, rs, l0, residual, stage, peak, limit
 
 
-def pack_mechanical_sweep(kt, current):
+def pack_mechanical_sweep(kt, current, *, low_speed=False):
     if _finite(kt) <= 0:
         raise ValueError("请输入有效 Kt")
     if _finite(current) <= 0:
         raise ValueError("校准电流必须大于 0")
-    return pack_single(kt) + pack_single(current)
+    return pack_single(kt) + pack_single(current) + bytes([2 if low_speed else 1])
 
 
 def pack_calibration(command, values):

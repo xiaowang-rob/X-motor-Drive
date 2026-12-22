@@ -188,7 +188,8 @@ class ProtocolTest(unittest.TestCase):
                 codec.pack_mechanical_sweep(kt, 1.)
             with self.assertRaises(ValueError):
                 codec.pack_mechanical_sweep(1., kt)
-        self.assertEqual(codec.pack_mechanical_sweep(1., 20.).hex(), "0000803f0000a041")
+        self.assertEqual(codec.pack_mechanical_sweep(1., 20.).hex(), "0000803f0000a04101")
+        self.assertEqual(codec.pack_mechanical_sweep(1., 20., low_speed=True)[-1], 2)
         for command in (CmdId.CMD_OBS_TUNNING, CmdId.CMD_MIT_TUNNING,):
             self.assertEqual(codec.pack_calibration(command, values).hex(),
                              "0000803f000000c0")

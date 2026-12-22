@@ -43,21 +43,32 @@ _Static_assert(MC_SLOT_VELOCITY + 1 == MC_MEDIUM_MIN_DIV, "invalid medium schedu
 static void sweep_step(tMotorCtrl *m) {
     float v = m->sensor.rotor.vel;
     float time = (m->sweep.elapsed += m->motion.dt);
-    if (!isfinite(v) || v < -2.f || v > 30.f ||
+    // Tracking concerns the trajectory. Reject sustained error, not a single
+    // sample of periodic speed ripple. Absolute limits still trip immediately.
+    if (time > .4f && fabsf(v - m->motion.ref.vel) > 8.f)
+        m->sweep.tracking_time += m->motion.dt;
+    else
+        m->sweep.tracking_time = 0.f;
+    if (!isfinite(v) || v < -2.f || v > m->sweep.peak + 8.f ||
         !isfinite(m->sensor.i_dq.q) || // Overcurrent is handled by the common gate driver.
-        (time > .4f && fabsf(v - m->motion.ref.vel) > 8.f)) {
+        m->sweep.tracking_time >= .005f) {
         m->sweep.result = CAL_INVALID_DATA;
         motor_stop(m);
         return;
     }
-    if (time >= 4.f) {
+    if (time >= 4.25f) {
         m->sweep.result = fabsf(v) <= 2.f ? CAL_OK : CAL_INVALID_DATA;
         motor_stop(m);
         return;
     }
-    // 250 ms initial dwell, then three 5 -> 25 -> 5 rad/s cycles.
-    m->motion.target_speed = time < .25f ? 5.f : time >= 3.25f ? 0.f :
-        (((unsigned)((time - .25f) * 2.f) & 1U) ? 5.f : 25.f);
+    // Separate the identification cycles from the post-tuning tracking test.
+    if (m->sweep.low_speed) {
+        m->motion.target_speed = time < 1.75f ? 5.f : time < 3.5f ? 10.f : 0.f;
+    } else {
+        float bottom = m->sweep.peak / 3.f;
+        m->motion.target_speed = time < .5f ? bottom : time >= 3.5f ? 0.f :
+            (((unsigned)((time - .5f) * 2.f) & 1U) ? bottom : m->sweep.peak);
+    }
     motion_step(&m->motion);
 }
 
@@ -90,8 +101,10 @@ static void run_motion_slot(tMotorCtrl *m, eMotorState mode) {
 
     if (starting)
         motion_begin(&m->motion, &cfg, &m->param, &m->sensor.rotor, &m->timing);
-    if (starting && m->sweep.active)
-        m->motion.accel_step = m->motion.decel_step = 40.f * m->motion.dt;
+    if (starting && m->sweep.active) {
+        m->motion.speed_limit = m->sweep.peak;
+        m->motion.accel_step = m->motion.decel_step = m->sweep.acceleration * m->motion.dt;
+    }
     if (pending)
         motion_accept(&m->motion, &value, &m->param);
     motion_step(&m->motion);
@@ -255,19 +268,24 @@ bool motor_cmd_cfg(tMotorCtrl *m, const tCmdCfg *cfg) {
     return accepted;
 }
 
-bool motor_sweep_start(tMotorCtrl *m, float kt, float current) {
+bool motor_sweep_start(tMotorCtrl *m, float kt, float current, bool low_speed) {
     const tParameter *p = &m->param;
-    // Never override tighter user limits, or rely on field weakening.
+    // External speed commands retain velocity_limit. Calibration uses its own
+    // trajectory, with a half-second ramp between the lower and upper speeds.
+    float rate = low_speed ? 40.f : 80.f;
+    if (p->acceleration_limit > 0) rate = fminf(rate, p->acceleration_limit);
+    if (p->deceleration_limit > 0) rate = fminf(rate, p->deceleration_limit);
     if (!(kt > 0.f && isfinite(kt) && kt == p->motor_ke && p->vlkp > 0.f &&
-          p->velocity_limit >= 30.f && isfinite(current) && current > 0.f &&
-          (!p->acceleration_limit || p->acceleration_limit >= 40.f) &&
-          (!p->deceleration_limit || p->deceleration_limit >= 40.f)) || p->fw_enable)
+          isfinite(current) && current > 0.f && rate >= 40.f) || p->fw_enable)
         return false;
     tCmdCfg cfg = {.mode = MOTOR_SPEED_MODE, .speed_current_cap = current};
     uint32_t token = bsp_critical_enter();
     bool ok = !m->pwm.enabled && fabsf(m->sensor.rotor.vel) <= 1.f && motor_cmd_cfg(m, &cfg);
     if (ok) {
-        m->sweep.elapsed = 0.f;
+        m->sweep.elapsed = m->sweep.tracking_time = 0.f;
+        m->sweep.low_speed = low_speed;
+        m->sweep.acceleration = rate;
+        m->sweep.peak = low_speed ? 10.f : .75f * rate;
         m->sweep.result = CAL_ABORTED;
         m->sweep.active = true;
     }
@@ -338,7 +356,7 @@ uint8_t motor_limit_flags(const tMotorCtrl *m) {
     if (fabsf(m->ctrl.iref.q) >= m->ctrl.q_limit ||
         (m->mode == MOTOR_CURRENT_MODE && fabsf(ref->iq) >= p->motor_rated_current))
         flags |= LIMIT_CURRENT;
-    if ((m->mode == MOTOR_SPEED_MODE && fabsf(m->motion.target_speed) >= p->velocity_limit) ||
+    if ((m->mode == MOTOR_SPEED_MODE && !m->sweep.active && fabsf(m->motion.target_speed) >= p->velocity_limit) ||
         (m->mode == MOTOR_POSITION_MODE && (fabsf(ref->vel) >= p->velocity_limit ||
          (m->ctrl.cascade_position && fabsf(m->ctrl.vref) >= p->velocity_limit))) ||
         (m->mode == MOTOR_MIT_MODE && fabsf(ref->vel) >= p->velocity_limit))

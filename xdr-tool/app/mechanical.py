@@ -17,7 +17,7 @@ class Fit:
     directions: int
 
 
-def _window(v, iq, dt, kt, width, sign):
+def _observations(v, iq, dt, kt, width, sign):
     # Smooth torque and velocity with the same kernel before integration.
     n = round(width / dt)
     kernel = np.hanning(n + 1)
@@ -34,7 +34,17 @@ def _window(v, iq, dt, kt, width, sign):
     valid = np.convolve((sign*v < 2).astype(float), np.ones(2*n+1), 'valid') == 0
     if valid.sum() * dt < .6:
         return None
-    a, w, y = accel[valid], avg[valid], y[valid]
+    return accel[valid], avg[valid], y[valid]
+
+
+def _window(v, iq, dt, kt, width, sign):
+    observations = _observations(v, iq, dt, kt, width, sign)
+    if observations is None:
+        return None
+    return _regress(*observations, dt)
+
+
+def _regress(a, w, y, dt):
     span = np.percentile(w, 95) - np.percentile(w, 5)
     if span < 8 or min(np.sum(a > 20), np.sum(a < -20))*dt < .08:
         raise ValueError("速度变化不足，同向运行段需要同时包含加速和减速。")
@@ -48,6 +58,89 @@ def _window(v, iq, dt, kt, width, sign):
     if not (1e-7 <= j <= 100 and b >= 0 and residual <= .25):
         raise ValueError("拟合残差过大或参数无效，请核对负载、速度和电流反馈。")
     return Fit(float(j), float(b), float(residual), 1)
+
+
+@dataclass(frozen=True)
+class SweepFit:
+    j: float
+    b: float
+    residual: float
+    prediction_error: float
+    id_rms: float
+    id_peak: float
+    id_filtered_peak: float
+
+
+def _record(frames, dt):
+    data = np.asarray(frames, dtype=float)
+    if (dt not in (.0005, .001) or data.ndim != 2 or data.shape[1] != 3 or
+            not 4.1 <= len(data)*dt <= 4.5 or not np.isfinite(data).all()):
+        raise ValueError("需要完整的 4.25 秒定时采样。")
+    return data.T
+
+
+def estimate_sweep(frames, dt, kt):
+    """Use only the three one-second ramps. Hold out each cycle in turn."""
+    v, iq, id_ = _record(frames, dt)
+    if not math.isfinite(kt) or kt <= 0:
+        raise ValueError("需要有效 Kt。")
+    n = round(1/dt)
+    # Id is a diagnostic, not an input to the torque model. Check for sustained
+    # bias separately from AC ripple; reject spikes and dominant transverse current.
+    size = round(.01/dt)
+    filtered = np.convolve(id_, np.ones(size)/size, "valid")
+    rms = float(np.sqrt(np.mean(id_**2)))
+    peak = float(np.max(np.abs(id_)))
+    bias = float(np.max(np.abs(filtered)))
+    if (bias > .1 or rms > max(.1, np.sqrt(np.mean(iq**2))) or
+            peak > max(.5, np.max(np.abs(iq)))):
+        raise ValueError("Id 偏流或纹波过大，请检查电流反馈和换相。")
+    fits, errors = [], []
+    for width in (.06, .10):
+        rows = []
+        for cycle in range(3):
+            start = round(.5/dt) + cycle*n
+            s = slice(start, start+n)
+            obs = _observations(v[s], iq[s], dt, kt, width, 1)
+            if obs is None:
+                raise ValueError("中速辨识未完成三轮连续正转。")
+            _regress(*obs, dt)  # Each cycle must be independently identifiable.
+            rows.append(np.column_stack(obs))
+        fits.append(_regress(*np.vstack(rows).T, dt))
+        for k, test in enumerate(rows):
+            train = np.vstack(rows[:k]+rows[k+1:])
+            fit = _regress(*train.T, dt)
+            coeff = np.array([fit.j, fit.b])
+            offset = np.mean(train[:, 2] - train[:, :2] @ coeff)
+            err = test[:, 2] - test[:, :2] @ coeff - offset
+            errors.append(float(np.sqrt(np.mean(err**2))/test[:, 2].std()))
+    j, b = np.mean([(f.j, f.b) for f in fits], axis=0)
+    if (abs(fits[0].j-fits[1].j) > .15*j or abs(fits[0].b-fits[1].b) > .3*b
+            or max(errors) > .25):
+        raise ValueError("双窗口或跨轮预测不一致，未应用参数。")
+    return SweepFit(float(j), float(b), max(f.residual for f in fits),
+                    max(errors), rms, peak, bias)
+
+
+def low_speed_report(frames, dt):
+    v, _, _ = _record(frames, dt)
+    result = []
+    for start, target in ((.6, 5), (2.35, 10)):
+        segment = v[round(start/dt):round((start+1)/dt)]
+        # Slide over every 100 ms interval so stalls cannot straddle two bins.
+        n = round(.1/dt)
+        blocks = np.convolve(segment, np.ones(n)/n, "valid")
+        mean = float(segment.mean())
+        ripple = float(segment.std())
+        minimum = float(blocks.min())
+        ok = abs(mean-target) <= .1*target and ripple <= .2*target and minimum > .5*target
+        # Each segment spans one second. Report the strongest non-DC component
+        # as an approximate order, not a diagnosis of its physical source.
+        spectrum = np.abs(np.fft.rfft((segment - mean)*np.hanning(len(segment))))
+        freq = int(1 + np.argmax(spectrum[1:])) if ripple > 1e-6 else 0
+        order = 2*math.pi*freq/mean if mean > .5 else 0.
+        result.append((target, mean, ripple, minimum, freq, order, ok))
+    return result
 
 
 def estimate(frames, dt, kt):
@@ -118,4 +211,4 @@ class Capture:
             raise ValueError("请先完成采集，再暂停全部波形。")
         if kt != self.kt:
             raise ValueError("Kt 已变化，请重新采集。")
-        return estimate(self.frames, self.dt, kt)
+        return estimate_sweep(self.frames, self.dt, kt)

@@ -602,45 +602,62 @@ static void test_mechanical_sweep(void) {
     tMock h;
     tParameter p = parameters();
     fixture(&m, &h, p);
-    assert(!motor_sweep_start(&m, p.motor_ke, 2.75f)); // tighter configured ramps
-    p.acceleration_limit = p.deceleration_limit = 40.f;
+    assert(!motor_sweep_start(&m, p.motor_ke, 2.75f, false)); // tighter configured ramps
+    p.velocity_limit = 1.f;
+    p.acceleration_limit = p.deceleration_limit = 80.f;
     p.fw_enable = false;
     fixture(&m, &h, p);
     h.sample.angle_timed = true; // feed simulated PLL velocity directly
-    assert(!motor_sweep_start(&m, NAN, 2.75f));
-    assert(!motor_sweep_start(&m, p.motor_ke * 2, 2.75f));
-    assert(!motor_sweep_start(&m, p.motor_ke, 0));
-    assert(!motor_sweep_start(&m, p.motor_ke, -1));
-    assert(!motor_sweep_start(&m, p.motor_ke, NAN));
-    assert(!motor_sweep_start(&m, p.motor_ke, INFINITY));
+    assert(!motor_sweep_start(&m, NAN, 2.75f, false));
+    assert(!motor_sweep_start(&m, p.motor_ke * 2, 2.75f, false));
+    assert(!motor_sweep_start(&m, p.motor_ke, 0, false));
+    assert(!motor_sweep_start(&m, p.motor_ke, -1, false));
+    assert(!motor_sweep_start(&m, p.motor_ke, NAN, false));
+    assert(!motor_sweep_start(&m, p.motor_ke, INFINITY, false));
     m.sensor.rotor.vel = 2;
-    assert(!motor_sweep_start(&m, p.motor_ke, 2.75f));
+    assert(!motor_sweep_start(&m, p.motor_ke, 2.75f, false));
     m.sensor.rotor.vel = 0;
-    assert(motor_sweep_start(&m, p.motor_ke, 2.75f));
+    assert(motor_sweep_start(&m, p.motor_ke, 2.75f, false));
     assert(!motor_cmd_set(&m, &(tCmdValue){.mode=MOTOR_SPEED_MODE,.value.vel=90}));
     int peaks = 0;
     float prev = 0;
-    for (int i=0; i<81000 && m.sweep.active; ++i) {
+    for (int i=0; i<86000 && m.sweep.active; ++i) {
         m.sensor.rotor.vel = prev;
+        if (i >= 14000 && i < 14040) m.sensor.rotor.vel -= 9.f; // 2 ms ripple
         motor_tick(&m);
         if (!m.sweep.active) break;
         float v = m.motion.ref.vel;
-        assert(v >= 0 && v <= 25.001f && fabsf(v-prev) <= 40.f*m.motion.dt+.0001f);
-        if (v > 24 && prev <= 24) ++peaks;
+        assert(v >= 0 && v <= 60.001f && fabsf(v-prev) <= 80.f*m.motion.dt+.0001f);
+        if (v > 59 && prev <= 59) ++peaks;
         if (h.enabled) assert(m.ctrl.imax == 2.75f);
         prev = v;
     }
     assert(peaks == 3 && !h.enabled && m.mode == MOTOR_IDLE && m.sweep.result == CAL_OK);
+    assert(m.param.velocity_limit == 1.f);
+    assert(motor_sweep_start(&m, p.motor_ke, 2.75f, true));
+    for (int i=0; i<86000 && m.sweep.active; ++i) {
+        m.sensor.rotor.vel = m.motion.ref.vel;
+        motor_tick(&m);
+        if (i == 20000) assert(m.motion.ref.vel == 5.f);
+        if (i == 50000) assert(m.motion.ref.vel == 10.f);
+    }
+    assert(!h.enabled && m.mode == MOTOR_IDLE && m.sweep.result == CAL_OK);
+    m.param.deceleration_limit = 40.f;
+    assert(motor_sweep_start(&m, p.motor_ke, 2.75f, false));
+    assert(m.sweep.peak == 30.f);
+    motor_stop(&m);
     for (int i=0; i<4; ++i) {
         m.sensor.rotor.vel = 0;
-        assert(motor_sweep_start(&m, p.motor_ke, 2.75f));
+        assert(motor_sweep_start(&m, p.motor_ke, 2.75f, false));
         if (i == 0) motor_stop(&m);
         for (int k=0; k<16000 && m.sweep.active; ++k) {
-            m.sensor.rotor.vel = i == 1 ? 31 : i == 2 ? -3 : 0;
+            m.sensor.rotor.vel = i == 1 ? 69 : i == 2 ? -3 : 0;
             motor_tick(&m);
         }
         assert(!h.enabled && !m.sweep.active && m.mode == MOTOR_IDLE);
         assert(m.sweep.result == (i ? CAL_INVALID_DATA : CAL_ABORTED));
+        if (i == 3) assert(m.sweep.tracking_time >= .005f && fabsf(m.sweep.elapsed - .405f) < .001f);
+        if (i == 1 || i == 2) assert(m.sweep.elapsed < .002f);
     }
 }
 
