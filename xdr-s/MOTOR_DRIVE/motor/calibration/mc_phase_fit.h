@@ -39,13 +39,16 @@ static inline bool star_resistance(const float slope[3],tStarR *out) {
 
 typedef struct { float ld,lq,coupling; } tRotorL;
 typedef struct {
-    bool active, seeded, split;
+    bool active, seeded, split, aligned, quadrature;
+    unsigned align_ticks, stable_ticks;
+    float field, anchor, voltage_limit, r_current;
+    float d_cos, d_sin;
     unsigned axis;
     float command,theta,maximum_motion,slope[3],residual,consistency;
     tStarR resistance;
     tRotorL inductance;
 } tPrecisionRl;
-// Project the measured symmetric alpha-beta tensor onto a calibrated
+// Project a symmetric tensor (already dq for free-shaft RL) onto the
 // encoder d axis. No assumption that the smaller eigenvalue is Ld.
 static inline bool rotor_inductance(const xmc_t *x,float theta_d,float movement,
                                      bool referenced,tRotorL *out) {

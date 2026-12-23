@@ -8,7 +8,7 @@
 // 固件版本号
 #define FW_VERSION_MAJOR 0
 #define FW_VERSION_MINOR 3
-#define FW_VERSION_PATCH 1
+#define FW_VERSION_PATCH 27
 
 // 支持的硬件
 #define HW_BOARD_NAME "XDr-S"
@@ -24,19 +24,13 @@
 bool app_main_init(void);
 
 bool app_store_parameters(bool restore_defaults);
-bool app_main_config(void);
+typedef enum {
+    APPLY_OK = 0, APPLY_BUSY = 1, APPLY_CURRENT_PI = 2, APPLY_LIMITS = 3,
+    APPLY_ENCODER = 4, APPLY_CAN = 5, APPLY_MOTOR = 6,
+    APPLY_MIT_KP = 7, APPLY_MIT_KD = 8, APPLY_EMPTY = 9, APPLY_RIPPLE = 10
+} eApplyResult;
+eApplyResult app_main_config(uint8_t port);
 
-#if XDR_PSIF_LIVE
-typedef struct {
-    uint32_t frames, missed, tick;
-    uint8_t mode, state, stage, windows, reason;
-    float psi, iq_request, speed, peak_current, sample_vdc, id_feedback, iq_feedback, start_angle;
-} tAppPsifStatus;
-bool app_psif_busy(void);
-eCalibrationResult app_psif_begin(bool dry_run, int direction, bool sweep, bool apply);
-void app_psif_stop(void);
-void app_psif_status(tAppPsifStatus *out);
-#endif
 
 void app_main_start(void);
 

@@ -30,6 +30,10 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "app_main.h"
+#ifdef XDR_SINCOS_CAPTURE
+#include "bsp_enc_adc.h"
+#include "enc_manager.h"
+#endif
 
 /* USER CODE END Includes */
 
@@ -89,6 +93,28 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
+#ifdef XDR_SINCOS_CAPTURE
+  // Isolated recorder. Never initialise SPI1, USB or the motor app.
+  LL_AHB2_GRP1_EnableClock(LL_AHB2_GRP1_PERIPH_GPIOA | LL_AHB2_GRP1_PERIPH_GPIOB);
+  // Keep the internal SPI device deselected; leave external CS/SCK high impedance.
+  LL_GPIO_SetOutputPin(SPI1_ICS_GPIO_Port, SPI1_ICS_Pin);
+  LL_GPIO_SetPinMode(SPI1_ICS_GPIO_Port, SPI1_ICS_Pin, LL_GPIO_MODE_OUTPUT);
+#if XDR_SINCOS_CAPTURE == 2 || XDR_SINCOS_CAPTURE == 3
+  LL_GPIO_ResetOutputPin(GPIOB, LL_GPIO_PIN_9);
+  LL_GPIO_SetPinMode(GPIOB, LL_GPIO_PIN_9, LL_GPIO_MODE_OUTPUT);
+  MX_DMA_Init();
+  MX_TIM1_Init();
+  CLEAR_BIT(TIM1->BDTR, TIM_BDTR_AOE);
+  LL_TIM_DisableAllOutputs(TIM1);
+  MX_ADC1_Init();
+  MX_TIM2_Init();
+  MX_ADC3_Init();
+  bsp_adc_sincos_bench(em_sincos_observe);
+#else
+  bsp_enc_adc_capture(em_sincos_observe);
+#endif
+  for (;;) __WFI();
+#endif
 
   /* USER CODE END SysInit */
 
@@ -103,6 +129,11 @@ int main(void)
   MX_FDCAN2_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
+#ifdef XDR_SC_USB_SETUP
+  CLEAR_BIT(TIM1->BDTR, TIM_BDTR_AOE | TIM_BDTR_MOE);
+  LL_GPIO_ResetOutputPin(GPIOB, LL_GPIO_PIN_9);
+  LL_GPIO_SetPinMode(GPIOB, LL_GPIO_PIN_9, LL_GPIO_MODE_OUTPUT);
+#endif
   if (!app_main_init())
     Error_Handler();
   app_main_start();

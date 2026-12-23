@@ -6,7 +6,7 @@ import math
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout
 from qfluentwidgets import (BodyLabel, CheckBox, LineEdit, FluentIcon as FIF,
-                            MessageBoxBase, SubtitleLabel, MessageBox)
+                            MessageBoxBase, SubtitleLabel, PlainTextEdit)
 
 from app.services.payload_codec import CALIBRATION_FIELDS
 from protocol import CmdId
@@ -34,7 +34,7 @@ class CalibrationCard(PlainCard):
 
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(5)
+        row.setSpacing(8)
 
         self.help_button = icon_action(FIF.INFO, f"{spec.scope}说明")
         self.help_button.clicked.connect(self._show_help)
@@ -52,7 +52,7 @@ class CalibrationCard(PlainCard):
                 editor = LineEdit()
                 editor.setText(default)
                 editor.setFixedHeight(32)
-                editor.setMinimumWidth(54)
+                editor.setMinimumWidth(80)
                 editor.setAccessibleName(label.text())
                 label.setBuddy(editor)
                 row.addWidget(label)
@@ -62,16 +62,18 @@ class CalibrationCard(PlainCard):
         for command, text in spec.actions:
             button = preview_button(text)
             if command == "controller":
-                button.setToolTip("停机整定电流环，可选速度环。只更新设备 RAM")
+                button.setToolTip("可整定电流环和速度环，或管理整圈补偿。设备参数只更新 RAM")
             if command == "psif_start":
                 self.psif_button = button
             if command == "rl_precision":
-                button.setToolTip("先完成观测器校准，固定转子，使用 USB 和 3～5 A 校准电流")
+                button.setToolTip("先完成基础 RL 和观测器校准，使用 USB。固定外壳，转子空载可自由转动，校准时会自动定位")
             button.setProperty("calibrationScope", spec.scope)
             button.setProperty("calibrationCommand", command)
             button.clicked.connect(lambda _=False, b=button: self._emit_action(b))
             row.addWidget(button)
 
+        self.content.setContentsMargins(12, 8, 12, 8)
+        self.content.setSpacing(4)
         self.content.addLayout(row)
 
     def set_psif_running(self, running):
@@ -88,25 +90,34 @@ class CalibrationCard(PlainCard):
         dialog.viewLayout.addWidget(speed)
         verify = CheckBox("仅验证低速稳定性（电机会转动，不改参数）")
         dialog.viewLayout.addWidget(verify)
+        trial = CheckBox("低速补偿辨识（5、10 rad/s，连续三轮）")
+        dialog.viewLayout.addWidget(trial)
+        whole = CheckBox("整圈补偿（1～2 rad/s） · 校准、加载与关闭")
+        dialog.viewLayout.addWidget(whole)
         dialog.viewLayout.addWidget(BodyLabel(
             "速度环需要稳定的初始速度 PI。请核对 Kt、关闭弱磁并暂停波形。\n"
-            "请固定电机并确保可自由转动。两种测试均正向运行约 4.25 秒。\n"
+            "请固定电机并确保可自由转动。每轮正转约 4.25 秒。\n"
             "辨识最高 60 rad/s，不受控制指令限速约束。低速验证为 5、10 rad/s。\n"
             f"校准电流 {self.inputs['tune_current'].text().strip()} A，Iq 指令同时受额定电流限制。\n"
             "加减速度最高 80 rad/s²，可用“释放电机”中止。\n"
-            "仅辨识模式会在确认结果后应用 J、B 和两环 PI。"))
+            "切换速度调度后请重新整定速度环。补偿辨识前请回读整定参数并关闭补偿。\n"
+            "基线、试补偿、复验之间会自动再启动，通过后写入系数并关闭补偿，不写 Flash。"))
         dialog.yesButton.setText("整定电流环")
-        def select(other, enabled):
+        choices = (speed, verify, trial, whole)
+        def select(choice, enabled):
             if enabled:
-                other.setChecked(False)
-            dialog.yesButton.setText("启动低速验证" if verify.isChecked() else
+                for widget in choices:
+                    if widget is not choice:
+                        widget.setChecked(False)
+            dialog.yesButton.setText("打开整圈补偿" if whole.isChecked() else "启动三轮补偿辨识" if trial.isChecked() else
+                                     "启动低速验证" if verify.isChecked() else
                                      "启动电机并校准" if speed.isChecked() else "整定电流环")
-        speed.toggled.connect(lambda on: select(verify, on))
-        verify.toggled.connect(lambda on: select(speed, on))
+        for widget in choices:
+            widget.toggled.connect(lambda on, choice=widget: select(choice, on))
         dialog.cancelButton.setText("取消")
         if not dialog.exec_():
             return None
-        return 3 if verify.isChecked() else 2 if speed.isChecked() else 1
+        return 5 if whole.isChecked() else 4 if trial.isChecked() else 3 if verify.isChecked() else 2 if speed.isChecked() else 1
 
     def _emit_action(self, button):
         command = button.property("calibrationCommand")
@@ -115,11 +126,14 @@ class CalibrationCard(PlainCard):
             scope = self._controller_scope()
             if scope is None:
                 return
+            if scope == 5:
+                self.action_requested.emit("anticog", {"current": self.inputs["tune_current"].text().strip()})
+                return
             command = CmdId.CMD_PID_TUNNING
             values["scope"] = scope
         try:
             for key, editor in self.inputs.items():
-                if command == "rl_precision" or (command == CmdId.CMD_PID_TUNNING and values["scope"] in (2, 3)):
+                if command == "rl_precision" or (command == CmdId.CMD_PID_TUNNING and values["scope"] in (2, 3, 4)):
                     fields = ("tune_current",)
                 else:
                     fields = CALIBRATION_FIELDS.get(command, ())
@@ -137,8 +151,6 @@ class CalibrationCard(PlainCard):
                     )
                 if value <= 0:
                     raise ValueError(f"{editor.accessibleName()}必须大于 0")
-                if command == "rl_precision" and not 3 <= value <= 5:
-                    raise ValueError("精确RL校准需要 3～5 A 的校准电流")
                 values[key] = value
         except (TypeError, ValueError) as error:
             self.action_requested.emit(
@@ -158,11 +170,13 @@ class CalibrationCard(PlainCard):
         )
 
     def _show_help(self):
-        # 以所在的电机/观测器/控制器等页面为父级，遮罩覆盖整个页面；
-        # 若校准卡片尚未挂到页面，再退回到窗口。
-        parent = self.parentWidget() or self.window()
-        MessageBox(
-            f"{self.spec.scope}说明",
-            self.spec.help_text or "暂无说明。",
-            parent,
-        ).exec_()
+        dialog = MessageBoxBase(self.window())
+        dialog.viewLayout.addWidget(SubtitleLabel(f"{self.spec.scope}说明"))
+        notes = PlainTextEdit()
+        notes.setReadOnly(True)
+        notes.setPlainText(self.spec.help_text or "暂无说明。")
+        notes.setFixedSize(720, 440)
+        dialog.viewLayout.addWidget(notes)
+        dialog.cancelButton.hide()
+        dialog.yesButton.setText("关闭")
+        dialog.exec_()

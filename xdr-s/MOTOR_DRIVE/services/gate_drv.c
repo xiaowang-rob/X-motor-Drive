@@ -36,7 +36,11 @@ bool gd_init(tGateDrv *gd) {
     gd->Vbus = gd->sp.vbus;
     gd->Temp = gd->sp.temperature;
     gd->pwm_arr = gd->pd.cfg.pwm_arr;
+#ifdef XDR_SC_USB_SETUP
+    pwm_power_on(&gd->pd, false);
+#else
     pwm_power_on(&gd->pd, true);
+#endif
     return true;
 }
 
@@ -83,7 +87,7 @@ static bool gd_idle_ok(const tGateDrv *gd) {
 }
 
 bool gd_can_enable(const tGateDrv *gd) {
-#ifdef XDR_IDLE_TRACE
+#if defined(XDR_IDLE_TRACE) || defined(XDR_SC_USB_SETUP)
     (void)gd;
     return false;
 #else
@@ -102,6 +106,7 @@ void gd_trip(tGateDrv *gd, eFault fault) {
         gd->fault = fault;
         pwm_enable(&gd->pd, false);
         gd->enable = false;
+        gd->startup_pending = 0;
         gd->sp.valid = false;
         gd->sample_ready = false; // require another sample before acknowledgement
         PM_error_Callback(fault);
@@ -132,7 +137,12 @@ void gd_loop_task(tGateDrv *gd, float current) {
 
 void gd_pwmenable(tGateDrv *gd, bool en) {
     uint32_t token = bsp_critical_enter();
+    bool was_enabled = gd->enable;
     gd->enable = en && gd_can_enable(gd);
+    // First valley consumes the conversion triggered before CCER opened.
+    // Keep two subsequent PWM samples for protection only. Use the third.
+    if (!gd->enable) gd->startup_pending = 0;
+    else if (!was_enabled) gd->startup_pending = 1U + 2U + 1U;
     pwm_enable(&gd->pd, gd->enable);
     bsp_critical_exit(token);
 }
@@ -256,7 +266,12 @@ bool gd_arm_current(tGateDrv *gd) {
     if (idle) {
         // One settling frame plus 32 zero samples per physical path.
         next = (tCurrentPair)((gd->sp.sequence / 33U) % 3U);
-    } else {
+    }
+#if defined(XDR_MIT_ACCEPTANCE) && XDR_MIT_ACCEPTANCE == 2
+    // C6 scope trial only. Calibrate all four paths before holding ADC1=V, ADC2=U.
+    if (gd->sp.zero_ready) next = PAIR_UV;
+#endif
+    if (!idle) {
 #if defined(XDR_FIXED_PAIR) && defined(XDR_LOCKED_SWEEP) && XDR_LOCKED_SWEEP == 6
         // Locked bench only. Do not change idle offset calibration or window checks.
 #if XDR_FIXED_PAIR == 5
@@ -312,6 +327,7 @@ bool gd_capture_current(tGateDrv *gd, tCurrentFrame frame) {
                 return false;
             }
         }
+        if (gd->startup_pending) --gd->startup_pending;
     }
     return true;
 }

@@ -62,6 +62,14 @@ typedef enum
     DATA_CAN_RX_LOST = 0x36, /* CAN 硬件接收溢出事件 */
     DATA_CAN_RX_FULL = 0x37, /* CAN 软件队列满丢帧数 */
     DATA_CAN_TIMEOUT = 0x38, /* CAN 控制超时释放次数 */
+    DATA_SIN_RAW = 0x39, /* SIN 原码 (PA6) */
+    DATA_COS_RAW = 0x3A, /* COS 原码 (PA7) */
+    DATA_SIN_NORM = 0x3B, /* SIN 校正值 */
+    DATA_COS_NORM = 0x3C, /* COS 校正值 */
+    DATA_SINCOS_ANGLE = 0x3D, /* SinCos 信号角 */
+    DATA_DUTY_U = 0x3E, /* U相输出占空比 */
+    DATA_DUTY_V = 0x3F, /* V相输出占空比 */
+    DATA_DUTY_W = 0x40, /* W相输出占空比 */
 } eObsData;
 
 typedef enum
@@ -150,9 +158,17 @@ typedef struct
     float *can_rx_lost;
     float *can_rx_full;
     float *can_timeout;
+    float *sin_raw;
+    float *cos_raw;
+    float *sin_norm;
+    float *cos_norm;
+    float *sincos_angle;
+    float *duty_u;
+    float *duty_v;
+    float *duty_w;
 } tObsData;
 
-#define DATA_NUM 0x39
+#define DATA_NUM 0x41
 
 #define DATA_FIELDS(X) \
     X(DATA_CURRENT_U, current_u, FLD_F32) \
@@ -210,5 +226,13 @@ typedef struct
     X(DATA_CAN_TX_CANCEL, can_tx_cancel, FLD_F32) \
     X(DATA_CAN_RX_LOST, can_rx_lost, FLD_F32) \
     X(DATA_CAN_RX_FULL, can_rx_full, FLD_F32) \
-    X(DATA_CAN_TIMEOUT, can_timeout, FLD_F32)
+    X(DATA_CAN_TIMEOUT, can_timeout, FLD_F32) \
+    X(DATA_SIN_RAW, sin_raw, FLD_F32) \
+    X(DATA_COS_RAW, cos_raw, FLD_F32) \
+    X(DATA_SIN_NORM, sin_norm, FLD_F32) \
+    X(DATA_COS_NORM, cos_norm, FLD_F32) \
+    X(DATA_SINCOS_ANGLE, sincos_angle, FLD_F32) \
+    X(DATA_DUTY_U, duty_u, FLD_F32) \
+    X(DATA_DUTY_V, duty_v, FLD_F32) \
+    X(DATA_DUTY_W, duty_w, FLD_F32)
 #endif

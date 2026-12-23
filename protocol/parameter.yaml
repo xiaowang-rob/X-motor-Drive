@@ -595,3 +595,38 @@ fields:
     unit: A
     val_type: FLD_F32
     default: 3.3
+  - field: sincos_cross
+    name: SIN/COS正交校正系数
+    id_name: PARAM_SINCOS_CROSS
+    id: 0x4E
+    unit: ""
+    val_type: FLD_F32
+    default: 2.0
+  - field: sincos_ratio
+    name: SIN/COS换相倍率
+    id_name: PARAM_SINCOS_RATIO
+    id: 0x4F
+    unit: ""
+    val_type: FLD_U8
+    default: 1
+
+  - { field: motor_ru, name: U相等效电阻(Ru), id_name: PARAM_MOTOR_RU, id: 0x51, unit: Ω, val_type: FLD_F32, default: 0.0 }
+  - { field: motor_rv, name: V相等效电阻(Rv), id_name: PARAM_MOTOR_RV, id: 0x52, unit: Ω, val_type: FLD_F32, default: 0.0 }
+  - { field: motor_rw, name: W相等效电阻(Rw), id_name: PARAM_MOTOR_RW, id: 0x53, unit: Ω, val_type: FLD_F32, default: 0.0 }
+  - { field: phase_r_enable, name: 三相电阻补偿, id_name: PARAM_PHASE_R_ENABLE, id: 0x54, unit: "", val_type: FLD_BOOL, default: false }
+  - { field: boost_ratio, name: 增磁电流比例 (0～0.1), id_name: PARAM_BOOST_RATIO, id: 0x55, unit: "", val_type: FLD_F32, default: 0.1 }
+  - { field: boost_full_speed, name: 全增磁速度, id_name: PARAM_BOOST_FULL_SPEED, id: 0x56, unit: "rad/s", val_type: FLD_F32, default: 10.0 }
+  - { field: boost_exit_speed, name: 增磁退出速度, id_name: PARAM_BOOST_EXIT_SPEED, id: 0x57, unit: "rad/s", val_type: FLD_F32, default: 30.0 }
+  - { field: boost_enable, name: 启动与低速增磁, id_name: PARAM_BOOST_ENABLE, id: 0x58, unit: "", val_type: FLD_BOOL, default: false }
+
+  - { field: vsched_start, name: Kp调度起始速度, id_name: PARAM_VSCHED_START, id: 0x59, unit: "rad/s", val_type: FLD_F32, default: 5.0 }
+  - { field: vsched_end, name: Kp调度结束速度, id_name: PARAM_VSCHED_END, id: 0x5A, unit: "rad/s", val_type: FLD_F32, default: 10.0 }
+  - { field: vsched_ratio, name: 高速Kp比例（大于0且不超过1）, id_name: PARAM_VSCHED_RATIO, id: 0x5B, unit: "", val_type: FLD_F32, default: 0.6666667 }
+  - { field: vsched_enable, name: 速度环Kp调度, id_name: PARAM_VSCHED_ENABLE, id: 0x5C, unit: "", val_type: FLD_BOOL, default: false }
+  - { field: ripple_order1, name: 补偿1阶次, id_name: PARAM_RIPPLE_ORDER1, id: 0x5D, unit: "", val_type: FLD_U8, default: 0 }
+  - { field: ripple_cos1, name: 补偿1余弦, id_name: PARAM_RIPPLE_COS1, id: 0x5E, unit: "mA", val_type: FLD_I16, default: 0 }
+  - { field: ripple_sin1, name: 补偿1正弦, id_name: PARAM_RIPPLE_SIN1, id: 0x5F, unit: "mA", val_type: FLD_I16, default: 0 }
+  - { field: ripple_order2, name: 补偿2阶次, id_name: PARAM_RIPPLE_ORDER2, id: 0x60, unit: "", val_type: FLD_U8, default: 0 }
+  - { field: ripple_cos2, name: 补偿2余弦, id_name: PARAM_RIPPLE_COS2, id: 0x61, unit: "mA", val_type: FLD_I16, default: 0 }
+  - { field: ripple_sin2, name: 补偿2正弦, id_name: PARAM_RIPPLE_SIN2, id: 0x62, unit: "mA", val_type: FLD_I16, default: 0 }
+  - { field: ripple_enable, name: 低速波动补偿, id_name: PARAM_RIPPLE_ENABLE, id: 0x63, unit: "", val_type: FLD_BOOL, default: false }

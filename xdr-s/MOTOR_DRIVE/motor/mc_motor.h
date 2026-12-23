@@ -39,20 +39,31 @@ typedef struct {
         volatile bool active;
         volatile eCalibrationResult result;
         float elapsed, peak, acceleration, tracking_time;
-        bool low_speed;
+        float hold_speed;
+        bool schedule_kp, trial_map;
+        uint8_t crawl; // 0 off, 1 harmonic, 2 full turn, 3 installed pair
+        tRippleMap crawl_map, midpoints;
+        uint32_t map_hash;
+        uint8_t map_blocks;
+        int8_t low_direction; // 0 identification, +1/-1 verification
     } sweep;
     tCmdValue pending_value;
     bool value_pending;
     tMcMotion motion;
-    tRippleMap ripple;
+    struct {
+        tRippleMap table[2], mid[2];
+        uint32_t hash[2];
+        uint8_t count;
+        bool enabled;
+    } anticog;
+    tRippleMap ripple, ripple_high;
     bool ripple_enabled;
-    uint8_t ripple_slots[20]; // four (order, cosine mA, sine mA) records
+    uint8_t ripple_slots[40]; // second bank present only for direction-specific maps
     tCtrl ctrl;
     tMcSensor sensor;
     tMotorRl rl;
     struct {
-        tPI d, q;
-        float target, reference, ramp_step;
+        float target, ramp_step;
     } enc_current;
     tPwm pwm;                     /* 提交给驱动的电压指令和同拍母线电压 */
     uint16_t medium_slot;
@@ -73,7 +84,11 @@ bool motor_config(tMotorCtrl *motor, const tParameter *param);
 void motor_apply_idle_config(tMotorCtrl *motor, const tParameter *param);
 /* IDLE 时提交配置，配置时隙完成后开始运行。 */
 bool motor_cmd_cfg(tMotorCtrl *motor, const tCmdCfg *cfg);
-bool motor_sweep_start(tMotorCtrl *motor, float kt, float current, bool low_speed);
+bool motor_anticog_request(tMotorCtrl *m, const uint8_t *data, unsigned len);
+float motor_anticog_step(tMotorCtrl *m, float theta, float ref);
+bool motor_map_block(tMotorCtrl *m, const uint8_t *data, unsigned len);
+bool motor_crawl_start(tMotorCtrl *m, float kt, float current, int speed, const uint8_t *slots, unsigned len);
+bool motor_sweep_start(tMotorCtrl *motor, float kt, float current, int profile);
 /* 提交当前模式的新目标值，在下一个运动时隙消费。 */
 bool motor_cmd_set(tMotorCtrl *motor, const tCmdValue *cmd);
 /* 服务层调用此接口立即关断 PWM。 */

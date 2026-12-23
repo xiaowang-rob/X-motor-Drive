@@ -1,6 +1,17 @@
 # Keep this dependency outside the CubeMX project tree.
 set(TINYUSB_SRC "${CMAKE_CURRENT_LIST_DIR}/../../third_party/tinyusb/src")
 
+set(TINYUSB_SOURCES
+        "${TINYUSB_SRC}/tusb.c"
+        "${TINYUSB_SRC}/common/tusb_fifo.c"
+        "${TINYUSB_SRC}/device/usbd.c"
+        "${TINYUSB_SRC}/class/vendor/vendor_device.c"
+        "${TINYUSB_SRC}/class/dfu/dfu_device.c"
+        "${TINYUSB_SRC}/portable/st/stm32_fsdev/dcd_stm32_fsdev.c"
+        "${TINYUSB_SRC}/portable/st/stm32_fsdev/fsdev_common.c"
+)
+set_source_files_properties(${TINYUSB_SOURCES} PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:-Os>")
+
 add_library(bsp STATIC
         math/bsp_math.c
         flash/bsp_mcu_flash.c
@@ -21,13 +32,7 @@ add_library(bsp STATIC
         usb/bsp_usb.c
         usb/bsp_usb_vendor.c
         dfu/bsp_dfu.c
-        "${TINYUSB_SRC}/tusb.c"
-        "${TINYUSB_SRC}/common/tusb_fifo.c"
-        "${TINYUSB_SRC}/device/usbd.c"
-        "${TINYUSB_SRC}/class/vendor/vendor_device.c"
-        "${TINYUSB_SRC}/class/dfu/dfu_device.c"
-        "${TINYUSB_SRC}/portable/st/stm32_fsdev/dcd_stm32_fsdev.c"
-        "${TINYUSB_SRC}/portable/st/stm32_fsdev/fsdev_common.c"
+        ${TINYUSB_SOURCES}
         bsp_config.h
 )
 

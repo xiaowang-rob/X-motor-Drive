@@ -4,16 +4,24 @@
 #include "parameter_list.h"
 #include "mc_psif_replay.h"
 
-static inline float psif_stage_target_e(bool sweep, unsigned stage) {
+// Scale acceleration with pole count, keeping the first ramp under 1 s.
+static inline float psif_speed_scale(unsigned poles) {
+    return poles >= 14U ? 1.f : (float)poles / 14.f;
+}
+
+static inline float psif_stage_target_e(bool sweep, unsigned stage, unsigned poles) {
 #ifdef XDR_PSIF_MID_SPEED
     if (!sweep) {
-        static const float targets[] = {150, 250, 285, 315};
-        return targets[stage];
+        // Mechanical rad/s, capped per stage to keep electrical headroom.
+        static const float shaft[] = {75.f/7, 125.f/7, 25.f, 200.f/7};
+        static const float ceiling[] = {150, 250, 285, 315};
+        float target = shaft[stage] * poles;
+        return target < ceiling[stage] ? target : ceiling[stage];
     }
 #else
     (void)sweep;
 #endif
-    return 75.f * (1U + stage);
+    return 75.f * (1U + stage) * (sweep ? 1.f : psif_speed_scale(poles));
 }
 
 typedef enum {
@@ -26,6 +34,7 @@ typedef struct {
     tPsifSampleConfig measurement;
     uint32_t dwt_hz;
     float current_limit, overspeed_e, min_vdc, max_vdc;
+    float iq_cap;
     uint8_t pole_pairs;
     uint16_t stage_timeout_ms;
     int8_t direction;
@@ -49,6 +58,7 @@ typedef struct { float omega, voltage; } tPsifPoint;
 bool psif_fit_triplet(tPsifReplay *r, const volatile tPsifPoint points[9]);
 #endif
 
+bool psif_motor_valid(const tParameter *p, bool apply);
 tPsifLiveConfig psif_live_config(const tParameter *p, uint32_t clock_hz, int direction,
                                  float min_vdc, float max_vdc, float max_current);
 
@@ -56,6 +66,8 @@ tPsifLiveConfig psif_live_config(const tParameter *p, uint32_t clock_hz, int dir
 float psif_target_e(const tPsifLive *c);
 // Feed one synchronized sample per 20 ADC completions. Release PWM on exit.
 void psif_live_init(tPsifLive *c, const tPsifLiveConfig *cfg);
+// Call after PWM release, only for an explicit calibration request.
+void psif_live_apply(tPsifLive *c, tParameter *active, tParameter *settings);
 void psif_live_abort(tPsifLive *c);
 ePsifLiveState psif_live_update(tPsifLive *c, const tPsifSample *s,
                               bool permit, float peak_phase_current);

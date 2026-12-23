@@ -19,6 +19,13 @@ typedef struct {
 } tMotorTiming;
 
 tMotorTiming mc_timing_default(float dt);
+static inline void mc_clear_ripple(tParameter *p) {
+    p->ripple_order1 = p->ripple_order2 = 0;
+    p->ripple_cos1 = p->ripple_sin1 = p->ripple_cos2 = p->ripple_sin2 = 0;
+    p->ripple_enable = false;
+}
+
+bool mc_ripple_valid(const tParameter *p);
 bool mc_config_valid(const tParameter *param, const tMotorTiming *timing);
 
 #endif

@@ -70,6 +70,20 @@ static void recover(tGateDrv *g, eFault fault) {
 
 int main(void) {
     tGateDrv g;
+    start(&g);
+    assert(gd_startup_hold(&g));
+    // In-flight frame, two post-enable transients, then fresh feedback.
+    assert(capture(&g,0x08000800) && gd_startup_hold(&g));
+    assert(capture(&g,0x08140814) && gd_startup_hold(&g));
+    assert(g.sp.cur[1]==5.f && output);
+    assert(capture(&g,0x08000800) && gd_startup_hold(&g));
+    assert(capture(&g,0x08000800) && !gd_startup_hold(&g));
+    gd_pwmenable(&g,false);
+    assert(!output && !g.startup_pending);
+    gd_pwmenable(&g,true);
+    assert(gd_startup_hold(&g) && capture(&g,0x08000800));
+    assert(!capture(&g,0x08210821) && !g.startup_pending);
+    recover(&g,FAULT_OVERCURRENT);
     assert(gd_limits_valid(&limits));
     tParameter invalid[] = {limits,limits,limits,limits,limits,limits,limits,limits};
     invalid[0].motor_rated_current=0;
@@ -118,6 +132,7 @@ int main(void) {
     start(&g);
     tCurrentFrame missing={.status=FRAME_MISSING};
     assert(!gd_capture_current(&g,missing) && output);
+    assert(g.startup_pending==4);
     assert(capture(&g,0x08000800) && !g.sp.misses);
     assert(!gd_capture_current(&g,missing) && output);
     assert(!gd_capture_current(&g,missing));
@@ -129,6 +144,6 @@ int main(void) {
     tPwmFrame bad_pwm=gd_prepare_voltage(&g,&(tPwm){.vbus=16,.voltage.alpha=NAN},NULL);
     gd_commit_pwm(&g,&bad_pwm);
     recover(&g,FAULT_OBS_RUN);
-    assert(callbacks==33);
+    assert(callbacks==34);
     printf("%u fault latches and recoveries passed\n",callbacks);
 }

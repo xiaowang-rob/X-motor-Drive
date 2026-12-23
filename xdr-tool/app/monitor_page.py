@@ -1,11 +1,12 @@
-"""监听页面：CAN / RS485 两个空页，内容后续接入。"""
-from app.ui_components import TabbedPage, PlainCard
+"""通讯页的 CAN 监听区域。"""
+
+from qfluentwidgets import CaptionLabel, StrongBodyLabel
+from app.ui_components import PlainCard
 
 
-class MonitorPage(TabbedPage):
+class CanMonitor(PlainCard):
     def __init__(self):
-        super().__init__("monitor_page")
-        for route, title in (("can", "CAN"), ("rs485", "485")):
-            layout = self.add_tab(route, title)
-            layout.addWidget(PlainCard(title), 1)
-        self.bind_parameters()
+        super().__init__("CAN 监听")
+        self.content.addWidget(StrongBodyLabel("CAN 监听"))
+        self.content.addWidget(CaptionLabel("尚未接入 CAN 报文流"))
+        self.content.addStretch()

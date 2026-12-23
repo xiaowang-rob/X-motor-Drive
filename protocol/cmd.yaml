@@ -90,6 +90,8 @@ commands:
   - id_name: CMD_RL_TUNNING
     id: "0xE1"
     comment: RL校准
+    # USB 精确 RL 成功或三相不平衡时，响应在结果码后附 Ru/Rv/Rw（3 × float32，Ω）。
+    # USB 精确 RL 自动定位使用 0xA2 + float32 电流，基础 RL 仍为 4 字节。
     request:
       - { name: tune_current, type: FLD_F32, size: 4, offset: 0 }
     response:
@@ -103,6 +105,7 @@ commands:
     # Poll every 100 ms. Firmware aborts after 500 ms without status.
     # Reply <8B10f: ack, B6, result, mode, state, stage, windows, reason,
     # psi_Wb, iq_ref, omega_e, frames, missed, peak_A, Vdc, id, iq, start_angle.
+    # Since 0.3.15 reason 3 latches omega_e and iq_ref at the overspeed trip.
     # State 1 = candidate only, 7 = aborted, 9 = applied in RAM, never saved.
     request:
       - { name: tune_vel, type: FLD_F32, size: 4, offset: 0 }
@@ -110,13 +113,15 @@ commands:
       - { name: status, type: FLD_U8, size: 1, offset: 0 }
       - { name: result, type: FLD_U8, size: 1, offset: 1 }
   # USB timed velocity/Iq/Id for identification, velocity/Iq/mechanical angle for low speed.
+  # Profiles 20..24 append four <Bhh> distinct orders (1..192) with cosine/sine in mA, for this hold only.
+  # 25/26 append u32 LE table checksum for a single positive 1/2 rad/s hold.
   - id_name: CMD_MECH_TUNNING
     id: "0xE3"
     comment: 机械参数校准
     request:
       - { name: kt, type: FLD_F32, size: 4, offset: 0 }
       - { name: tune_current, type: FLD_F32, size: 4, offset: 4 }
-      - { name: profile, type: FLD_U8, size: 1, offset: 8, enum: { identify: 1, verify_low_speed: 2 } }
+      - { name: profile, type: FLD_U8, size: 1, offset: 8, enum: { identify: 1, verify_low_speed: 2, verify_reverse: 3, hold_5: 4, hold_reverse_5: 5, hold_10: 6, hold_reverse_10: 7, verify_scheduled: 8, verify_reverse_scheduled: 9, ripple_baseline: 10, ripple_trial: 11, hold_1: 12, hold_reverse_1: 13, hold_2: 14, hold_reverse_2: 15, hold_3: 16, hold_reverse_3: 17, hold_4: 18, hold_reverse_4: 19, crawl_1: 20, crawl_2: 21, crawl_3: 22, crawl_4: 23, crawl_5: 24, map_1: 25, map_2: 26, installed_1: 27, installed_2: 28 } }
     response:
       - { name: status, type: FLD_U8, size: 1, offset: 0 }
       - { name: result, type: FLD_U8, size: 1, offset: 1 }
@@ -125,10 +130,12 @@ commands:
     comment: 观测器校准
     request:
       - { name: tune_current, type: FLD_F32, size: 4, offset: 0 }
-      - { name: tune_vel, type: FLD_F32, size: 4, offset: 4 }
     response:
       - { name: status, type: FLD_U8, size: 1, offset: 0 }
       - { name: result, type: FLD_U8, size: 1, offset: 1 }
+      - { name: rotor_enc, type: FLD_U8, size: 1, offset: 2 }
+      - { name: configured_poles, type: FLD_U8, size: 1, offset: 3 }
+      - { name: fitted_poles, type: FLD_U8, size: 1, offset: 4 } # SPI 为极对数，0.3.11 起 SIN/COS 为每信号周期的电周期数，0 表示未知
   - id_name: CMD_PID_TUNNING
     id: "0xE5"
     comment: 控制器校准
@@ -167,8 +174,12 @@ commands:
       - { name: overcurrent_stage, type: FLD_U8, size: 1, offset: 17 }
       - { name: peak_phase_current, type: FLD_F32, unit: A, size: 4, offset: 18 }
       - { name: current_limit, type: FLD_F32, unit: A, size: 4, offset: 22 }
+  # USB action 5: <BB16h> action, block 0..31, mA. Reply <BBI> status, count, running FNV-1a.
+  # USB actions 6/7 + u32 hash stage 1/2 rad/s, 8 + both hashes enable, 9 clear, 10 query.
+  # Reply <BBII> status, state (0 empty, 1/2 staged, 3 enabled), two hashes.
   - id_name: CMD_SPEED_RIPPLE
     id: "0xE8"
+    # 4 分档装载并关闭（前两槽 5 后两槽 10 rad/s，同阶顺序）
     comment: USB 速度补偿 RAM，0 查询 1 装载并关闭 2 开启 3 关闭，未用槽全部填零
     request:
       - { name: action, type: FLD_U8, size: 1, offset: 0 }
@@ -205,6 +216,11 @@ commands:
     request:
       - { name: id, type: FLD_U8, value_source: PARAMETERS, size: 1, offset: 0 }
     response: feedback
+  # USB/UART staging belongs to the first writer. Other ports read applied RAM
+  # and cannot modify or apply the staged values (foreign apply returns busy).
+  # Apply (0xFF) only: success remains FB_EXECUTE. A rejected and discarded
+  # candidate returns FB_FAILURE + reason (1 busy, 2 current PI, 3 limits,
+  # 4 encoder, 5 CAN, 6 motor, 7 MIT Kp, 8 MIT Kd, 9 no pending changes). Legacy failure has no reason.
   - id_name: CMD_PARAM_WRITE
     id: "0xC5"
     comment: 参数写入；特殊 ID 见 parameter.yaml，特殊 ID 不携带 value
@@ -278,6 +294,10 @@ commands:
         size: null
         offset: 1
     response: feedback
+  # Firmware >= 0.3.24: only the enabling port may send targets. USB/UART
+  # require a valid target or heartbeat within 1000 ms. Same-port disconnect
+  # or handshake stops motion. CAN uses accepted control frames within 250 ms.
+  # After timeout or release, send a fresh configuration before any target.
   - id_name: CMD_CTRL_CONFIG
     can_code: 2
     id: "0xB0"
@@ -492,6 +512,7 @@ commands:
         max_count: 5
         size: null
         offset: 1
+  # USB/UART can also emit ENABLE=<reason> after a rejected enable. No fault latch.
   - id_name: CMD_FAULT_LOG
     id: "0xCB"
     comment: 首次故障锁存时上报现场文本

@@ -63,15 +63,17 @@ static bool sincos_read(void *dev, tEncSample *sample) {
     if (!bsp_enc_adc_sincos_read(&sin_raw, &cos_raw))
         return false;
 
-    float y = ((float)sin_raw - enc->cfg.sin_offset) * enc->cfg.sin_gain;
-    float x = ((float)cos_raw - enc->cfg.cos_offset) * enc->cfg.cos_gain;
+    float x, y;
+    if (!enc_sincos_vector(&enc->cfg, sin_raw, cos_raw, &x, &y))
+        return false;
 
     enc->angle = MATH_ATAN2(y, x);
     enc->angle = MATH_ANGLE_2PI(enc->angle);
 
     tEncSample next = {
         .ts_us = bsp_time_us(),
-        .angle_kind = BSP_ANGLE_MECHANICAL,
+        .raw = ((uint32_t)sin_raw << 16) | cos_raw,
+        .angle_kind = BSP_ANGLE_SIGNAL,
         .angle_rad = enc->angle,
     };
     *sample = next;

@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import debug_cli
 from debug_cli import Session, rpc
-from protocol import CmdId, FbId, PARAMETERS, OBSDATA
+from protocol import CmdId, FbId, PARAMETERS, OBSDATA, Didx
 from app.services import payload_codec as codec
 from app.services.usb_transport import UsbFrameParser, build_usb_packet
 
@@ -77,7 +77,7 @@ class FakeFirmware:
             self._send(cmd, bytes([FbId.FB_EXECUTE]))
         elif cmd == CmdId.CMD_DATA_ASK:
             meta = OBSDATA[payload[0]]
-            self._send(cmd, codec.pack_value(meta, meta.id * 0.25))
+            self._send(cmd, codec.pack_value(meta, 0 if meta.id == Didx.DATA_MOTOR_STATE else meta.id * 0.25))
         elif cmd == CmdId.CMD_DATA_STREAM_SET:
             count = payload[0]
             if len(payload) != count + 1:

@@ -105,7 +105,9 @@ static bool rl_spectral_start(tMotorCtrl *motor, float current, tMotorRlLimits l
         return false;
 
     tMotorRl *tune = &motor->rl;
-    if (precise && (!motor->sensor.encoder_enabled || !(motor->sensor.polepairs > 0) ||
+    if (precise && (!tune_positive(motor->param.motor_rs) ||
+        !tune_positive(motor->param.motor_ld) || !tune_positive(motor->param.motor_lq) ||
+        !motor->sensor.encoder_enabled || !(motor->sensor.polepairs > 0) ||
         !isfinite(motor->sensor.commutation_offset))) return false;
     tune->precision = (tPrecisionRl){.active=precise};
     xmc_cfg_t *cfg = &tune->spectral_cfg;
@@ -145,11 +147,12 @@ static bool rl_spectral_start(tMotorCtrl *motor, float current, tMotorRlLimits l
     tune->rs_only = false;
     tune->low_axis = 0;
 #endif
-    if (current >= 3 && current <= 5 && motor->timing.dt == 0.00005f &&
+    if (precise) {
+        if (motor->timing.dt != .00005f) return false;
+        rs_begin(tune, current);
+    } else if (current >= 3 && current <= 5 && motor->timing.dt == 0.00005f &&
         0.75f * current * cfg->rs_est <= 0.65f)
         rs_begin(tune, current);
-    else if (precise)
-        return false;
     return rl_activate(motor, limits, true, apply_allowed);
 }
 
@@ -226,7 +229,9 @@ static bool finish_transition(tMotorCtrl *motor, xmc_phase_t previous) {
         motor_stop(motor);
         tune->state = valid ? MOTOR_RL_DONE : MOTOR_RL_FAILED;
         tune->result = valid ? CAL_OK :
-            (res->status == XMC_TIMEOUT ? CAL_TIMEOUT : CAL_INVALID_DATA);
+            (res->status == XMC_TIMEOUT ? CAL_TIMEOUT :
+             tune->precision.active && res->status == XMC_L_SIGNAL_INSUFFICIENT ?
+             CAL_LS_WEAK_SIGNAL : CAL_INVALID_DATA);
         return false;
     }
     return true;
@@ -240,8 +245,9 @@ void motor_rl_poll(tMotorCtrl *motor) {
         return;
     xmc_phase_t previous = tune->spectral.phase;
     if (tune->staircase) {
-        if (!rs_bench_fit()) {
-            motor_rl_abort(motor, CAL_INVALID_DATA);
+        if (!(tune->precision.active ? fit_staircase(true, tune->precision.voltage_limit * 1.05f)
+                                     : rs_bench_fit())) {
+            motor_rl_abort(motor, tune->precision.active ? CAL_RS_FIT_RESIDUAL : CAL_INVALID_DATA);
             return;
         }
         float span = rs_trace.points[rs_fit.last-1].u - rs_trace.points[rs_fit.first-1].u;
@@ -251,23 +257,28 @@ void motor_rl_poll(tMotorCtrl *motor) {
         }
         tPrecisionRl *p = &tune->precision;
         if (p->active) {
-            p->slope[p->axis] = rs_fit.ohm;
-            p->residual = fmaxf(p->residual, rs_fit.rms_v/span);
-            p->consistency = fmaxf(p->consistency, rs_fit.direction);
+            terminal_trace[p->axis] = rs_trace;
             if (p->axis < 2) {
                 ++p->axis;
                 p->command = 0;
+                p->aligned = false;
+                p->align_ticks = p->stable_ticks = 0;
                 tune->spectral.v_alpha = tune->spectral.v_beta = 0;
-                rs_begin(tune, tune->diagnostic_limit);
+                rs_begin(tune, p->r_current);
                 uint32_t key = bsp_critical_enter();
                 if (tune->state == MOTOR_RL_RUNNING) tune->solve_pending = false;
                 bsp_critical_exit(key);
                 return;
             }
-            if (!star_resistance(p->slope, &p->resistance)) {
-                motor_rl_abort(motor, CAL_INVALID_DATA);
+            if (!rs_common_fit(terminal_trace,p)) {
+                motor_rl_abort(motor, CAL_RS_FIT_RESIDUAL);
                 return;
             }
+            if (!star_resistance(p->slope, &p->resistance)) {
+                motor_rl_abort(motor, CAL_IMBALANCE);
+                return;
+            }
+            p->seeded = false; // Reacquire after the DC field has decayed.
             xmc_start_l(&tune->spectral, p->resistance.rs, p->residual, p->consistency);
         } else {
             xmc_start_l(&tune->spectral, rs_fit.ohm, rs_fit.rms_v/span, rs_fit.direction);
@@ -276,7 +287,8 @@ void motor_rl_poll(tMotorCtrl *motor) {
         xmc_poll(&tune->spectral);
         tPrecisionRl *p = &tune->precision;
         if (p->active && xmc_finished(&tune->spectral))
-            p->split = rotor_inductance(&tune->spectral, p->theta, p->maximum_motion,
+            // Precision phasors are already expressed in the encoder dq frame.
+            p->split = rotor_inductance(&tune->spectral, 0.f, p->maximum_motion,
                                          p->seeded, &p->inductance);
     }
     uint32_t token = bsp_critical_enter();
@@ -286,6 +298,59 @@ void motor_rl_poll(tMotorCtrl *motor) {
         tune->solve_pending = false;
     }
     bsp_critical_exit(token);
+}
+
+// DC resistance uses terminal voltage/current, not a rotor-frame projection.
+// Use the same static slip bound before and during each terminal sweep.
+// Motion within a sampling window has a separate, much tighter limit.
+#define RL_TERMINAL_SLIP_RAD .35f
+#define RL_TERMINAL_DRIFT_RAD .035f
+
+// Slew the stator field from the measured d axis to a terminal axis.
+// Feedback bounds slip. A stalled rotor cannot advance to a DC measurement.
+static bool align_terminal(tMotorCtrl *motor, float theta) {
+    tMotorRl *t = &motor->rl;
+    tPrecisionRl *p = &t->precision;
+    if (!p->align_ticks) {
+        p->field = p->anchor = theta;
+        if (!p->axis) {
+            p->voltage_limit = .10f * motor->vbus;
+            p->r_current = fminf(t->diagnostic_limit, p->voltage_limit / motor->param.motor_rs);
+            rs_trace.limit = p->r_current;
+        }
+    }
+    if (++p->align_ticks > 50000U) { // 2.5 s per terminal at 20 kHz
+        motor_rl_abort(motor, CAL_TIMEOUT);
+        return false;
+    }
+    float target = p->axis * (MATH_2PI / 3.f);
+    float delta = MATH_ANGLE_PI(target - p->field);
+    float slip = fabsf(MATH_ANGLE_PI(p->field - theta));
+    if (!(slip <= .8f)) {
+        motor_rl_abort(motor, CAL_INVALID_DATA);
+        return false;
+    }
+    // Allow initial magnetization before slewing at <= 4 electrical rad/s.
+    if (p->align_ticks > 2000U && slip < .45f)
+        p->field = MATH_ANGLE_2PI(p->field + MATH_CLAMP(delta, -.0002f, .0002f));
+    float sn, cs;
+    MATH_SIN_COS(p->field, &sn, &cs);
+    const float *i = motor->sensor.is;
+    float feedback = cs*(2*i[0]-i[1]-i[2])/3.f + sn*(i[1]-i[2])*MATH_INSQRT3;
+    float reference = .35f*p->r_current * fminf(1.f,p->align_ticks/2000.f);
+    float step = MATH_CLAMP((reference-feedback)*.001f, -.0003f, .0003f);
+    p->command = MATH_CLAMP(p->command + step, 0.f, p->voltage_limit);
+    t->spectral.v_alpha = cs*p->command;
+    t->spectral.v_beta = sn*p->command;
+    if (p->align_ticks <= 2000U || fabsf(delta) > .0003f ||
+        fabsf(MATH_ANGLE_PI(target-theta)) > RL_TERMINAL_SLIP_RAD ||
+        fabsf(MATH_ANGLE_PI(theta-p->anchor)) > RL_TERMINAL_DRIFT_RAD) {
+        p->anchor = theta;
+        p->stable_ticks = 0;
+    } else if (++p->stable_ticks >= 2000U) {
+        p->aligned = true;
+    }
+    return true;
 }
 
 bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
@@ -299,10 +364,15 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         return false;
     }
     float phase_peak = 0.0f;
-    const float limit = tune->diagnostic ? tune->diagnostic_limit : tune->limits.max_current;
+    // Same protection threshold as gate_drv. The calibration request scales excitation.
+    float trip_limit = tune->limits.max_current;
+#if XDR_RS_BENCH
+    if (tune->diagnostic && tune->rs_only)
+        trip_limit = fminf(trip_limit, tune->diagnostic_limit);
+#endif
     for (unsigned i = 0; i < 3; ++i) {
-        float current = fabsf(motor->sensor.is[i]);
-        if (!(current <= limit)) {
+        float current = fabsf(sample->current[i]);
+        if (!(current <= trip_limit)) {
             if (tune->diagnostic) {
                 tune->diagnostic_peak = current;
                 tune->diagnostic_overcurrent_phase = tune->solve_pending ? tune->spectral.debug.last_stage :
@@ -317,7 +387,7 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         }
         phase_peak = fmaxf(phase_peak, current);
     }
-    if (!motor->pwm.enabled || tune->solve_pending)
+    if (sample->startup_hold || !motor->pwm.enabled || tune->solve_pending)
         return true;
 
     // 去掉共模后，用与当前采样同一拍的相占空比重构 αβ 电压。
@@ -339,23 +409,48 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
     if (tune->diagnostic) {
         tPrecisionRl *p = &tune->precision;
         if (p->active) {
-            if (!sample->angle_timed || !sample->angle_valid || !isfinite(sample->angle) ||
-                !sample->pwm_period || phase_peak > tune->diagnostic_limit) {
-                motor_rl_abort(motor, phase_peak > tune->diagnostic_limit ?
-                               CAL_OVERCURRENT : CAL_INVALID_DATA);
+            if (!sample->angle_timed || !sample->angle_valid || !isfinite(sample->angle)) {
+                motor_rl_abort(motor, CAL_ENCODER_SIGNAL);
+                return false;
+            }
+            if (!sample->pwm_period || phase_peak > tune->diagnostic_limit) {
+                motor_rl_abort(motor, !sample->pwm_period ? CAL_SAMPLE_SYNC : CAL_OVERCURRENT);
                 return false;
             }
             float theta = sensor_electrical_angle(&motor->sensor, sample->angle, 0);
-            if (!p->seeded) {
-                p->theta = theta;
-                p->seeded = true;
+            if (tune->staircase) {
+                if (!p->aligned) return align_terminal(motor, theta);
+                // The field stays on the terminal axis. Check motion only
+                // during each frozen-voltage settling/averaging window.
+                if (rs_drive.tick == 4000U) p->anchor = theta;
+                if (fabsf(MATH_ANGLE_PI(theta-p->axis*(MATH_2PI/3.f))) > RL_TERMINAL_SLIP_RAD ||
+                    (rs_drive.tick >= 4000U && fabsf(MATH_ANGLE_PI(theta-p->anchor)) > RL_TERMINAL_DRIFT_RAD)) {
+                    motor_rl_abort(motor, CAL_INVALID_DATA);
+                    return false;
+                }
+            } else if (tune->spectral.phase != XMC_L_SETTLE) {
+                if (!p->seeded) {
+                    p->theta = theta;
+                    p->seeded = true;
+                }
+                if (!(fabsf(MATH_ANGLE_PI(theta-p->theta)) <= .20f)) {
+                    motor_rl_abort(motor, CAL_INVALID_DATA);
+                    return false;
+                }
+                // Track the encoder during gain search. Freeze the projection
+                // for each 20 ms DFT plus its preceding 10 ms settling tail.
+                if (tune->spectral.n + 200U <= tune->spectral.n_skip) {
+                    p->anchor = theta;
+                    MATH_SIN_COS(theta, &p->d_sin, &p->d_cos);
+                } else {
+                    float motion = fabsf(MATH_ANGLE_PI(theta-p->anchor));
+                    if (!(motion <= .035f)) {
+                        motor_rl_abort(motor, CAL_INVALID_DATA);
+                        return false;
+                    }
+                    p->maximum_motion = fmaxf(p->maximum_motion, motion);
+                }
             }
-            float motion = fabsf(MATH_ANGLE_PI(theta-p->theta));
-            if (!(motion <= .035f)) {
-                motor_rl_abort(motor, CAL_INVALID_DATA);
-                return false;
-            }
-            p->maximum_motion = fmaxf(p->maximum_motion, motion);
         }
         const float *i = motor->sensor.is;
         xmc_t *spectral = &tune->spectral;
@@ -386,7 +481,7 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
                 float sign = tune->low_axis & 1U ? 1.f : -1.f;
                 float x = phase ? -.5f*sign : sign;
                 float y = phase ? (phase==1 ? sign : -sign)*MATH_SQRT3_2 : 0.f;
-                running = rs_tick(x*ua+y*ub, sign*i[phase], &tune->low_command, true);
+                running = rs_tick(x*ua+y*ub, sign*i[phase], &tune->low_command, true, .65f, .00015f);
                 spectral->v_alpha = x*tune->low_command;
                 spectral->v_beta = y*tune->low_command;
             } else
@@ -394,16 +489,17 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
             if (p->active) {
                 float x = p->axis ? -.5f : 1.f;
                 float y = p->axis == 0 ? 0.f : (p->axis == 1 ? MATH_SQRT3_2 : -MATH_SQRT3_2);
-                running = rs_tick(x*ua+y*ub, i[p->axis], &p->command, false);
+                running = rs_tick(x*ua+y*ub, i[p->axis], &p->command, false, p->voltage_limit,
+                                  fmaxf(.00015f, p->voltage_limit / 3000.f));
                 spectral->v_alpha = x*p->command;
                 spectral->v_beta = y*p->command;
             } else {
-                running = rs_tick(ua, i[0], &spectral->v_alpha, false);
+                running = rs_tick(ua, i[0], &spectral->v_alpha, false, .65f, .00015f);
             }
             if (running)
                 return true;
             if (rs_trace.count != 14) {
-                motor_rl_abort(motor, CAL_INVALID_DATA);
+                motor_rl_abort(motor, p->active ? CAL_NOISE : CAL_INVALID_DATA);
                 return false;
             }
 #if XDR_RS_BENCH
@@ -417,11 +513,11 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
             tune->solve_pending = true;
             return true;
         }
-        // 先在硬上限以下按实测电流锁住增益。回退可以在采样窗内继续，
+        // 按校准电流设定激励目标，用实测电流锁住增益。回退可以在采样窗内继续，
         // 解调始终使用实际 PWM 重构的电压。
         const bool resistance = previous == XMC_R_SETTLE || previous == XMC_R_MEASURE;
         if (resistance) {
-            const float target = limit * (spectral->r_high ? 0.80f : 0.44f);
+            const float target = tune->diagnostic_limit * (spectral->r_high ? 0.80f : 0.44f);
             // 搜索结束后留出 150 ms 沉降，采样窗内不再抬升激励。
             const uint32_t settle_tail = tune->r_tail_ticks;
             if (phase_peak > target) {
@@ -455,8 +551,35 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
         float ref_sin = tune->sample_sin, ref_cos = tune->sample_cos;
         tune->sample_sin = spectral->drive_sin;
         tune->sample_cos = spectral->drive_cos;
-        xmc_sample_paired(spectral, (2.0f * i[0] - i[1] - i[2]) / 3.0f,
-                          (i[1] - i[2]) * MATH_INSQRT3, ua, ub, ref_sin, ref_cos);
+        float ia = (2.0f * i[0] - i[1] - i[2]) / 3.0f;
+        float ib = (i[1] - i[2]) * MATH_INSQRT3;
+        if (p->active && p->seeded) {
+            float id = ia*p->d_cos + ib*p->d_sin;
+            float ud = ua*p->d_cos + ub*p->d_sin;
+            ib = ib*p->d_cos - ia*p->d_sin;
+            ub = ub*p->d_cos - ua*p->d_sin;
+            ia = id;
+            ua = ud;
+        }
+        xmc_sample_paired(spectral, ia, ib, ua, ub, ref_sin, ref_cos);
+        if (p->active && (previous == XMC_L750 || previous == XMC_L1000)) {
+            // Separate bipolar d*cos and q*sin windows. Sum the two complex
+            // responses in the same rotor basis by linear superposition.
+            // Each window includes its own gain search and integer-cycle DFT.
+            float drive = p->quadrature ? spectral->v_beta : spectral->v_alpha;
+            spectral->v_alpha = drive * (p->quadrature ? -p->d_sin : p->d_cos);
+            spectral->v_beta = drive * (p->quadrature ? p->d_cos : p->d_sin);
+            if (spectral->n >= spectral->n_end) {
+                if (!p->quadrature) {
+                    p->quadrature = true;
+                    spectral->n = 0; // retain the d phasors for the matrix solve
+                    tune->diagnostic_gain = 0;
+                    tune->diagnostic_gain_locked = false;
+                    return true;
+                }
+                p->quadrature = false;
+            }
+        }
         // Only settling boundaries need synchronous excitation handoff.
         if (spectral->n >= spectral->n_end) {
             spectral->debug.last_stage = previous;
@@ -553,7 +676,8 @@ bool motor_current_tune(tParameter *p, float pwm_hz) {
 
 // Idle-only model-based tuning. No PWM, test motion or persistent writes.
 // The speed PI drives peak Iq. Match J*s^2+(B+Kt*Kp)*s+Kt*Ki
-// to a critically damped pair, with a decade below the slower current loop.
+// to a critically damped pair for fixed gain. Scheduled mode separates
+// disturbance rejection (s coefficient) from integral action (constant).
 eCalibrationResult motor_controller_tune(tMotorCtrl *m, tParameter *settings, const tMechanicalFit *fit) {
     if (!m || !settings) return CAL_INVALID_REQUEST;
     if (m->mode != MOTOR_IDLE || m->pwm.enabled || m->rl.state == MOTOR_RL_RUNNING)
@@ -570,8 +694,20 @@ eCalibrationResult motor_controller_tune(tMotorCtrl *m, tParameter *settings, co
         const float inner = fminf(p.dclki, p.qclki) / p.motor_rs;
         const float sample = m->timing.dt * m->timing.medium_div;
         const float w = fminf(2.f*MATH_PI*10.f, fminf(.1f*inner, .05f/sample));
-        p.vlkp = (2.f*p.motor_j*w - p.motor_b)/kt;
-        p.vlki = p.motor_j*w*w/kt;
+        float sum = 2.f*w;
+        float product = w*w;
+        if (p.vsched_enable) {
+            // Empirical low-speed envelope: 66 Hz, >=7.5x separation
+            // from the slower current loop and <=0.21 per velocity sample.
+            sum = fminf(MATH_2PI*66.f, fminf(inner/7.5f, .21f/sample));
+            // Keep the integral slow. At the smallest Kp the ideal model
+            // must still satisfy (B + Kt*Kp)^2 >= 4*J*Kt*Ki.
+            const float drag = p.motor_b / p.motor_j;
+            const float high_sum = drag + (sum-drag)*p.vsched_ratio;
+            product = fminf(.5f*product, .25f*high_sum*high_sum);
+        }
+        p.vlkp = (p.motor_j*sum - p.motor_b)/kt;
+        p.vlki = p.motor_j*product/kt;
         if (!tune_positive(p.vlkp) || !tune_positive(p.vlki)) return CAL_INVALID_DATA;
     }
     if (!mc_config_valid(&p, &m->timing)) return CAL_INVALID_DATA;
@@ -579,7 +715,10 @@ eCalibrationResult motor_controller_tune(tMotorCtrl *m, tParameter *settings, co
     if (settings->motor_rs != p.motor_rs || settings->motor_ld != p.motor_ld ||
         settings->motor_lq != p.motor_lq || settings->clbw_coef != p.clbw_coef ||
         settings->dclbw != p.dclbw || settings->qclbw != p.qclbw ||
-        (fit && (fit->kt != p.motor_ke || settings->motor_ke != p.motor_ke))) return CAL_NOT_READY;
+        (fit && (fit->kt != p.motor_ke || settings->motor_ke != p.motor_ke ||
+                 settings->vsched_enable != p.vsched_enable ||
+                 settings->vsched_start != p.vsched_start || settings->vsched_end != p.vsched_end ||
+                 settings->vsched_ratio != p.vsched_ratio))) return CAL_NOT_READY;
     // Publish the fitted model and gains together without resetting ripple calibration.
     // The next enable builds the PI state from m->param.
     uint32_t key = bsp_critical_enter();
@@ -608,6 +747,10 @@ bool motor_rl_apply(tMotorCtrl *motor, tParameter *param) {
 
     tParameter candidate = *param;
     tParameter *p = &candidate;
+    mc_clear_ripple(p);
+    // A basic RL result supersedes the previous motor's phase data.
+    // Keep the user's preference dormant until a valid triplet is available.
+    p->motor_ru = p->motor_rv = p->motor_rw = 0.f;
     float Vbus = tune->rl_vbus;
     float pwm_hz = 1.0f / motor->timing.dt;
     if (tune->diagnostic) {
@@ -616,6 +759,11 @@ bool motor_rl_apply(tMotorCtrl *motor, tParameter *param) {
             return false;
         p->motor_rs = result->Rs;
         const tPrecisionRl *fit = &tune->precision;
+        if (fit->active) {
+            p->motor_ru = fit->resistance.phase[0];
+            p->motor_rv = fit->resistance.phase[1];
+            p->motor_rw = fit->resistance.phase[2];
+        }
         if (fit->active && fit->split) {
             p->motor_ld = fit->inductance.ld;
             p->motor_lq = fit->inductance.lq;

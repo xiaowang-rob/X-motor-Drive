@@ -84,6 +84,7 @@ class SerialService(QObject):
         super().__init__(parent)
         self.serial_port = None
         self._usb = None
+        self._calibration_link = None
         self._usb_parser = UsbFrameParser()
         self.is_connected = False
         self.port_entries = []
@@ -107,6 +108,7 @@ class SerialService(QObject):
         self._scan = None
         self._busy = self._closing = False
         self._transition_finished.connect(self._finish_transition)
+        self.release_on_close = False
         QCoreApplication.instance().aboutToQuit.connect(self.shutdown)
         self._session = 0
         self._decoder = self._pending_decoder = None
@@ -287,8 +289,13 @@ class SerialService(QObject):
     def disconnect(self, reason="手动断开"):
         if not self.is_connected and self.serial_port is None and self._usb is None:
             return
+        if self._calibration_link is not None:
+            self._calibration_link.cancel()
         self._stop.set()
         if self.is_connected:
+            if self.release_on_close:
+                self._write_packet(CmdId.CMD_DISABLE, b"")
+                self.release_on_close = False
             self._write_packet(CmdId.CMD_CONNECT, b"\x00")
         self._close_transport()
         self.disconnected.emit(reason)
@@ -323,7 +330,21 @@ class SerialService(QObject):
     def is_usb(self):
         return self._usb is not None
 
-    def send(self, cmd_id, payload=b""):
+    def begin_calibration(self, link):
+        if (not self.is_usb or not self._ready or self._closing or self._busy or
+                self._calibration_link or self._pending_decoder or not self._send_queue.empty()):
+            raise RuntimeError("请等待 USB 连接和其他操作完成")
+        self._calibration_link = link
+
+    def end_calibration(self, link):
+        if self._calibration_link is link:
+            self._calibration_link = None
+
+    def send(self, cmd_id, payload=b"", *, owner=None):
+        if owner is not self._calibration_link:
+            if owner is not None or cmd_id != CmdId.CMD_DISABLE:
+                return False
+            self._calibration_link.cancel()
         if not self.is_connected or self._stop.is_set():
             self.error.emit("尚未连接设备")
             return False
@@ -339,7 +360,7 @@ class SerialService(QObject):
             if not self._ready and cmd_id not in (CmdId.CMD_CONNECT, CmdId.CMD_DISABLE):
                 self.error.emit("握手尚未完成")
                 return False
-            if cmd_id == CmdId.CMD_DATA_STREAM_SET:
+            if owner is None and cmd_id == CmdId.CMD_DATA_STREAM_SET:
                 if not payload or self._pending_decoder is not None:
                     self.error.emit("示波订阅为空或仍在等待确认")
                     return False
@@ -367,7 +388,7 @@ class SerialService(QObject):
 
     def _write_packet(self, cmd_id, payload):
         with self._lock:
-            if self._stop.is_set() and (cmd_id != CmdId.CMD_CONNECT or payload != b"\x00"):
+            if self._stop.is_set() and cmd_id != CmdId.CMD_DISABLE and (cmd_id != CmdId.CMD_CONNECT or payload != b"\x00"):
                 return False
             try:
                 if self._usb is not None:
@@ -450,6 +471,9 @@ class SerialService(QObject):
             except (ValueError, struct.error):
                 return
             self._last_heartbeat = self._last_rx
+        link = self._calibration_link
+        if link is not None and link.session == self._session and link.receive(cmd_id, payload):
+            return
         if cmd_id == CmdId.CMD_DATA_STREAM:
             decoder = self._decoder
             if decoder is None:

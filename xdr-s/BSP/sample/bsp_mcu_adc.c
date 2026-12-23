@@ -2,6 +2,57 @@
 #include "bsp_adc.h"
 #include "bsp_pwm.h"
 
+static bool sc_enabled;
+static volatile bool sc_ready;
+static volatile uint32_t sc_trigger_cycles, sc_pair;
+
+// Four injected ranks, each 24.5 + 12.5 ADC clocks, TIM1 runs at 4x ADC.
+#define SC_TICKS (4U * 37U * 4U)
+#define SC_GUARD 256U
+
+bool bsp_adc_select_sincos(bool enable) {
+    if (LL_ADC_IsEnabled(ADC1) || LL_ADC_IsEnabled(ADC2)) return false;
+    if (enable && XDR_CURRENT_OSR != 16) return false;
+    sc_enabled = enable;
+    return true;
+}
+
+bool bsp_adc_sincos_active(void) { return sc_enabled; }
+
+void bsp_adc_trigger_sincos(void) {
+    // Never let a late injection preempt the dual regular trigger.
+    if (!sc_enabled || sc_ready || (ADC2->CR & ADC_CR_JADSTART) ||
+        LL_ADC_IsActiveFlag_JEOS(ADC2)) return;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    if (LL_TIM_GetDirection(TIM1) == LL_TIM_COUNTERDIRECTION_UP &&
+        !LL_TIM_IsActiveFlag_UPDATE(TIM1) && TIM1->CNT + SC_TICKS + SC_GUARD < TIM1->CCR4) {
+        sc_trigger_cycles = DWT->CYCCNT;
+        LL_ADC_INJ_StartConversion(ADC2);
+    }
+    __set_PRIMASK(mask);
+}
+
+// Latch before pair switching disables ADC2. ABBA aligns both sample centers.
+static void sc_latch(void) {
+    if (!LL_ADC_IsActiveFlag_JEOS(ADC2)) return;
+    uint32_t a = (ADC2->JDR1 + ADC2->JDR4 + 1U) >> 1;
+    uint32_t b = (ADC2->JDR2 + ADC2->JDR3 + 1U) >> 1;
+    LL_ADC_ClearFlag_JEOS(ADC2);
+    sc_pair = a | (b << 16);
+    sc_ready = true;
+}
+
+bool bsp_adc_take_sincos(uint16_t *a, uint16_t *b, uint32_t *ts_us) {
+    if (!sc_ready) return false;
+    uint32_t pair = sc_pair, cycles = sc_trigger_cycles;
+    sc_ready = false;
+    *a = (uint16_t)pair;
+    *b = pair >> 16;
+    if (ts_us) *ts_us = cycles / (SystemCoreClock / 1000000U);
+    return true;
+}
+
 static const uint8_t TEMP_TABLE[256] = {
     120, 120, 120, 120, 120, 120, 120, 120, 120, 115, 110, 106, 102, 99, 96, 93,
     90,  88,  86,  84,  82,  80,  78,  77,  75,  74,  72,  71,  70,  68, 67, 66,
@@ -153,10 +204,21 @@ static bool current_open(tMcuAdcDev *dev) {
     LL_ADC_DisableDeepPowerDown(ADC2);
     LL_ADC_EnableInternalRegulator(ADC2);
     HAL_Delay(1);
-    LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_1, LL_ADC_SAMPLINGTIME_2CYCLES_5);
-    LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_2, LL_ADC_SAMPLINGTIME_2CYCLES_5);
     current_config(ADC1);
     current_config(ADC2);
+    LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_1, LL_ADC_SAMPLINGTIME_2CYCLES_5);
+    LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_2, LL_ADC_SAMPLINGTIME_2CYCLES_5);
+    if (sc_enabled) {
+        // OVSR/OVSS belong to regular current only. Average injected ranks in software.
+        LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_3, LL_ADC_SAMPLINGTIME_24CYCLES_5);
+        LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_4, LL_ADC_SAMPLINGTIME_24CYCLES_5);
+        LL_ADC_INJ_SetQueueMode(ADC2, LL_ADC_INJ_QUEUE_DISABLE);
+        LL_ADC_INJ_SetSequencerLength(ADC2, LL_ADC_INJ_SEQ_SCAN_ENABLE_4RANKS);
+        LL_ADC_INJ_SetSequencerRanks(ADC2, LL_ADC_INJ_RANK_1, LL_ADC_CHANNEL_3);
+        LL_ADC_INJ_SetSequencerRanks(ADC2, LL_ADC_INJ_RANK_2, LL_ADC_CHANNEL_4);
+        LL_ADC_INJ_SetSequencerRanks(ADC2, LL_ADC_INJ_RANK_3, LL_ADC_CHANNEL_4);
+        LL_ADC_INJ_SetSequencerRanks(ADC2, LL_ADC_INJ_RANK_4, LL_ADC_CHANNEL_3);
+    }
     dev->armed = PAIR_UW;
     select_pair(dev->armed);
     LL_ADC_SetMultimode(ADC12_COMMON, LL_ADC_MULTI_DUAL_REG_SIMULT);
@@ -202,6 +264,7 @@ tCurrentFrame bsp_adc_take_current(void) {
         LL_DMA_ClearFlag_TC1(DMA1);
         frame.status = FRAME_VALID;
     }
+    if (sc_enabled) sc_latch();
     return frame;
 }
 
@@ -223,6 +286,7 @@ static tFrameStatus arm(void *dev, tCurrentPair next) {
         (switching && cnt >= TIM1->ARR / 2U))
         return FRAME_LATE;
     LL_DMA_ClearFlag_TC1(DMA1);
+    if (sc_enabled && (ADC2->CR & ADC_CR_JADSTART)) return FRAME_TIMEOUT;
     if (switching) {
         LL_ADC_REG_StopConversion(ADC1);
         unsigned timeout = 128U;
@@ -251,6 +315,88 @@ static tFrameStatus arm(void *dev, tCurrentPair next) {
     }
     return FRAME_VALID;
 }
+
+#if XDR_SINCOS_CAPTURE == 2 || XDR_SINCOS_CAPTURE == 3
+#include "bsp_mcu.h"
+#include "bsp_enc_adc.h"
+// No gate driver or command transport. Stress all mux transitions at 20 kHz.
+static volatile struct {
+    uint32_t frames, injected, error, raw, pair, packed, consumed, overruns;
+    uint32_t latest_start, latest_done, outputs, bus_mv;
+    uint32_t lo[3], hi[3];
+} sc_shared;
+
+static void shared_valley(void) {
+    if (sc_shared.error) return;
+    sc_shared.outputs |= (TIM1->CCER & 0x555U) | (TIM1->BDTR & TIM_BDTR_MOE);
+    if (sc_shared.outputs) { sc_shared.error = 100; return; }
+    uint32_t n = sc_shared.frames;
+    // Odd cycle length exercises all six transitions with and without injection.
+    static const tCurrentPair pairs[] = {PAIR_UW, PAIR_UV, PAIR_VW, PAIR_UW, PAIR_VW, PAIR_UV, PAIR_UW};
+    tCurrentFrame frame = bsp_adc_take_current();
+    if (n && (frame.status != FRAME_VALID || frame.pair != pairs[n % 7U])) {
+        sc_shared.error = 200 + frame.status;
+        return;
+    }
+    tFrameStatus status = arm(&mcu_adc, pairs[(n+1U)%7U]);
+    if (status != FRAME_VALID) { sc_shared.error = 300 + status; return; }
+    if (n && !(n & 1U)) {
+        uint32_t start = TIM1->CNT;
+        bsp_adc_trigger_sincos();
+        if (!(ADC2->CR & ADC_CR_JADSTART) && !LL_ADC_IsActiveFlag_JEOS(ADC2)) {
+            sc_shared.error = 401; return;
+        }
+        while (!LL_ADC_IsActiveFlag_JEOS(ADC2)) {
+            if ((TIM1->CR1 & TIM_CR1_DIR) || TIM1->CNT + SC_GUARD >= TIM1->CCR4) {
+                sc_shared.error = 402; return;
+            }
+        }
+        uint32_t done = TIM1->CNT;
+        if (start > sc_shared.latest_start) sc_shared.latest_start = start;
+        if (done > sc_shared.latest_done) sc_shared.latest_done = done;
+    } else if (n > 1U) {
+        uint16_t a, b;
+        if (!bsp_adc_take_sincos(&a, &b, NULL)) { sc_shared.error = 403; return; }
+        if (sc_shared.consumed != sc_shared.injected) ++sc_shared.overruns;
+        sc_shared.packed = a | ((uint32_t)b << 16);
+        ++sc_shared.injected;
+    }
+    if (n) {
+        unsigned i = frame.pair;
+        uint32_t a = frame.word & 65535U, b = frame.word >> 16;
+        if (a < sc_shared.lo[i]) sc_shared.lo[i] = a;
+        if (b < sc_shared.lo[i]) sc_shared.lo[i] = b;
+        if (a > sc_shared.hi[i]) sc_shared.hi[i] = a;
+        if (b > sc_shared.hi[i]) sc_shared.hi[i] = b;
+        sc_shared.raw = frame.word;
+        sc_shared.pair = i;
+    }
+    sc_shared.frames = n+1;
+}
+
+void bsp_adc_sincos_bench(void (*observe)(uint16_t, uint16_t)) {
+    bsp_time_init();
+#if XDR_SINCOS_CAPTURE == 3
+    extern void em_sc_replay(void);
+    em_sc_replay();
+#endif
+    for (int i = 0; i < 3; ++i) sc_shared.lo[i] = 4095;
+    if (!bsp_adc_select_sincos(true) || !sample_open(&mcu_adc)) { sc_shared.error = 1; return; }
+    pwm_register_callback(NULL, shared_valley);
+    while (!sc_shared.error) {
+        __WFI();
+        if (sc_shared.consumed == sc_shared.injected) continue;
+        __disable_irq();
+        uint32_t packed = sc_shared.packed;
+        sc_shared.consumed = sc_shared.injected;
+        __enable_irq();
+        float v;
+        sc_shared.bus_mv = vt_read(&v, NULL, NULL) ? (uint32_t)(v*1000) : 0;
+        observe((uint16_t)packed, packed >> 16);
+    }
+    pwm_suspend_updates();
+}
+#endif
 
 static bool sample_vt(void *dev, float *vbus, uint8_t *temp) {
     (void)dev;

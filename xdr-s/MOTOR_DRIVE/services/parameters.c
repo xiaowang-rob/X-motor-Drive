@@ -108,6 +108,20 @@ typedef struct
     uint8_t current_feedforward;
     bool fw_enable;
     float motor_max_current;
+    float sincos_cross;
+    uint8_t sincos_ratio;
+    // Offset placeholders beyond LEGACY_SIZE, never read from the legacy body.
+    float motor_ru, motor_rv, motor_rw;
+    bool phase_r_enable;
+    float boost_ratio, boost_full_speed, boost_exit_speed;
+    bool boost_enable;
+    float vsched_start, vsched_end, vsched_ratio;
+    bool vsched_enable;
+    uint8_t ripple_order1;
+    int16_t ripple_cos1, ripple_sin1;
+    uint8_t ripple_order2;
+    int16_t ripple_cos2, ripple_sin2;
+    bool ripple_enable;
 } tLegacyParameter;
 
 // A different CRC-covered length prevents old firmware from mistaking
@@ -117,6 +131,14 @@ typedef struct {
     uint32_t schema, end;
 } tStoredParameter;
 enum {
+    // S12 ended in a bool with three padding bytes, now reused by the map.
+    S12_DATA = offsetof(tParameter, vsched_enable) + sizeof(bool),
+    OLD_S12 = ((S12_DATA + 3U) & ~3U) + 2 * sizeof(uint32_t),
+    OLD_S11 = offsetof(tParameter, vsched_start) + 2 * sizeof(uint32_t),
+    OLD_S10 = offsetof(tParameter, boost_ratio) + 2 * sizeof(uint32_t),
+    OLD_S9 = offsetof(tParameter, motor_ru) + 2 * sizeof(uint32_t),
+    OLD_S7 = offsetof(tParameter, sincos_ratio) + 2 * sizeof(uint32_t),
+    OLD_S6 = offsetof(tParameter, sincos_cross) + 2 * sizeof(uint32_t),
     OLD_CAN = offsetof(tParameter, can_rate) + 2 * sizeof(float),
     OLD_S5 = offsetof(tParameter, motor_max_current) + 2 * sizeof(float),
     OLD_S4 = offsetof(tParameter, current_feedforward) + 2 * sizeof(float),
@@ -125,7 +147,7 @@ enum {
 #define PARAM_BLOB_SIZE (sizeof(tParamHdr) + sizeof(tStoredParameter))
 
 // Reuse the two previously zero header words as a sequence and its complement.
-// The S6 body, CRC and final marker remain unchanged. Old records may straddle pages.
+// Old records may straddle pages. Preserve the sequence when importing S6.
 enum { LEGACY_SIZE = offsetof(tLegacyParameter, fw_duty_threshold) };
 typedef union {
     tStoredParameter saved;
@@ -143,10 +165,11 @@ static bool find_record(tParamService *param, tRecordBody *out, unsigned *size) 
         tParamHdr hdr;
         if (!h->ops->read(h->dev, at, (uint8_t *)&hdr, sizeof hdr)) return false;
         unsigned n = hdr.size;
-        if (n != sizeof(tStoredParameter) && n != OLD_S5 && n != OLD_S4 &&
+        bool tagged = n == sizeof(tStoredParameter) || n == OLD_S12 || n == OLD_S11 || n == OLD_S10 || n == OLD_S9 || n == OLD_S7 || n == OLD_S6;
+        if (!tagged && n != OLD_S5 && n != OLD_S4 &&
             n != OLD_BASE && n != LEGACY_SIZE) continue;
         uint32_t seq = hdr.reserved[0];
-        if (seq ? (hdr.reserved[1] != ~seq || n != sizeof(tStoredParameter)) :
+        if (seq ? (hdr.reserved[1] != ~seq || !tagged) :
                   hdr.reserved[1] != 0) continue;
         if (param->sequence && (!seq || seq - param->sequence >= 0x80000000U)) continue;
         uint32_t end = at + sizeof hdr + n;
@@ -158,10 +181,21 @@ static bool find_record(tParamService *param, tRecordBody *out, unsigned *size) 
         unsigned dir = n == LEGACY_SIZE ? offsetof(tLegacyParameter, positive_dir) :
                                           offsetof(tParameter, positive_dir);
         if (((const uint8_t *)&body)[dir] > 1U) continue;
-        if (n == sizeof(tStoredParameter)) {
-            if (body.saved.schema == 6 && body.saved.end == 0x58445236U)
+        if (tagged) {
+            uint32_t tag[2];
+            memcpy(tag, (const uint8_t *)&body + n - sizeof tag, sizeof tag);
+            uint32_t schema = n == OLD_S6 ? 6U : n == OLD_S7 ? 7U : 8U;
+            if (n == sizeof(tStoredParameter) || n == OLD_S12 || n == OLD_S11 || n == OLD_S10) {
+                unsigned expected = n == OLD_S10 ? 10U : n == OLD_S11 ? 11U : n == OLD_S12 ? 12U : 13U;
+                if (tag[0] != expected || tag[1] != 0x58445230U+expected ||
+                    (expected == 13U && ((const uint8_t *)&body)[offsetof(tParameter,ripple_enable)] > 1U) ||
+                    (expected >= 12U && ((const uint8_t *)&body)[offsetof(tParameter,vsched_enable)] > 1U) ||
+                    (n != OLD_S10 && ((const uint8_t *)&body)[offsetof(tParameter,boost_enable)] > 1U) ||
+                    ((const uint8_t *)&body)[offsetof(tParameter,fw_enable)] > 1U ||
+                    ((const uint8_t *)&body)[offsetof(tParameter,phase_r_enable)] > 1U) continue;
+            } else if (tag[0] == schema && tag[1] == 0x58445230U + schema)
                 body.saved.value.fw_enable = false; // Never import former padding.
-            else if (body.saved.schema != 9 || body.saved.end != 0x58445239U ||
+            else if (tag[0] != 9U || tag[1] != 0x58445239U || n == OLD_S7 ||
                      ((const uint8_t *)&body)[offsetof(tParameter,fw_enable)] > 1U) continue;
         }
         memcpy(out, &body, n);
@@ -204,6 +238,7 @@ static bool values_finite(const tParamService *param) {
 }
 
 bool param_init(tParamService *param) {
+    param->pending = false;
     param->sequence = 0;
     param->recovery_required = false;
     bool available = storage_init(&param->storage, Get_ParamPartHandle());
@@ -220,8 +255,8 @@ bool param_init(tParamService *param) {
         return true;
     }
     if (!len) return true;
-    if (len == sizeof(tStoredParameter)) {
-        param->value = record.saved.value;
+    if (len == sizeof(tStoredParameter) || len == OLD_S12 || len == OLD_S11 || len == OLD_S10 || len == OLD_S9 || len == OLD_S7 || len == OLD_S6) {
+        memcpy(&param->value, &record.saved.value, len == OLD_S12 ? S12_DATA : len - 2U * sizeof(uint32_t));
         if (!values_finite(param)) {
             param->value = param_default;
             param->recovery_required = true;
@@ -267,9 +302,9 @@ bool param_init(tParamService *param) {
 // 保存参数到存储单元
 static bool save_record(tParamService *param, const tParameter *value) {
     struct { tParamHdr hdr; tStoredParameter body; } record = {
-        .body = {.value = *value, .schema = 9, .end = 0x58445239U}
+        .body = {.value = *value, .schema = 13, .end = 0x5844523dU}
     };
-    _Static_assert(sizeof(record) == PARAM_BLOB_SIZE, "S6 record layout");
+    _Static_assert(sizeof(record) == PARAM_BLOB_SIZE, "S7 record layout");
     tStorage *s = &param->storage;
     const tStorageDevHandle *h = s->handle;
     if (s->dstate != DEV_ONLINE || s->size < 3U * PARAM_PAGE_BYTES ||
@@ -318,25 +353,42 @@ static bool save_record(tParamService *param, const tParameter *value) {
 const tParameter *param_defaults(void) { return &param_default; }
 
 bool param_save(tParamService *param) {
-    return values_finite(param) && save_record(param, &param->value);
+    return !param->pending && values_finite(param) && save_record(param, &param->value);
 }
 
 bool param_reset(tParamService *param) {
     if (!save_record(param, &param_default))
         return false;
     param->value = param_default;
+    param->pending = false;
     param->legacy_current_pi = false;
     return true;
 }
 
-void param_set(tParamService *param, eParameter para, const uint8_t *value) {
-    if (!value || (unsigned)para >= PARAM_NUM || !fields[para].size) return;
-    if (fields[para].type == FLD_BOOL && *value > 1U) return;
-    memcpy((uint8_t *)&param->value + fields[para].offset, value, fields[para].size);
+bool param_set(tParamService *param, uint8_t port, eParameter para, const uint8_t *value) {
+    if (!value || (unsigned)para >= PARAM_NUM || !fields[para].size) return false;
+    if (fields[para].type == FLD_BOOL && *value > 1U) return false;
+    if (param->pending && param->writer != port) return false;
+    if (!param->pending) {
+        param->writer = port;
+        param->staged = param->value;
+        param->pending = true;
+    }
+    memcpy((uint8_t *)&param->staged + fields[para].offset, value, fields[para].size);
+    return true;
 }
 
-void param_get(const tParamService *param, eParameter para, uint8_t *value, uint8_t *len) {
+// Consume once. A rejected application leaves the accepted configuration intact.
+bool param_take_candidate(tParamService *param, uint8_t port, tParameter *out) {
+    if (!param->pending || param->writer != port) return false;
+    *out = param->staged;
+    param->pending = false;
+    return true;
+}
+
+void param_get(const tParamService *param, uint8_t port, eParameter para, uint8_t *value, uint8_t *len) {
     uint8_t n = value && (unsigned)para < PARAM_NUM ? fields[para].size : 0;
-    if (n) memcpy(value, (const uint8_t *)&param->value + fields[para].offset, n);
+    const tParameter *source = param->pending && param->writer == port ? &param->staged : &param->value;
+    if (n) memcpy(value, (const uint8_t *)source + fields[para].offset, n);
     if (len) *len = n;
 }

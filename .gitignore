@@ -40,3 +40,8 @@ docs/
 # 仿真文件
 motor-sim/
 
+# 本地暂存、暂停原型与临时日志
+.local/
+xdr-studio/
+REALLOG.md
+

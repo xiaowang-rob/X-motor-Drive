@@ -14,6 +14,7 @@ typedef struct {
     } config;
     // Optional per-run speed mode caps. Zero inherits the configured limits.
     float speed_current_cap, acceleration_cap;
+    float calibration_speed; // Internal sweep ceiling (shaft rad/s), never supplied by a user command.
     bool flux_calibration;
     bool bypass_ripple;
 } tCmdCfg;

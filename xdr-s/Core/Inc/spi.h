@@ -39,6 +39,7 @@ extern "C" {
 void MX_SPI1_Init(void);
 
 /* USER CODE BEGIN Prototypes */
+void encoder_spi_start(void);
 
 /* USER CODE END Prototypes */
 

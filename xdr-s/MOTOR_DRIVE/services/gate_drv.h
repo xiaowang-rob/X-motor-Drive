@@ -13,6 +13,7 @@ typedef struct {
 
     bool sample_ready;
     volatile bool enable;
+    uint8_t startup_pending; // Valid captures until the first usable control sample.
     bool ready, limits_valid;
     volatile eFault fault;
     float min_voltage, max_voltage, max_current, max_temp;
@@ -31,6 +32,10 @@ typedef struct {
     bool step_active;
 #endif
 } tGateDrv;
+
+static inline bool gd_startup_hold(const tGateDrv *gd) {
+    return !gd->enable || gd->startup_pending != 0;
+}
 #if XDR_STEP_FF
 void gd_step_prepare(tGateDrv *gd, unsigned variant, float iq, float sn, float cs);
 #endif

@@ -7,6 +7,10 @@
 #include "tim.h"
 
 tCurrentFrame bsp_adc_take_current(void);
+bool bsp_adc_select_sincos(bool enable);
+bool bsp_adc_sincos_active(void);
+void bsp_adc_trigger_sincos(void);
+bool bsp_adc_take_sincos(uint16_t *a, uint16_t *b, uint32_t *ts_us);
 
 // ADC 采样配置
 #define CUR_ADC ADC1

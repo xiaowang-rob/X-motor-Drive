@@ -33,6 +33,8 @@ void sensor_apply_encoder(tMcSensor *s, const tParameter *p, bool reversed) {
         s->zero = -s->zero;
         s->angle_raw = MATH_ANGLE_2PI(-s->angle_raw);
         s->angle = s->angle_raw;
+        s->rotor.pos = -s->rotor.pos;
+        s->rotor.vel = s->rotor.vel_e = 0.0f;
         s->vel = s->innovation = 0.0f;
     }
 }

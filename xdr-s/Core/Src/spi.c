@@ -21,6 +21,13 @@
 #include "spi.h"
 
 /* USER CODE BEGIN 0 */
+// Cube calls MX_SPI1_Init before parameters are loaded. Leave PA7 analog
+// until the stored rotor interface has been selected.
+static uint8_t encoder_spi_allowed;
+void encoder_spi_start(void) {
+    encoder_spi_allowed = 1;
+    MX_SPI1_Init();
+}
 
 /* USER CODE END 0 */
 
@@ -29,6 +36,7 @@ void MX_SPI1_Init(void)
 {
 
   /* USER CODE BEGIN SPI1_Init 0 */
+  if (!encoder_spi_allowed) return;
 
   /* USER CODE END SPI1_Init 0 */
 

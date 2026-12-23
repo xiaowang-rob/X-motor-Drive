@@ -1,17 +1,47 @@
 #include "mc_psif_live.h"
 
+void psif_live_apply(tPsifLive *c, tParameter *active, tParameter *settings) {
+    if (c->state != PSIF_LIVE_CANDIDATE || c->cfg.speed_sweep) return;
+    const float psi = c->replay.psi_wb;
+    // Phase-peak dq convention. The historical motor_ke field stores Kt in N m/A.
+    const float kt = 1.5f * c->cfg.pole_pairs * psi;
+    if (!tune_positive(psi) || !tune_positive(kt) ||
+        c->cfg.pole_pairs != active->motor_polepairs ||
+        c->cfg.pole_pairs != settings->motor_polepairs) {
+        c->state = PSIF_LIVE_FIT;
+        return;
+    }
+    active->motor_psif = settings->motor_psif = psi;
+    active->motor_ke = settings->motor_ke = kt;
+    c->state = PSIF_LIVE_APPLIED;
+}
+
+bool psif_motor_valid(const tParameter *p, bool apply) {
+    return p->sensorless == SENSORLESS_NONE && p->rotor_enc != ENC_NONE &&
+        p->motor_polepairs && tune_positive(p->motor_rated_current) &&
+        tune_positive(p->motor_rs) && tune_positive(p->motor_ld) && tune_positive(p->motor_lq) &&
+        (apply || p->vlkp > 0 || p->vlki > 0) &&
+        tune_positive(p->dclkp) && tune_positive(p->dclki) &&
+        tune_positive(p->qclkp) && tune_positive(p->qclki);
+}
+
 tPsifLiveConfig psif_live_config(const tParameter *p, uint32_t clock_hz, int direction,
                                  float min_vdc, float max_vdc, float max_current) {
+    // Three mechanical turns plus settling margin at the first electrical plateau.
+    float window_ms = p->motor_polepairs ?
+        20000.f * p->motor_polepairs / psif_stage_target_e(false, 0, p->motor_polepairs) : 0.f;
     return (tPsifLiveConfig) {
         .measurement = {
             .rs=p->motor_rs, .ld=p->motor_ld, .lq=p->motor_lq,
             .max_id=.12f, .max_diq_dt=8.f,
             .max_vdc_age=clock_hz/160U,
-            .max_angle_age=clock_hz/1000U,
+            .max_angle_age=clock_hz/500U,
         },
         .dwt_hz=clock_hz, .current_limit=max_current,
+        .iq_cap=fminf(2.f, fminf(max_current,p->motor_rated_current)),
         .overspeed_e=375.f, .min_vdc=min_vdc, .max_vdc=max_vdc,
-        .pole_pairs=p->motor_polepairs, .stage_timeout_ms=8000U,
+        .pole_pairs=p->motor_polepairs,
+        .stage_timeout_ms=window_ms <= 27000.f ? (uint16_t)fmaxf(8000.f,3000.f+window_ms) : 0,
         .direction=(int8_t)direction,
     };
 }
@@ -66,7 +96,8 @@ static volatile struct { float omega, voltage; } flux_points[12];
 #endif
 
 float psif_target_e(const tPsifLive *c) {
-    return c->state == PSIF_LIVE_RUNNING ? c->cfg.direction * psif_stage_target_e(c->cfg.speed_sweep, c->stage) : 0.f;
+    return c->state == PSIF_LIVE_RUNNING ? c->cfg.direction *
+        psif_stage_target_e(c->cfg.speed_sweep, c->stage, c->cfg.pole_pairs) : 0.f;
 }
 
 static ePsifLiveState stop(tPsifLive *c, ePsifLiveState state) {
@@ -81,7 +112,7 @@ void psif_live_init(tPsifLive *c, const tPsifLiveConfig *cfg) {
     if (c->replay.status != PSIF_REPLAY_WAIT || cfg->dwt_hz < 1000000U ||
         cfg->dwt_hz % 1000000U || cfg->stage_timeout_ms < 1000U ||
         !tune_positive(cfg->current_limit) || !isfinite(cfg->overspeed_e) ||
-        cfg->overspeed_e <= 1.05f * psif_stage_target_e(cfg->speed_sweep, 3U) || !tune_positive(cfg->min_vdc) ||
+        cfg->overspeed_e <= 1.05f * psif_stage_target_e(cfg->speed_sweep, 3U, cfg->pole_pairs) || !tune_positive(cfg->min_vdc) ||
         !isfinite(cfg->max_vdc) || cfg->max_vdc <= cfg->min_vdc ||
         !cfg->pole_pairs)
         stop(c, PSIF_LIVE_CONFIG);
@@ -131,7 +162,7 @@ ePsifLiveState psif_live_update(tPsifLive *c, const tPsifSample *s,
         return stop(c, PSIF_LIVE_TIMEOUT);
 
     float speed = c->cfg.direction * s->electrical_speed;
-    float target = psif_stage_target_e(c->cfg.speed_sweep, c->stage);
+    float target = psif_stage_target_e(c->cfg.speed_sweep, c->stage, c->cfg.pole_pairs);
     if (speed < -20.f)
         return stop(c, PSIF_LIVE_PROTECTION);
 

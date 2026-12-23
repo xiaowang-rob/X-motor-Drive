@@ -29,17 +29,27 @@ typedef struct HALL_ENCODER_CONFIG {
     float filter; // 滤波 0-1
 } tHallEncCfg;
 
-#define SC_MIN_AMPLITUDE 100 // 校正后最小向量幅值
+#define SC_MIN_AMPLITUDE 100 // 校准时单通道最小半幅，12 位原码
 
 typedef struct SINCOS_ENCODER_CONFIG {
     float sin_offset, cos_offset; // 原始12位码域
     float sin_gain, cos_gain; // 校正后的幅值比例，必须为正
-    float filter_alpha; // 滤波系数
+    float cross; // y = sin_gain * (sin_raw - sin_offset) + cross * x
 } tSinCosEncCfg;
+
+static inline bool enc_sincos_vector(const tSinCosEncCfg *cfg, uint16_t a, uint16_t b,
+                                     float *x, float *y) {
+    if (!a || !b || a >= 4095 || b >= 4095) return false;
+    *x = (b - cfg->cos_offset) * cfg->cos_gain;
+    *y = (a - cfg->sin_offset) * cfg->sin_gain + cfg->cross * *x;
+    float r2 = *x * *x + *y * *y;
+    return r2 >= 0.49f && r2 <= 1.69f;
+}
 
 typedef enum {
     BSP_ANGLE_MECHANICAL, // 机械角度
     BSP_ANGLE_ELECTRICAL, // 电角度
+    BSP_ANGLE_SIGNAL, // 单个 SinCos 信号周期，尚未映射到转子
 } eBspAngleKind;
 
 typedef struct {

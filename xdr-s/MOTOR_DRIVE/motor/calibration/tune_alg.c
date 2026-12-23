@@ -226,8 +226,7 @@ static eTuneOneState rs_update(tTune_rl_ctx *c, float id, float iq, float ud) {
     c->filtered_i += c->filter_alpha * (id - c->filtered_i);
     c->filtered_q += c->filter_alpha * (iq - c->filtered_q);
     c->filtered_u += c->filter_alpha * (ud - c->filtered_u);
-    if (fabsf(c->filtered_i) > c->cfg.current_limit ||
-        fabsf(c->filtered_q) > c->cfg.current_limit)
+    if (!isfinite(c->filtered_i) || !isfinite(c->filtered_q))
         return TO_DATA_INVALID;
 
     switch (c->step) {

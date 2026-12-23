@@ -82,6 +82,8 @@ endif()
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
+# Keep application debug stepping at -Og within the 112 KiB application region.
+target_compile_options(STM32_Drivers PRIVATE "$<$<CONFIG:Debug>:-Os>")
 
 add_subdirectory(BSP)
 add_subdirectory(MOTOR_DRIVE)

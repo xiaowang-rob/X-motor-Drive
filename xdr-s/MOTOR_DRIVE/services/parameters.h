@@ -7,7 +7,10 @@
 #include <stdint.h>
 
 typedef struct {
-    tParameter value;
+    tParameter value;  // Last accepted RAM configuration.
+    tParameter staged;
+    bool pending;
+    uint8_t writer; // Valid only while pending. Main-loop command dispatch is serialized.
     tStorage storage;
     uint32_t sequence;
     bool recovery_required;
@@ -17,8 +20,9 @@ typedef struct {
 // ---- 读写 / 持久化 ----
 const tParameter *param_defaults(void);
 bool param_field_type(eParameter para, eFieldValueType *type);
-void param_set(tParamService *param, eParameter para, const uint8_t *value);
-void param_get(const tParamService *param, eParameter para, uint8_t *value, uint8_t *len);
+bool param_take_candidate(tParamService *param, uint8_t port, tParameter *out);
+bool param_set(tParamService *param, uint8_t port, eParameter para, const uint8_t *value);
+void param_get(const tParamService *param, uint8_t port, eParameter para, uint8_t *value, uint8_t *len);
 
 bool param_init(tParamService *param);  // 初始化存储单元、读取 、校验
 bool param_save(tParamService *param);  // 保存进存储单元

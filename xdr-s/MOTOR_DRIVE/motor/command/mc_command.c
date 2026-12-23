@@ -32,6 +32,7 @@ bool cmd_config_valid(const tCmdCfg *cmd, const tParameter *p) {
                    (p->pos_pidmode == POS_PID_PC || velocity_pi);
         // Zero caps select the configured limits. Flux calibration uses its own PI.
         return (cmd->flux_calibration || velocity_pi) &&
+               isfinite(cmd->calibration_speed) && cmd->calibration_speed >= 0 &&
                isfinite(cmd->speed_current_cap) && cmd->speed_current_cap >= 0 &&
                isfinite(cmd->acceleration_cap) && cmd->acceleration_cap >= 0 &&
                (!cmd->flux_calibration || (cmd->speed_current_cap > 0 && cmd->acceleration_cap > 0));

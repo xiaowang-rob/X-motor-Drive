@@ -1,5 +1,6 @@
 #include "app_cmd.h"
 #include "stream_pair.h"
+#include "control_link.h"
 #include "gd_modulation.h"
 #include "bsp_usb_vendor.h"
 #include "fault_log.h"
@@ -11,6 +12,7 @@
 #endif
 
 #include "app_main.h"
+#include "psif_service.h"
 #include "bsp_config.h"
 #include "bsp_critical.h"
 #include "bsp_math.h"
@@ -83,18 +85,35 @@ static uint32_t _last_stream_ms = 0;
 #define TIMED_UART_INTERVAL_MS 4U
 
 static void _reply(const tAppCmdServices *services, ePort port, uint8_t cmd_id, bool ok) {
+    if (cmd_id == CMD_PARAM_WRITE && !ok && services->param->writer == port)
+        services->param->pending = false;
     uint8_t code = ok ? FB_EXECUTE : FB_FAILURE;
     (void) comm_send_frame(services->comm, port, cmd_id, &code, 1U);
 }
 
 static bool _calibration_reply(const tAppCmdServices *services, ePort port,
                                uint8_t cmd_id, eCalibrationResult result) {
-    uint8_t payload[] = {result == CAL_OK ? FB_EXECUTE : FB_FAILURE, (uint8_t)result};
-    return comm_send_frame(services->comm, port, cmd_id, payload, sizeof(payload));
+    uint8_t payload[5] = {result == CAL_OK ? FB_EXECUTE : FB_FAILURE, (uint8_t)result};
+    if (cmd_id == CMD_OBS_TUNNING) {
+        const tEncManager *em = services->enc;
+        payload[2] = services->motor->param.rotor_enc;
+        payload[3] = services->motor->param.motor_polepairs;
+        if (result == CAL_OK || result == CAL_ENCODER_POLE_PAIRS)
+            payload[4] = em->cal.fitted_ratio;
+    }
+    return comm_send_frame(services->comm, port, cmd_id, payload, cmd_id == CMD_OBS_TUNNING ? 5U : 2U);
 }
 
 static bool _rl_reply(const tAppCmdServices *services, ePort port, uint8_t cmd_id,
                       eCalibrationResult result, const xmc_result_t *measurement) {
+    const tPrecisionRl *fit = &services->motor->rl.precision;
+    if (port == PORT_USB && cmd_id == CMD_RL_TUNNING && fit->active &&
+        (result == CAL_OK || result == CAL_IMBALANCE) && fit->resistance.rs > 0.f) {
+        uint8_t detail[14] = {result == CAL_OK ? FB_EXECUTE : FB_FAILURE, (uint8_t)result};
+        for (unsigned i=0; i<3; ++i)
+            payload_put_f32(detail+2+4*i, fit->resistance.phase[i]);
+        return comm_send_frame(services->comm, port, cmd_id, detail, sizeof detail);
+    }
     if (cmd_id != CMD_RL_DIAGNOSTIC || port == PORT_CAN)
         return _calibration_reply(services, port, cmd_id, result);
 
@@ -116,9 +135,15 @@ static bool _rl_reply(const tAppCmdServices *services, ePort port, uint8_t cmd_i
     return comm_send_frame(services->comm, port, cmd_id, payload, sizeof(payload));
 }
 
+typedef struct {
+    tPwmFrame frame;
+    bool captured;
+} tDutySnapshot;
+
 // 心跳、单读和示波共用观测通道的取值规则。
 static void observe_frame(const tAppCmdServices *services, eObsData id,
-                          uint8_t *out, uint8_t *len, const tCurrentFrame *snapshot) {
+                          uint8_t *out, uint8_t *len, const tCurrentFrame *snapshot,
+                          tDutySnapshot *duty_snapshot) {
     const tMotorCtrl *motor = services->motor;
     // Fast stream validates the PWM epoch after copying instead of masking IRQs.
     const bool optimistic = snapshot && _stream_fast;
@@ -218,6 +243,22 @@ static void observe_frame(const tAppCmdServices *services, eObsData id,
             payload_put_f32(out, motor->ctrl.saturated ? 1.0f : 0.0f);
             *len = 4U;
             break;
+        case DATA_DUTY_U:
+        case DATA_DUTY_V:
+        case DATA_DUTY_W: {
+            const tGateDrv *gd = services->gate;
+            // TIM1 谷点锁存后取一次快照，避免同一包三相跨周期。
+            if (!duty_snapshot->captured) {
+                uint32_t token = bsp_critical_enter();
+                if (gd->enable) duty_snapshot->frame = gd->applied;
+                bsp_critical_exit(token);
+                duty_snapshot->captured = true;
+            }
+            uint16_t ticks = duty_snapshot->frame.compare[id - DATA_DUTY_U];
+            payload_put_f32(out, gd->pwm_arr ? 100.0f * ticks / gd->pwm_arr : 0.0f);
+            *len = 4U;
+            break;
+        }
         case DATA_VOLTAGE_USE:
         case DATA_DUTY: {
             uint32_t token = optimistic ? 0U : bsp_critical_enter();
@@ -254,7 +295,7 @@ static void observe_frame(const tAppCmdServices *services, eObsData id,
 
 static void _observe(const tAppCmdServices *services, eObsData id,
                      uint8_t *out, uint8_t *len) {
-    observe_frame(services, id, out, len, NULL);
+    observe_frame(services, id, out, len, NULL, &(tDutySnapshot){0});
 }
 
 static void _heartbeat_send(const tAppCmdServices *services, ePort port, uint8_t format) {
@@ -310,10 +351,11 @@ static void _data_stream_send(const tAppCmdServices *services, ePort port) {
         bsp_critical_exit(token);
     }
     payload[0] = _stream_count;
+    tDutySnapshot duty_snapshot = {0};
     for (uint8_t i = 0U; i < _stream_count; i++) {
         uint8_t n = 0U;
 
-        observe_frame(services, (eObsData) _stream_ids[i], payload + pos, &n, &sample);
+        observe_frame(services, (eObsData) _stream_ids[i], payload + pos, &n, &sample, &duty_snapshot);
 
         if (n == 0U || n > 8U)
             return;
@@ -345,16 +387,11 @@ static void _data_stream_send(const tAppCmdServices *services, ePort port) {
 
 // 控制配置
 // Preserve silent success for USB/UART and high-rate CAN targets.
-static bool can_control;
-static uint32_t can_last_control_ms;
+static tControlLink control;
 
-static void check_can_timeout(const tAppCmdServices *services) {
-    if (!can_control) return;
-    if (services->motor->mode == MOTOR_IDLE) {
-        can_control = false;
-    } else if (bsp_time_ms() - can_last_control_ms >= COMM_CAN_TIMEOUT_MS) {
-        can_control = false;
-        services->comm->can.stats.timeout++;
+static void check_control_timeout(const tAppCmdServices *services) {
+    if (control_expired(&control, services->motor->mode == MOTOR_IDLE, bsp_time_ms())) {
+        if (control.port == PORT_CAN) services->comm->can.stats.timeout++;
         motor_stop(services->motor);
     }
 }
@@ -375,8 +412,11 @@ static void can_status_reply(const tAppCmdServices *services, uint8_t cmd_id) {
 }
 
 static void control_result(const tAppCmdServices *services, ePort port, uint8_t cmd, bool ok) {
-    if (ok && cmd == CMD_CTRL_CONFIG) can_control = port == PORT_CAN;
-    if (ok && port == PORT_CAN) can_last_control_ms = services->comm->can_received_ms;
+    if (ok) {
+        control.port = port;
+        control.active = true;
+        control.last_ms = port == PORT_CAN ? services->comm->can_received_ms : bsp_time_ms();
+    }
     if (!ok) {
         _reply(services, port, cmd, false);
         return;
@@ -419,9 +459,25 @@ static void _config_ctrl(const tAppCmdServices *services, ePort port, const uint
             _reply(services, port, CMD_CTRL_CONFIG, false);
             return;
     }
-    bool ok = (cfg.mode < MOTOR_CURRENT_MODE || em_feedback_ready(services->enc)) &&
-              gd_can_enable(services->gate) && motor_cmd_cfg(services->motor, &cfg);
-    control_result(services, port, CMD_CTRL_CONFIG, ok);
+    const char *reason = NULL;
+    const tGateDrv *gate = services->gate;
+    if (gate->fault != FAULT_NONE) reason = "ENABLE=FAULT";
+    else if (services->motor->mode != MOTOR_IDLE) reason = "ENABLE=BUSY";
+    else if (!gd_can_enable(gate))
+        reason = gate->sample_ready && gate->Vbus < gate->min_voltage ? "ENABLE=UV" : "ENABLE=GATE";
+    else if (cfg.mode >= MOTOR_CURRENT_MODE && !em_feedback_ready(services->enc))
+        reason = "ENABLE=ENC";
+    else if (!motor_cmd_cfg(services->motor, &cfg)) {
+        bool torque = cfg.mode == MOTOR_MIT_MODE ||
+                      (cfg.mode == MOTOR_CURRENT_MODE && cfg.config.torque_control);
+        reason = torque && !(mc_torque_constant(&services->motor->param) > 0.f) ?
+                 "ENABLE=KT" : "ENABLE=CONFIG";
+    }
+    control_result(services, port, CMD_CTRL_CONFIG, reason == NULL);
+    // Preserve the single-byte control NACK. Diagnostics do not latch faults.
+    if (reason && port != PORT_CAN)
+        (void)comm_send_frame(services->comm, port, CMD_FAULT_LOG,
+                              (const uint8_t *)reason, (uint8_t)strlen(reason));
 }
 
 // ---------------- 控制目标 ----------------
@@ -501,18 +557,47 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
     switch (cmd_id) {
         case CMD_SPEED_RIPPLE: {
             tMotorCtrl *m = services->motor;
+            if (len && data[0]>=6U && data[0]<=10U) {
+                bool ok=port==PORT_USB && _host_connected && _host_port==port &&
+                    (data[0]>=9U || (!services->gate->enable && services->gate->fault==FAULT_NONE &&
+                                     !services->param->pending)) && motor_anticog_request(m,data,len);
+                response[0]=ok ? FB_EXECUTE : FB_FAILURE;
+                response[1]=m->anticog.enabled ? 3 : m->anticog.count;
+                memset(response+2,0,8);
+                memcpy(response+2,m->anticog.hash,4U*m->anticog.count);
+                (void)comm_send_frame(services->comm,port,cmd_id,response,10);
+                break;
+            }
+            if (len==34U && data[0]==5U) {
+                bool loaded=port==PORT_USB && _host_connected && _host_port==port &&
+                    !services->gate->enable && services->gate->fault==FAULT_NONE &&
+                    !services->param->pending && motor_map_block(m,data,len);
+                response[0]=loaded ? FB_EXECUTE : FB_FAILURE;
+                response[1]=m->sweep.map_blocks;
+                memcpy(response+2,&m->sweep.map_hash,4);
+                (void)comm_send_frame(services->comm,port,cmd_id,response,6);
+                break;
+            }
             bool ok = port == PORT_USB && motor_ripple_request(m,data,len);
             response[0] = ok ? FB_EXECUTE : FB_FAILURE;
             response[1] = m->ripple_enabled ? 2 : !!m->ripple_slots[0];
-            memcpy(response+2,m->ripple_slots,sizeof m->ripple_slots);
-            (void)comm_send_frame(services->comm,port,cmd_id,response,22);
+            uint8_t size=m->ripple_slots[20] ? 40 : 20;
+            memcpy(response+2,m->ripple_slots,size);
+            (void)comm_send_frame(services->comm,port,cmd_id,response,size+2);
             break;
         }
         case CMD_CONNECT: {
-            _host_port = port;
-            _host_connected = (len == 0U) || (data[0] != 0U);
-            _last_host_ping_ms = bsp_time_ms();
-            _stream_count = 0U; // A new session must explicitly subscribe.
+            if (port==PORT_USB) services->motor->sweep.map_blocks=0;
+            if (services->param->writer == port) services->param->pending = false;
+            if (!len || data[0]) {
+                _host_port = port;
+                _host_connected = true;
+                _last_host_ping_ms = bsp_time_ms();
+                _stream_count = 0U;
+            } else {
+                if (_host_port == port) _host_connected = false;
+                if (_stream_port == port) _stream_count = 0U;
+            }
             uint32_t fw_version = VERSION_ENCODE(
                 FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH);
             uint32_t hw_version_min = VERSION_ENCODE(
@@ -525,12 +610,15 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             break;
         }
 
-        case CMD_HEARTBEAT:
-            _last_host_ping_ms = bsp_time_ms();
-            if (_cal_pending && port == _cal_port)
-                _cal_last_ping_ms = _last_host_ping_ms;
+        case CMD_HEARTBEAT: {
+            uint32_t now = bsp_time_ms();
+            if (_host_port == port) _last_host_ping_ms = now;
+            if (_cal_pending && port == _cal_port && now - _cal_last_ping_ms < RL_FEEDBACK_TIMEOUT_MS)
+                _cal_last_ping_ms = now;
+            control_heartbeat(&control, port, now);
             _heartbeat_send(services, port, len == 1U ? data[0] : 0U);
             break;
+        }
 
         case CMD_DATA_STREAM_SET: {
             const bool extended = len >= 2U && len == data[0] + 2U;
@@ -573,7 +661,7 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             response[0] = data[0];
             {
                 uint8_t n = 0U;
-                param_get(services->param, (eParameter) data[0], &response[1], &n);
+                param_get(services->param, port, (eParameter) data[0], &response[1], &n);
                 (void) comm_send_frame(services->comm, port, cmd_id, response, (uint8_t) (n + 1U));
             }
             break;
@@ -581,7 +669,13 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
         case CMD_PARAM_WRITE:
             // payload 0xFF：在空闲状态应用电机控制与保护参数
             if (len == 1U && data[0] == 0xFFU) {
-                _reply(services, port, cmd_id, app_main_config());
+                eApplyResult result = app_main_config(port);
+                if (result == APPLY_OK) {
+                    _reply(services, port, cmd_id, true);
+                } else {
+                    uint8_t failure[] = {FB_FAILURE, (uint8_t)result};
+                    (void)comm_send_frame(services->comm, port, cmd_id, failure, sizeof failure);
+                }
                 break;
             }
             {
@@ -615,8 +709,8 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
                     break;
                 }
             }
-            param_set(services->param, (eParameter) data[0], &data[1]);
-            _reply(services, port, cmd_id, true);
+            bool staged = param_set(services->param, port, (eParameter)data[0], &data[1]);
+            _reply(services, port, cmd_id, staged);
             break;
 
         case CMD_PARAM_SAVE:
@@ -646,6 +740,8 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             break;
 
         case CMD_SYSTEM_RESET:
+            control.active = false;
+            motor_stop(services->motor);
             system_reset();
             break;
 
@@ -704,7 +800,7 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
 #endif
             // A separate tagged USB request leaves the original four-byte RL command intact.
             const bool precise = cmd_id == CMD_RL_TUNNING && port == PORT_USB &&
-                                 len == 5U && data[0] == 0xA1U;
+                                 len == 5U && data[0] == 0xA2U; // free shaft only
             const float current = precise ? payload_f32(data+1) : len == 4U ? payload_f32(data) : 0.0f;
             tMotorRlLimits limits = {
                 .min_voltage = services->gate->min_voltage,
@@ -730,8 +826,8 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             break;
         }
         case CMD_OBS_TUNNING: {
-            eCalibrationResult result = len == 8U ?
-                em_cal_start(services->enc, payload_f32(data), payload_f32(data + 4U)) : CAL_INVALID_REQUEST;
+            eCalibrationResult result = len == 4U ?
+                em_cal_start(services->enc, payload_f32(data)) : CAL_INVALID_REQUEST;
             if (result == CAL_OK)
                 calibration_started(port, cmd_id);
             else
@@ -743,21 +839,21 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             if (len >= 2U && data[0] == 0xB6U && port == PORT_USB) {
                 eCalibrationResult result = CAL_OK;
                 if (data[1] == 6U && len == 2U)
-                    result = app_psif_begin(false, 1, false, true);
+                    result = psif_begin(false, 1, false, true);
 #if XDR_PSIF_BENCH
                 else if (data[1] == 1U && len == 2U)
-                    result = app_psif_begin(true, 0, false, false);
+                    result = psif_begin(true, 0, false, false);
                 else if (data[1] == 2U && len == 3U)
-                    result = app_psif_begin(false, data[2] == 255U ? -1 : (int)data[2], false, false);
+                    result = psif_begin(false, data[2] == 255U ? -1 : (int)data[2], false, false);
                 else if (data[1] == 5U && len == 2U)
-                    result = app_psif_begin(false, 1, true, false);
+                    result = psif_begin(false, 1, true, false);
 #endif
                 else if (data[1] == 3U && len == 2U)
-                    app_psif_stop();
+                    psif_stop();
                 else if (data[1] != 0U || len != 2U)
                     result = CAL_INVALID_REQUEST;
-                tAppPsifStatus status;
-                app_psif_status(&status);
+                tPsifStatus status;
+                psif_status(&status);
                 uint8_t payload[48] = {
                     result == CAL_OK ? FB_EXECUTE : FB_FAILURE, 0xB6U,
                     (uint8_t)result, status.mode, status.state, status.stage, status.windows
@@ -819,7 +915,7 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
                 result = CAL_UNSUPPORTED;
             else if (!((len == 1U && data[0] == 1U) || (len == 13U && data[0] == 2U)))
                 result = CAL_INVALID_REQUEST;
-            else if (services->gate->enable)
+            else if (services->gate->enable || services->param->pending)
                 result = CAL_BUSY;
             else if (services->gate->fault != FAULT_NONE)
                 result = CAL_NOT_READY;
@@ -833,16 +929,28 @@ static void _process_command(const tAppCmdServices *services, ePort port, uint8_
             break;
         }
         case CMD_MECH_TUNNING:
-            if (len != 9U || port != PORT_USB || (data[8] != 1U && data[8] != 2U))
+            if (port != PORT_USB || !((len == 9U && ((data[8] >= 1U && data[8] <= 19U) || data[8]==27U || data[8]==28U)) ||
+                                      (len == 29U && ((data[8] >= 20U && data[8] <= 24U) ||
+                                                      (data[8] >= 29U && data[8] <= 33U))) ||
+                                      (len == 13U && data[8] >= 25U && data[8] <= 26U)))
                 _calibration_reply(services, port, cmd_id, CAL_INVALID_REQUEST);
             else if (!_host_connected || _host_port != PORT_USB ||
                      bsp_time_ms() - _last_host_ping_ms >= RL_FEEDBACK_TIMEOUT_MS ||
                      _stream_port != PORT_USB || !_stream_timed || _stream_count != 3U ||
                      _stream_ids[0] != DATA_VELOCITY || _stream_ids[1] != DATA_CURRENT_Q ||
-                     _stream_ids[2] != (data[8] == 2U ? DATA_THETA_MECH : DATA_CURRENT_D) ||
+                     (_stream_ids[2] != DATA_CURRENT_D &&
+                      !(data[8] >= 2U && _stream_ids[2] == DATA_THETA_MECH)) || services->param->pending ||
                      services->gate->enable || services->gate->fault != FAULT_NONE ||
                      !em_feedback_ready(services->enc) ||
-                     !motor_sweep_start(services->motor, payload_f32(data), payload_f32(data + 4), data[8] == 2U))
+                     (len != 9U ?
+                      (_stream_ids[2] != DATA_THETA_MECH ||
+                       !motor_crawl_start(services->motor,payload_f32(data),payload_f32(data+4),
+                                          data[8]>=29 ? 28-data[8] : data[8]-(len==13U ? 24 : 19),
+                                          data+9,len-9U)) :
+                      !motor_sweep_start(services->motor, payload_f32(data), payload_f32(data + 4),
+                         data[8]>=27U ? (int)data[8]-16 :
+                         data[8] == 10U || data[8] == 11U ? (int)data[8] - 5 :
+                         (data[8] & 1U ? -1 : 1) * (int)(data[8]/2U + (data[8] >= 12U)))))
                 _calibration_reply(services, port, cmd_id, CAL_NOT_READY);
             else
                 calibration_started(port, cmd_id);
@@ -863,15 +971,23 @@ static void app_cmd_dispatch(const void *context, ePort port, uint8_t cmd_id,
     bool target = cmd_id == CMD_OPENLOOP_CTRL || cmd_id == CMD_CUR_TAU_CTRL ||
                   cmd_id == CMD_PID_VEL_CTRL || cmd_id == CMD_PID_POS_CTRL ||
                   cmd_id == CMD_MIT_CTRL;
-    if (target || cmd_id == CMD_CTRL_CONFIG) {
-        check_can_timeout(services);
-        // Only the enabling transport may supply CAN targets. Queries never renew.
-        if ((target && can_control != (port == PORT_CAN)) ||
-            (port == PORT_CAN &&
-             bsp_time_ms() - services->comm->can_received_ms >= COMM_CAN_TIMEOUT_MS)) {
-            _reply(services, port, cmd_id, false);
-            return;
-        }
+    if ((cmd_id == CMD_SYSTEM_RESET && len) ||
+        (cmd_id == CMD_CONNECT && (len > 1U || (len && data[0] > 1U))) ||
+        (cmd_id == CMD_HEARTBEAT && (len > 1U || (len && data[0] > 2U)))) {
+        _reply(services, port, cmd_id, false);
+        return;
+    }
+    check_control_timeout(services);
+    if (cmd_id == CMD_CONNECT && control_owns(&control, port)) {
+        // Neither a disconnect nor a fresh handshake inherits the last target.
+        control.active = false;
+        motor_stop(services->motor);
+    }
+    if ((target && !control_owns(&control, port)) ||
+        ((target || cmd_id == CMD_CTRL_CONFIG) && port == PORT_CAN &&
+         bsp_time_ms() - services->comm->can_received_ms >= COMM_CAN_TIMEOUT_MS)) {
+        _reply(services, port, cmd_id, false);
+        return;
     }
     if (cmd_id == CMD_CAN_STATUS) {
         if (port != PORT_CAN || len != 0U) {
@@ -883,7 +999,7 @@ static void app_cmd_dispatch(const void *context, ePort port, uint8_t cmd_id,
     }
     if (port == PORT_CAN) {
         // Zero-length commands must never interpret a legacy payload as a reset.
-        if (((cmd_id == CMD_SYSTEM_RESET || cmd_id == CMD_SET_ZERO_POS ||
+        if (((cmd_id == CMD_SET_ZERO_POS ||
               cmd_id == CMD_CORE_NRST || cmd_id == CMD_DISABLE) && len != 0U) ||
             ((cmd_id == CMD_PARAM_READ || cmd_id == CMD_DATA_ASK) && len != 1U)) {
             _reply(services, port, cmd_id, false);
@@ -891,11 +1007,13 @@ static void app_cmd_dispatch(const void *context, ePort port, uint8_t cmd_id,
         }
     }
 #if XDR_PSIF_LIVE
-    if (app_psif_busy()) {
-        if (cmd_id == CMD_DISABLE || cmd_id == CMD_SYSTEM_RESET)
-            app_psif_stop();
+    if (psif_busy()) {
+        if (cmd_id == CMD_DISABLE || cmd_id == CMD_SYSTEM_RESET ||
+            (cmd_id == CMD_CONNECT && port == PORT_USB))
+            psif_stop();
         else if (cmd_id != CMD_HEARTBEAT && cmd_id != CMD_DATA_ASK &&
-                 !(cmd_id == CMD_PSIF_TUNNING && port == PORT_USB && len >= 2U && data[0] == 0xB6U)) {
+                 !(cmd_id == CMD_PSIF_TUNNING && port == PORT_USB && len == 2U &&
+                   data[0] == 0xB6U && (data[1] == 0U || data[1] == 3U))) {
             _reply(services, port, cmd_id, false);
             return;
         }
@@ -913,7 +1031,7 @@ static void app_cmd_dispatch(const void *context, ePort port, uint8_t cmd_id,
             calibration_abort(services, CAL_ABORTED);
             break;
         case CMD_CONNECT:
-            if (_cal_cmd == CMD_MECH_TUNNING || (port == _cal_port && len && data[0] == 0U))
+            if (_cal_cmd == CMD_MECH_TUNNING || (port == _cal_port))
                 calibration_abort(services, CAL_ABORTED);
             break;
         case CMD_DATA_STREAM_SET:
@@ -929,9 +1047,12 @@ static void app_cmd_dispatch(const void *context, ePort port, uint8_t cmd_id,
             return;
         }
     }
-    // All transports share release and fault acknowledgement.
+    // Do not let an old staged snapshot overwrite a later calibration.
+    if (cmd_id == CMD_DISABLE || cmd_id == CMD_RL_TUNNING ||
+        cmd_id == CMD_OBS_TUNNING || cmd_id == CMD_PSIF_TUNNING)
+        services->param->pending = false;
     if (cmd_id == CMD_DISABLE) {
-        can_control = false;
+        control.active = false;
         motor_stop(services->motor);
         _reply(services, port, cmd_id, true);
         return;
@@ -950,12 +1071,12 @@ static void app_cmd_dispatch(const void *context, ePort port, uint8_t cmd_id,
 
 void app_cmd_loop_task(const tAppCmdServices *services) {
     bus_poll(&services->comm->can);
-    if (comm_bus_has_error(services->comm) || (services->comm->can.recovering && can_control)) {
-        can_control = false;
+    if (comm_bus_has_error(services->comm) || (services->comm->can.recovering && control_owns(&control, PORT_CAN))) {
+        control.active = false;
         gd_trip(services->gate, FAULT_BUSCOM_RUN);
     }
 
-    check_can_timeout(services);
+    check_control_timeout(services);
     comm_loop_task(services->comm, app_cmd_dispatch, services);
 
     if (_cal_pending) {
@@ -1004,7 +1125,7 @@ void app_cmd_loop_task(const tAppCmdServices *services) {
     }
 
     const uint32_t tick_ms = bsp_time_ms();
-    if (_host_connected && tick_ms - _last_host_ping_ms > 1000U) {
+    if (_host_connected && tick_ms - _last_host_ping_ms >= COMM_HOST_TIMEOUT_MS) {
         _host_connected = false;
         _stream_count = 0U;
     }
@@ -1020,9 +1141,14 @@ void app_cmd_loop_task(const tAppCmdServices *services) {
     if (!_stream_count)
         return;
     if (_stream_fast) {
-        if (stream_pair_due(&_pair, DWT->CYCCNT, &_stream_seq)) {
+        // Retry a torn snapshot before dispatching more foreground work.
+        for (unsigned attempt = 0; attempt < 2U; ++attempt) {
+            if (!stream_pair_due(&_pair, DWT->CYCCNT, &_stream_seq))
+                break;
             _last_stream_ms = tick_ms;
             _data_stream_send(services, _stream_port);
+            if (!_pair.retry)
+                break;
         }
         return;
     }

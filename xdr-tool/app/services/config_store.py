@@ -11,7 +11,8 @@ import tempfile
 from pathlib import PureWindowsPath
 from pathlib import Path
 
-from protocol import PARAMETERS
+from protocol import PARAMETERS, Pidx, eEncList
+from app.ripple import MAP_FIELDS
 
 
 class ConfigStore:
@@ -69,6 +70,26 @@ class ConfigStore:
             for key in ("PARAM_DCLKP", "PARAM_DCLKI", "PARAM_QCLKP", "PARAM_QCLKI"):
                 if key in params:
                     params[key] = 0.0
+        # Match the firmware's schema 6/7 migration. A previous motor's
+        # calibration must not fill missing fields of a SinCos preset.
+        if int(str(params.get("PARAM_ROTOR_ENC", 0)).strip()) == eEncList.ENC_SINCOS:
+            for key in (Pidx.PARAM_SINCOS_CROSS, Pidx.PARAM_SINCOS_RATIO):
+                field = PARAMETERS[key]
+                params.setdefault(field.id_name, field.default)
+        if "PARAM_MOTOR_RS" in params or "PARAM_MOTOR_POLEPAIRS" in params:
+            for key in ("PARAM_MOTOR_RU", "PARAM_MOTOR_RV", "PARAM_MOTOR_RW"):
+                params.setdefault(key, 0.)
+            params.setdefault("PARAM_PHASE_R_ENABLE", False)
+        if "PARAM_MOTOR_RS" in params or "PARAM_MOTOR_POLEPAIRS" in params:
+            for key in ("ENABLE","RATIO","FULL_SPEED","EXIT_SPEED"):
+                field=PARAMETERS[getattr(Pidx,"PARAM_BOOST_"+key)]
+                params.setdefault(field.id_name,field.default)
+            for key in MAP_FIELDS:
+                field = PARAMETERS[key]
+                params.setdefault(field.id_name, field.default)
+            for key in ("ENABLE", "START", "END", "RATIO"):
+                field = PARAMETERS[getattr(Pidx, "PARAM_VSCHED_" + key)]
+                params.setdefault(field.id_name, field.default)
         if any(key.startswith("PARAM_FW") for key in params):
             params.setdefault("PARAM_FW_ENABLE", False)
         return params

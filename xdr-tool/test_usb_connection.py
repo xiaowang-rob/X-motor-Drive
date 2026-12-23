@@ -33,11 +33,13 @@ def load_service():
     namespace["_CRC_TABLE"] = bytes(map(namespace["_crc_entry"], range(256)))
     service = namespace['SerialService']()
     service._session = 0
+    service._calibration_link = None
     service._busy = service._closing = False
     service._transition = lambda action, *args: action(*args)
     service._decoder = service._pending_decoder = None
     service._last_heartbeat = time.monotonic()
     service._ready = True
+    service.release_on_close = False
     service._incoming = Mock()
     service._incoming.emit.side_effect = service._deliver
     for name in ('connected', 'disconnected', 'frame_received', 'error', 'log', '_transport_failed', 'heartbeat_timer'):
@@ -72,6 +74,14 @@ class UsbConnectionTests(unittest.TestCase):
         # 不启动后台循环，分别以确定性输入测试真实循环方法。
         with patch.object(threading, 'Thread'):
             self.assertTrue(self.service.connect_to(self.entry))
+
+    def test_speed_test_disconnect_releases_first(self):
+        self.connect()
+        self.service.release_on_close = True
+        self.service.disconnect()
+        self.assertEqual([c.args[0] for c in self.transport.write.call_args_list], [
+            build_usb_packet(CmdId.CMD_DISABLE, b""), build_usb_packet(CmdId.CMD_CONNECT, b"\x00")])
+        self.assertFalse(self.service.release_on_close)
 
     def test_usb_connect_without_pyserial_sends_connect_and_cleans_on_disconnect(self):
         self.service._send_queue.put((99, b'old'))

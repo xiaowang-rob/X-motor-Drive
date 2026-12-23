@@ -1,15 +1,18 @@
 """参数配置中心：协议驱动的参数卡片与固定校准栏。"""
 
+from math import pi
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QStackedWidget
-from qfluentwidgets import CaptionLabel, FluentIcon as FIF, HorizontalSeparator, PushButton, StrongBodyLabel
+from PyQt5.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QStackedWidget, QButtonGroup
+from qfluentwidgets import ComboBox, CaptionLabel, FluentIcon as FIF, HorizontalSeparator, PushButton, StrongBodyLabel
 from qfluentwidgets.components.navigation import SegmentedWidget
 
 from protocol import CmdId, PARAMETERS, Pidx
+from app.monitor_page import CanMonitor
+from app.ripple import MAP_FIELDS
+from app.terminal_page import TerminalPage
 from app.calibration_card import CalibrationCard, CalibrationSpec
 from app.ui_components import (
-    TabbedPage,
-    PlainCard,
+    ContentPage,
     ScrollCard,
     SurfaceCard,
     CompactComboBox,
@@ -20,6 +23,21 @@ from app.ui_components import (
 # 参数页面分组：字段顺序、页面名称都在这里配置。
 # 字段本身的名称/单位/默认值/选项/类型由 protocol 包提供。
 # ============================================================
+PHASE_R = (Pidx.PARAM_MOTOR_RU, Pidx.PARAM_MOTOR_RV, Pidx.PARAM_MOTOR_RW)
+PHASE_FIELDS = (*PHASE_R, Pidx.PARAM_PHASE_R_ENABLE, Pidx.PARAM_MOTOR_RS)
+
+
+def phase_report(values):
+    spread = (max(values) - min(values)) / (sum(values) / 3)
+    if spread > .100001:
+        grade = "严重不平衡，请检查绕组、接线和驱动"
+    elif spread > .030001:
+        grade = "存在偏差，建议补偿，也可关闭运行"
+    else:
+        grade = "正常"
+    return f"不平衡度 {spread:.2%} · {grade}"
+
+
 MOTOR_PARAMS = (
     Pidx.PARAM_MOTOR_TYPE,
     Pidx.PARAM_MOTOR_POLEPAIRS,
@@ -27,6 +45,8 @@ MOTOR_PARAMS = (
     Pidx.PARAM_MOTOR_MAX_CURRENT,
     Pidx.PARAM_MOTOR_RATED_CURRENT,
     Pidx.PARAM_MOTOR_RS,
+    *PHASE_R,
+    Pidx.PARAM_PHASE_R_ENABLE,
     Pidx.PARAM_MOTOR_LD,
     Pidx.PARAM_MOTOR_LQ,
     Pidx.PARAM_MOTOR_PSIF,
@@ -68,6 +88,8 @@ OBSERVER_PAGES = (
             Pidx.PARAM_COS_AMP,
             Pidx.PARAM_SIN_OFFSET,
             Pidx.PARAM_COS_OFFSET,
+            Pidx.PARAM_SINCOS_CROSS,
+            Pidx.PARAM_SINCOS_RATIO,
             Pidx.PARAM_SINCOS_FL,
         ),
     ),
@@ -80,8 +102,14 @@ CONTROLLER_PAGES = (
         (
             Pidx.PARAM_VLKP,
             Pidx.PARAM_VLKI,
+            Pidx.PARAM_VSCHED_ENABLE,
+            Pidx.PARAM_VSCHED_START,
+            Pidx.PARAM_VSCHED_END,
+            Pidx.PARAM_VSCHED_RATIO,
             Pidx.PARAM_VELOCITY_LIMIT,
             Pidx.PARAM_POS_PIDMODE,
+            Pidx.PARAM_ACCELERATION_LIMIT,
+            Pidx.PARAM_DECELERATION_LIMIT,
             Pidx.PARAM_PLKP,
             Pidx.PARAM_PLKI,
             Pidx.PARAM_PLKD,
@@ -101,17 +129,18 @@ CONTROLLER_PAGES = (
             Pidx.PARAM_MIT_TMAX,
         ),
     ),
+    ("低速补偿", MAP_FIELDS),
 )
 
-MOTION_SECTIONS = (
-    ("速度处理", (Pidx.PARAM_ACCELERATION_LIMIT, Pidx.PARAM_DECELERATION_LIMIT)),
-    ("弱磁控制", (
-        Pidx.PARAM_FW_ENABLE,
-        Pidx.PARAM_FW_DUTY_THRESHOLD,
-        Pidx.PARAM_FWLKP,
-        Pidx.PARAM_FWLKI,
-        Pidx.PARAM_FW_CURRENT_RATIO,
-    )),
+BOOST_PARAMS = (Pidx.PARAM_BOOST_ENABLE, Pidx.PARAM_BOOST_RATIO,
+                Pidx.PARAM_BOOST_FULL_SPEED, Pidx.PARAM_BOOST_EXIT_SPEED)
+
+FIELD_WEAKENING_PARAMS = (
+    Pidx.PARAM_FW_ENABLE,
+    Pidx.PARAM_FW_DUTY_THRESHOLD,
+    Pidx.PARAM_FWLKP,
+    Pidx.PARAM_FWLKI,
+    Pidx.PARAM_FW_CURRENT_RATIO,
 )
 
 COMMUNICATION_PARAMS = (
@@ -138,8 +167,8 @@ CALIBRATIONS = {
         ),
         help_text=(
             "-------RL 校准-------\n"
-            "测量 Rs 和 L0，两项均合格后应用电机参数和电流环增益。\n20 kHz、3～5 A 且预估激励电压足够时采用阶梯测阻，其余情况采用频域测阻。\n电流输入为相电流上限，请在电机与驱动器允许范围内设置。\n"
-            "请先固定转子。完成后核对读回的参数，再保存到设备。"
+            "测量 Rs 和 L0，两项均合格后应用电机参数和电流环增益。\n20 kHz、3～5 A 且预估激励电压足够时采用阶梯测阻，其余情况采用频域测阻。\n校准电流限制激励输出，不能超过电机额定电流。过流保护按电机最大电流与驱动器上限中的较小值执行。\n"
+            "基础 RL 测量时请先固定转子。完成后核对读回的参数，再保存到设备。"
         ),
     ),
     "observer": CalibrationSpec(
@@ -147,11 +176,10 @@ CALIBRATIONS = {
         with_inputs=True,
         actions=((CmdId.CMD_OBS_TUNNING, "观测器校准"),),
         help_text=(
-            "SPI 编码器校准时，电机将正反各转约一圈。请确保空载且转轴可自由旋转。\n"
-            "校准电流（A）为相电流上限，不能超过电机额定电流或驱动器允许电流。\n"
-            "校准速度（rad/s）为机械转速上限。\n"
-            "在允许范围内，适当提高校准电流、降低扫描速度通常有助于减小跟随误差，"
-            "提高校准精度。速度越低，校准耗时越长。\n"
+            "请确保空载且转轴可自由旋转。SPI 校准正反各转约一圈。\n"
+            "SIN/COS 校准先开环旋转拟合波形，再正反扫描方向和零偏。请先核对转子极对数。\n"
+            "固件 0.3.27 起使用已配置的 d/q 轴电流环，请先完成 RL 校准或配置电流环增益。\n校准电流（A）为 d 轴励磁目标，不能超过额定电流。过流保护与正常运行一致。\n"
+            "0.3.9 起由固件以 10 rad/s 电角速度扫描，只需填写校准电流。\n"
             "其他观测器暂不支持校准。"
         ),
     ),
@@ -216,26 +244,25 @@ def section_page(*cards):
     return page
 
 
-class ConfigPage(TabbedPage):
+class ConfigPage(ContentPage):
     def __init__(self):
         super().__init__("config_page")
-        self.main_layout.removeWidget(self.pivot)
-        self.main_layout.removeWidget(self.stack)
-        body = QHBoxLayout()
-        body.setSpacing(16)
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(12)
-        left_layout.addWidget(self.pivot)
-        left_layout.addWidget(self.stack, 1)
-        body.addWidget(left, 1)
+        self._adaptive_psif = False
+        self._shaft_psif = False
+        self.stack = QStackedWidget()
+        self.tabs = {}
+        self.page_buttons = {}
+        self.navigation = QButtonGroup(self)
+        self.body_scroll, viewport = self.add_scroll("config_body")
+        viewport.setAlignment(Qt.Alignment())
+        viewport.addWidget(self.stack, 1)
+        self.main_layout.addWidget(self.body_scroll, 1)
 
         self.action_panel = SurfaceCard()
         self.action_panel.setFixedWidth(60)
         actions = QVBoxLayout(self.action_panel)
-        actions.setContentsMargins(12, 12, 12, 12)
-        actions.setSpacing(8)
+        actions.setContentsMargins(12, 7, 12, 12)
+        actions.setSpacing(4)
         self.config_file = CompactComboBox()
         self.config_file.addItem("默认配置")
         self.config_file.setAccessibleName("配置文件")
@@ -261,20 +288,28 @@ class ConfigPage(TabbedPage):
             button = icon_action(icon, text)
             actions.addWidget(button)
             self.action_buttons.append(button)
-        actions.addStretch()
-        body.addWidget(self.action_panel)
-        # 状态栏展开后保留配置页，空间不足时整组操作按钮仍可滚动访问。
-        self.body_scroll, viewport = self.add_scroll("config_body")
-        viewport.setAlignment(Qt.Alignment())
-        viewport.addLayout(body, 1)
-        self.main_layout.addWidget(self.body_scroll, 1)
-
+        actions.addWidget(HorizontalSeparator())
+        self.rail, rail_layout = self.add_scroll("actions")
+        self.rail.setFixedWidth(64)
+        rail_layout.addWidget(self.action_panel)
         self._build_motor()
         self._build_observer()
         self._build_controller()
         self._build_communication()
         self._build_protection()
+        self._build_calibration()
+        self.terminal_page = TerminalPage()
+        self.terminal_page.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.add_tab("log", "日志", FIF.COMMAND_PROMPT, self.terminal_page)
+        self.stack.currentChanged.connect(self._sync_navigation)
+        self._sync_navigation(self.stack.currentIndex())
+        actions.addStretch()
         self.bind_parameters()
+        for key in PHASE_FIELDS:
+            self.parameters[key].value_changed.connect(self._update_phase_status)
+        self._update_phase_status()
+        self.parameters[Pidx.PARAM_MOTOR_POLEPAIRS].value_changed.connect(self._update_psif_speed)
+        self._update_psif_speed()
         for button, action in zip(
             self.action_buttons,
             (
@@ -287,9 +322,86 @@ class ConfigPage(TabbedPage):
                 "restore_defaults",
             ),
         ):
+            if action == "write_parameters":
+                self.write_all_button = button
             self.bind_action(button, action, lambda: self.config_file.currentText())
         for card in self.findChildren(CalibrationCard):
             card.action_requested.connect(self.action_requested)
+
+    def _sync_navigation(self, index):
+        self.navigation.button(index).setChecked(True)
+
+    def add_tab(self, route, title, icon, page=None):
+        if page is None:
+            page = QWidget()
+            page.setObjectName(route)
+            QVBoxLayout(page).setContentsMargins(0, 0, 0, 0)
+        self.tabs[route] = page
+        index = self.stack.addWidget(page)
+        button = icon_action(icon, title)
+        button.setCheckable(True)
+        self.navigation.addButton(button, index)
+        self.action_panel.layout().addWidget(button)
+        self.page_buttons[route] = button
+        button.clicked.connect(lambda: self.stack.setCurrentWidget(page))
+        return page.layout()
+
+    def _update_phase_status(self, *_):
+        try:
+            values = [self.get_parameter(key) for key in PHASE_R]
+            mean = sum(values) / 3
+            enabled = self.get_parameter(Pidx.PARAM_PHASE_R_ENABLE)
+            if not any(values):
+                text = "尚无三相数据，请执行精确 RL 校准 · 补偿未生效"
+            elif min(values) <= 0:
+                text = "三相电阻必须均为正值 · 补偿未生效"
+            else:
+                text = phase_report(values)
+                if max(values)-min(values) > .100001*mean:
+                    text += " · 补偿不可用"
+                elif abs(mean-self.get_parameter(Pidx.PARAM_MOTOR_RS)) > .001*mean:
+                    text += " · 均值与 Rs 不符，补偿不可用"
+                else:
+                    text += " · 补偿" + ("开启" if enabled else "关闭")
+        except (ValueError, TypeError, OverflowError):
+            text = "请核对三相电阻和 Rs"
+        self.phase_status.setText("页面参数 · " + text)
+
+    def set_parameter(self, param_id, value):
+        super().set_parameter(param_id, value)
+        if param_id in PHASE_FIELDS:
+            self._update_phase_status()
+
+    def set_protocol_parameter(self, protocol_id, value):
+        updated = super().set_protocol_parameter(protocol_id, value)
+        if protocol_id in PHASE_FIELDS:
+            self._update_phase_status()
+        if protocol_id == Pidx.PARAM_MOTOR_POLEPAIRS:
+            self._update_psif_speed()
+        return updated
+
+    def set_adaptive_psif(self, enabled, shaft=False):
+        self._adaptive_psif = enabled
+        self._shaft_psif = shaft
+        self._update_psif_speed()
+
+    def _update_psif_speed(self, *_):
+        try:
+            poles = self.parameters[Pidx.PARAM_MOTOR_POLEPAIRS].value()
+            if not poles or poles <= 0:
+                raise ValueError
+            effective = poles if self._shaft_psif else max(7, poles)
+            maximum = min(315, 200 * effective / 7) if self._adaptive_psif else 315
+            rpm = maximum / poles * 30 / pi
+            text = f"按页面极对数估算，转子最高目标约 {rpm:.0f} rpm。校准不受控制页速度限幅约束。"
+        except (ValueError, TypeError):
+            text = "自动扫速 · 请先读取转子极对数"
+        self.psif_speed.setText(text)
+
+    def set_write_busy(self, busy):
+        self.write_all_button.setEnabled(not busy)
+        for parameter in self.parameters.values():
+            parameter.write_button.setEnabled(not busy)
 
     def set_config_files(self, names, current=None):
         self.config_file.clear()
@@ -298,36 +410,73 @@ class ConfigPage(TabbedPage):
             self.config_file.setCurrentText(current)
 
     def _build_motor(self):
-        layout = self.add_tab("motor", "电机")
+        layout = self.add_tab("motor", "电机配置", FIF.SETTING)
         self.motor_scroll = ScrollCard("电机参数")
-        self.motor_scroll.add_protocol_fields(*MOTOR_PARAMS)
+        split = MOTOR_PARAMS.index(Pidx.PARAM_PHASE_R_ENABLE)+1
+        self.motor_scroll.add_protocol_fields(*MOTOR_PARAMS[:split])
+        self.phase_status = CaptionLabel()
+        self.phase_status.setWordWrap(True)
+        self.motor_scroll.content.addWidget(self.phase_status)
+        self.motor_scroll.add_protocol_fields(*MOTOR_PARAMS[split:])
+        content = self.motor_scroll.content
+        content.addWidget(HorizontalSeparator())
+        self.motor_scroll.add_protocol_fields(*FIELD_WEAKENING_PARAMS)
+        content.addWidget(HorizontalSeparator())
+        self.motor_scroll.add_protocol_fields(*BOOST_PARAMS)
+        tip = CaptionLabel("仅速度模式与低速验证使用。非零速度指令下逐渐加入正 Id，"
+                           "全增磁速度至退出速度之间线性减小。比例 0.1 表示 10%，最大 0.5 A。"
+                           "零速指令下逐渐退出，弱磁优先。")
+        tip.setWordWrap(True)
+        content.addWidget(tip)
         layout.addWidget(self.motor_scroll, 1)
+
+    def _build_calibration(self):
         motor, observer = CALIBRATIONS["motor"], CALIBRATIONS["observer"]
         self.motor_calibration = CalibrationCard(CalibrationSpec(
-            scope="电机校准", with_inputs=True,
+            scope="校准", with_inputs=True,
             actions=(motor.actions[0], *observer.actions, motor.actions[1],
                      ("psif_start", "PSIF校准"), ("controller", "控制器校准")),
             help_text=motor.help_text + "\n\n观测器校准\n" + observer.help_text +
-                      "\n\n精确RL校准（USB）\n先完成基础 RL 和观测器校准，再固定转子。"
-                      "使用 3～5 A 范围内且不超过额定值的校准电流，要求 20 kHz 和有效的编码器反馈。"
-                      "分三个方向测阻，双频测量电感。轴向不可信时保留等效电感 L0。"
-                      "未接编码器时跳过精确 RL。核对 RAM 参数后手动保存。\n\n" + "支持 14 极对、SPI 编码器、额定电流至少 2 A 的电机。先完成编码器与 RL 校准。"
-                      "请固定外壳，保持转子空载、轴端净空。正转目标最高约 215 rpm，期间保持 USB 连接。"
-                      "成功后磁链立即应用到 RAM，核对后手动保存。",
+                      "\n\n精确RL校准（USB）\n先完成基础 RL 和观测器校准。固定电机外壳，保持转子空载、可自由转动，轴端留空。"
+                      "校准电流为激励上限，不能超过电机额定电流与驱动限值。要求 20 kHz 和有效的编码器反馈。"
+                      "转子将自动定位到三个方向，稳定后测阻，再分别沿 d、q 轴双频测量电感。轴向不可信时保留等效电感 L0。"
+                      "不平衡度为三相极差除以均值。≤3% 正常，超过 3% 至 10% 建议补偿，超过 10% 拒绝应用并检查接线、绕组和驱动。"
+                      "电机参数页可独立开关补偿，写入后生效。基础 RL 会清空三相数据，保留开关选择。"
+                      "未接编码器时跳过精确 RL。核对 RAM 参数后手动保存。\n\n" + "\n\nPSIF 磁链校准（USB）\n" +
+                      "0.3.8 起支持已标定的 SIN/COS 和 SPI 编码器。请核对转子极对数，先完成编码器及 RL 校准。"
+                      "无需填写转速。0.3.17 起按转子速度和极对数换算四档电角速度，反复振荡时自动降低本次校准的速度 PI 增益。前三档拟合通过后提前结束。"
+                      "请固定外壳，保持转子空载、轴端净空，期间保持 USB 连接。"
+                      "固件 0.3.2 起，成功后同时更新 RAM 中的磁链和转矩常数 Kt（覆盖原值）。核对后手动保存。",
         ))
-        layout.addWidget(self.motor_calibration)
+        self.psif_speed = CaptionLabel()
+        self.motor_calibration.content.addWidget(self.psif_speed)
+        self.main_layout.addWidget(self.motor_calibration)
 
     def _build_observer(self):
-        layout = self.add_tab("observer", "观测器")
+        layout = self.add_tab("observer", "观测器", FIF.VIEW)
         self.observer_nav = SideStack()
         for title, params in OBSERVER_PAGES:
             card = ScrollCard(title)
+            if Pidx.PARAM_ROTOR_ENC in params:
+                card.content.addWidget(CaptionLabel(
+                    "XDr-S 切换转子编码器后需保存并复位。换线前请断电。\n"
+                    "SIN/COS 校准后支持闭环换相，复位后机械位置为相对值。先切换配置再接模拟信号，\n"
+                    "断开模拟信号后再切回 SPI，保存复位后才可恢复默认值。"))
+            if Pidx.PARAM_SIN_AMP in params:
+                tip = CaptionLabel(
+                    "固件 0.3.11 起自动拟合换相倍率，无需手填。请先核对转子极对数，修改后重新校准。\n"
+                    "选择 SIN/COS 并保存复位，重新连接。电机释放后填写校准电流，点击观测器校准。"
+                    "校准会驱动电机旋转。完成后核对幅值、偏移、正交校正系数、方向和零偏，再保存参数。\n"
+                    "0.3.14 起自动估算滤波系数，0 关闭，越大静止时越平滑，运动时自动减弱。原码和信号角保留滤波前数据。\n"
+                    "正交校正系数为 2 表示未标定。手转预览仅用于观测，不会覆盖已保存的校准。")
+                tip.setWordWrap(True)
+                card.content.addWidget(tip)
             card.add_protocol_fields(*params)
             self.observer_nav.add_page(title, page_with(card))
         layout.addWidget(self.observer_nav, 1)
 
     def _build_controller(self):
-        layout = self.add_tab("controller", "控制器")
+        layout = self.add_tab("controller", "控制器", FIF.DEVELOPER_TOOLS)
         self.controller_nav = SideStack()
         for title, params in CONTROLLER_PAGES:
             card = ScrollCard(title)
@@ -341,18 +490,22 @@ class ConfigPage(TabbedPage):
                 button.setAccessibleName(f"取当前位置作为{PARAMETERS[protocol_id].name}")
                 parameter.layout().addWidget(button)
                 self.bind_action(button, "capture_position_limit", {"id": protocol_id})
+            if Pidx.PARAM_VSCHED_ENABLE in params:
+                field = card.parameters[PARAMETERS[Pidx.PARAM_VSCHED_ENABLE].name]
+                tip = CaptionLabel("速度调度按指令绝对值降低 Kp，有效电机模型可限制高速 Ki。切换后请应用设置、重新整定并回读 PI。")
+                tip.setWordWrap(True)
+                card.content.insertWidget(card.content.indexOf(field) + 1, tip)
+            if params == MAP_FIELDS:
+                tip = CaptionLabel("在控制器校准中执行低速补偿辨识。复验通过后系数写入 RAM，默认关闭。"
+                                   "写入开关后，使用保存参数保留设置。每次写入系数会同时写入两组，未用组全部填 0。"
+                                   "两组幅值之和不得超过 200 mA。更换电机或编码器前请清零两组并关闭。")
+                tip.setWordWrap(True)
+                card.content.addWidget(tip)
             self.controller_nav.add_page(title, page_with(card))
-        self.motion_scroll = ScrollCard("运动处理")
-        for index, (title, params) in enumerate(MOTION_SECTIONS):
-            if index:
-                self.motion_scroll.content.addWidget(HorizontalSeparator())
-            self.motion_scroll.content.addWidget(StrongBodyLabel(title))
-            self.motion_scroll.add_protocol_fields(*params)
-        self.controller_nav.add_page("运动处理", page_with(self.motion_scroll))
         layout.addWidget(self.controller_nav, 1)
 
     def _build_communication(self):
-        layout = self.add_tab("communication", "通讯")
+        layout = self.add_tab("communication", "通讯", FIF.CHAT)
         self.can_card = ScrollCard("CAN")
         self.can_card.content.addWidget(CaptionLabel(
             "节点 ID 为 0～15，同一总线不可重复。保存并重启后生效。\n"
@@ -360,12 +513,11 @@ class ConfigPage(TabbedPage):
             "状态反馈模式在接受控制目标后返回位置、速度、Iq 和故障码。"))
         self.can_card.add_protocol_fields(*COMMUNICATION_PARAMS)
         layout.addWidget(self.can_card, 1)
-        self.rs485_card = PlainCard("RS485")
-        self.rs485_card.content.addWidget(CaptionLabel("RS485（预留）"))
-        layout.addWidget(self.rs485_card)
+        self.can_monitor = CanMonitor()
+        layout.addWidget(self.can_monitor, 1)
 
     def _build_protection(self):
-        layout = self.add_tab("protection", "保护")
+        layout = self.add_tab("protection", "保护", FIF.CERTIFICATE)
         self.protection_scroll = ScrollCard("保护")
         self.protection_scroll.add_protocol_fields(*PROTECTION_PAGES)
         layout.addWidget(self.protection_scroll, 1)

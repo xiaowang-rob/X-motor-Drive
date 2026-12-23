@@ -25,9 +25,7 @@ typedef struct {
     uint32_t control_cycles, control_start;
     uint16_t peak_delay, valley_delay, check_count;
     uint8_t switching, down, in_control, slot;
-#if XDR_IQ_STEP
     uint8_t phase;
-#endif
 } tPwmTiming;
 extern volatile tPwmTiming pwm_timing;
 enum { PWM_STARTUP, PWM_STEADY, PWM_RELEASE };
@@ -37,10 +35,11 @@ typedef struct {
     uint32_t ctrl, peak, valley;
     uint32_t slot[6];
     bool running;
-#if XDR_IQ_STEP
     uint32_t phase_peak[3], phase_count[3];
+#if XDR_IQ_STEP
     uint32_t last_peak, error_peak, error_reason, error_phase, error_enabled;
 #endif
+    uint32_t commit_min; // descending TIM1 counts after compare writes, UINT32_MAX until first commit
 } tPwmMaxima;
 extern volatile tPwmMaxima pwm_maxima;
 void pwm_timing_run(bool running);

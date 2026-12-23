@@ -34,3 +34,73 @@ def analyze_speed(reference, feedback, interval):
         text.append(f"观测超调 {max(0., progress.max()-1)*100:.1f}%")
     text.append("时间按采样间隔估算，基础格式无法检测传输丢点。")
     return "\n".join(text)
+
+
+class SpeedTest:
+    """Advance only on fresh, synchronized speed reference and feedback batches."""
+
+    def __init__(self, targets, limit, now):
+        try:
+            self.start, self.end = map(float, targets)
+            limit = float(limit)
+        except (ValueError, TypeError):
+            raise ValueError("请输入起速和目标速度，单位 rad/s。") from None
+        if not np.isfinite([self.start, self.end, limit]).all() or not (
+                0 < max(abs(self.start), abs(self.end)) <= limit):
+            raise ValueError(f"速度绝对值不能超过速度限幅 {limit:g} rad/s。")
+        if np.float32(self.start) == np.float32(self.end):
+            raise ValueError("请输入两个不同的速度。")
+        self.stage = 0
+        self.deadline = now + 1.5
+        self.last_data = None
+        self.after = 0
+        self.hold = 0
+        self.report = ""
+        self.summary = ""
+
+    def check(self, now):
+        if now >= self.deadline:
+            raise ValueError(("未收到采样数据", "起速未稳定，请检查限幅、负载或速度 PI",
+                              "目标参考未到达，请检查速度限幅和加速度")[self.stage])
+        if self.last_data is not None and now - self.last_data > .35:
+            raise ValueError("示波数据中断")
+
+    def advance(self, now, ref, speed, count, dt):
+        self.check(now)
+        self.last_data = now
+        if ref is None or speed is None or not dt or not np.isfinite(dt) or dt <= 0 or count <= 0 or len(ref) != len(speed) or (
+                not np.isfinite(ref[-count:]).all() or not np.isfinite(speed[-count:]).all()):
+            raise ValueError("速度反馈无效")
+        if self.stage == 0:
+            self.stage = 1
+            self.deadline = now + 5
+            return self.start
+        if self.stage == 1:
+            n = int(np.ceil(200 / dt))
+            self.after += count
+            if self.after < n or len(ref) < n:
+                return
+            baseline = speed[-n:]
+            # A large second step must not make a stalled first step look settled.
+            tolerance = min(.1 * abs(self.end - self.start), max(.1, .1 * abs(self.start)))
+            if self.start:
+                tolerance = min(tolerance, .5 * abs(self.start))
+            if (np.allclose(ref[-n:], self.start, rtol=1e-5, atol=1e-6)
+                    and abs(baseline.mean() - self.start) <= tolerance
+                    and baseline.std() <= tolerance):
+                self.stage = 2
+                self.deadline = now + 5
+                self.after = 0
+                self.before = n
+                return self.end
+            return
+        self.after += count
+        size = self.before + self.after
+        if size > len(ref):
+            raise ValueError("波形缓存已满，请缩小速度变化范围")
+        self.hold = self.hold + count if np.allclose(ref[-count:], self.end, rtol=1e-5, atol=1e-6) else 0
+        if self.hold * dt >= 600:
+            self.report = analyze_speed(ref[-size:], speed[-size:], dt)
+            tail = speed[-int(np.ceil(100 / dt)):]
+            self.summary = (f"目标 {self.end:g} · 末段均速 {tail.mean():.2f} · "
+                            f"误差 {self.end - tail.mean():+.2f} rad/s")

@@ -33,7 +33,7 @@ static inline bool stream_pair_due(tStreamPair *pair, uint32_t now, uint32_t *se
         if (elapsed > pair->period / 2U)
             return false;
         pair->can_retry = false;
-        --*seq; // Retry the same slot once, after the other foreground tasks.
+        --*seq; // Reuse the same sequence for one immediate retry.
         return true;
     }
     pair->retry = false;

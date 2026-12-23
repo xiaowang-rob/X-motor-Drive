@@ -76,11 +76,13 @@ class StatusBar(QWidget):
         content.setContentsMargins(16, 9, 16, 9)
         content.setSpacing(7)
 
-        controls = QHBoxLayout()
+        self.toolbar = QWidget()
+        controls = QHBoxLayout(self.toolbar)
+        controls.setContentsMargins(8, 0, 10, 0)
         controls.setSpacing(8)
         self.com_port = ComboBox()
         self.com_port.addItem("未选择端口")
-        self.com_port.setFixedSize(180, 32)
+        self.com_port.setFixedSize(150, 32)
         self.com_port.setToolTip("选择连接端口")
         self.connect_but = ToolButton(FIF.LINK)
         self.connect_but.setFixedSize(32, 32)
@@ -90,6 +92,11 @@ class StatusBar(QWidget):
         self.connect_but.setEnabled(False)
         controls.addWidget(self.com_port)
         controls.addWidget(self.connect_but)
+        self.system_reset_button = ToolButton(FIF.SYNC)
+        self.system_reset_button.setFixedSize(32, 32)
+        self.system_reset_button.setAccessibleName("系统复位")
+        self.system_reset_button.setToolTip("系统复位")
+        controls.addWidget(self.system_reset_button)
         self._add_separator(controls)
 
         self.fw_version = StrongBodyLabel("—")
@@ -140,21 +147,16 @@ class StatusBar(QWidget):
         self.theme_toggle.clicked.connect(self._toggle_theme)
         self._update_theme_hint()
         controls.addWidget(self.theme_toggle)
-        content.addLayout(controls)
-        content.addWidget(HorizontalSeparator())
-
         status = QHBoxLayout()
         status.setSpacing(8)
         self.indicators = {}
-        for key, title, hint, width in (
-            ("voltage", "VBUS", "母线电压", 70),
-            ("temperature", "TEMP", "设备温度", 70),
-            ("state", "STATE", "电机状态", 66),
+        for key, hint, width in (
+            ("voltage", "母线电压", 70),
+            ("temperature", "设备温度", 70),
+            ("state", "电机状态", 80),
         ):
-            caption = CaptionLabel(title)
-            caption.setToolTip(hint)
-            status.addWidget(caption)
             label = StrongBodyLabel("—")
+            label.setToolTip(hint)
             label.setAccessibleName(hint)
             label.setFixedWidth(width)
             status.addWidget(label)
@@ -162,24 +164,19 @@ class StatusBar(QWidget):
 
         self.motor_output = {}
         for key, title, hint in (("current", "电流", "当前电流"), ("duty", "占空比", "输出占空比")):
-            gauge = QVBoxLayout()
-            gauge.setSpacing(2)
-            readings = QHBoxLayout()
-            readings.setSpacing(5)
-            readings.addWidget(CaptionLabel(title))
+            status.addWidget(CaptionLabel(title))
             value = StrongBodyLabel("—")
             value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             value.setAccessibleName(hint)
             value.setFixedWidth(76)
-            readings.addWidget(value)
-            gauge.addLayout(readings)
             bar = ProgressBar(self.card)
             bar.setFixedHeight(4)
             bar.setRange(0, 1000)
             bar.setValue(0)
             bar.setAccessibleName(hint)
-            gauge.addWidget(bar)
-            status.addLayout(gauge)
+            bar.setMinimumWidth(48)
+            status.addWidget(bar, 1)
+            status.addWidget(value)
             self.motor_output[key] = (value, bar)
 
         self.error = self.warnings = "—"
@@ -187,10 +184,9 @@ class StatusBar(QWidget):
         self.alert.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.alert.setMinimumWidth(110)
         status.addWidget(self.alert, 1)
-        self.system_reset_button = preview_button("系统复位")
         self.reset_button = preview_button("清除错误")
         status.addWidget(self.reset_button)
-        status.addWidget(self.system_reset_button)
+        self.status_row = status
         self.system_reset_button.clicked.connect(
             lambda: self.action_requested.emit("system_reset")
         )
@@ -198,11 +194,10 @@ class StatusBar(QWidget):
             lambda: self.action_requested.emit("core_reset")
         )
         self.control_toggle = ToolButton(FIF.DOWN)
-        self.control_toggle.setFixedSize(32, 32)
+        self.control_toggle.setFixedSize(36, 36)
         self.control_toggle.setCheckable(True)
         self.control_toggle.setAccessibleName("展开控制面板")
         self.control_toggle.setToolTip("展开控制面板")
-        status.addWidget(self.control_toggle)
         content.addLayout(status)
         main.addWidget(self.card)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -210,6 +205,9 @@ class StatusBar(QWidget):
     def attach_controls(self, controls):
         # 裁剪整个控制区，展开时不压缩曲线、滑条和按钮。
         self.controls = controls
+        for button in reversed(controls.action_buttons):
+            button.setEnabled(True)
+            self.status_row.addWidget(button)
         self.reveal = QWidget(self.card)
         self.reveal.setFixedHeight(0)
         self.reveal.hide()

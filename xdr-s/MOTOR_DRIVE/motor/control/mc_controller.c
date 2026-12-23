@@ -1,10 +1,22 @@
 #include "mc_controller.h"
+#include "mc_boost.h"
 #include "bsp_math.h"
+#include <math.h>
 
-void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
-                    const tCmdCfg *cfg) {
-    *c = (tCtrl){.mode = cfg->mode, .imax = p->motor_rated_current,
-                 .q_limit = p->motor_rated_current, .velocity_limit = p->velocity_limit};
+// Remove the common-mode voltage before Park transformation. The existing
+// current PI handles average Rs. Only compensate deviations from that mean.
+void ctrl_phase_voltage(tCtrl *c, const float i[3], float sn, float cs) {
+    float u=c->phase_dr[0]*i[0], v=c->phase_dr[1]*i[1], w=c->phase_dr[2]*i[2];
+    float alpha=(2.f*u-v-w)/3.f, beta=(v-w)*MATH_INSQRT3;
+    c->phase_voltage=(tDq){alpha*cs+beta*sn, beta*cs-alpha*sn};
+}
+
+void ctrl_prepare(tCtrl *c, const tParameter *p, const tMotorTiming *t,
+                  const tCmdCfg *cfg) {
+    mc_clear(c, sizeof *c);
+    c->mode = MOTOR_IDLE;
+    c->imax = c->q_limit = p->motor_rated_current;
+    c->velocity_limit = p->velocity_limit;
     if (cfg->mode == MOTOR_SPEED_MODE && cfg->speed_current_cap > 0.f)
         c->q_limit = c->imax = fminf(c->imax, cfg->speed_current_cap);
 #ifdef XDR_POSITION_ACCEPTANCE
@@ -12,18 +24,45 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
         c->q_limit = c->imax = fminf(c->imax, 2.f);
 #endif
     c->medium_dt = t->dt * t->medium_div;
-    if (cfg->mode == MOTOR_OPENLOOP)
-        return;
-
     c->id = (tPI){.kp = p->dclkp, .ki_dt = p->dclki * t->dt};
     c->iq = (tPI){.kp = p->qclkp, .ki_dt = p->qclki * t->dt};
-    if (p->current_feedforward != CURRENT_FF_OFF) {
+    if (p->phase_r_enable && cfg->mode != MOTOR_OPENLOOP && !cfg->flux_calibration &&
+        p->motor_ru>0 && p->motor_rv>0 && p->motor_rw>0) {
+        float mean=(p->motor_ru+p->motor_rv+p->motor_rw)/3.f;
+        float hi=fmaxf(p->motor_ru,fmaxf(p->motor_rv,p->motor_rw));
+        float lo=fminf(p->motor_ru,fminf(p->motor_rv,p->motor_rw));
+        if (isfinite(mean) && isfinite(p->motor_rs) && mean>0 &&
+            hi-lo <= .100001f*mean && fabsf(mean-p->motor_rs) <= .001f*mean) {
+            c->phase_dr[0]=p->motor_ru-mean;
+            c->phase_dr[1]=p->motor_rv-mean;
+            c->phase_dr[2]=p->motor_rw-mean;
+            c->phase_r_active=true;
+        }
+    }
+    // Encoder sweeps regulate current in the commanded frame. Rotor speed
+    // and flux angle are not yet reliable enough for feedforward.
+    if (cfg->mode != MOTOR_OPENLOOP && p->current_feedforward != CURRENT_FF_OFF) {
         c->ld = p->motor_ld;
         c->lq = p->motor_lq;
         if (p->current_feedforward == CURRENT_FF_FLUX)
             c->flux = p->motor_psif;
     }
+}
 
+// Same bandwidth and damping limits as the scheduled mechanical fit.
+static float cruise_ki(const tParameter *p, float dt) {
+    const float kt = mc_torque_constant(p);
+    if (!(p->motor_j > 0 && p->motor_b >= 0 && kt > 0 && p->motor_rs > 0 &&
+          p->dclki > 0 && p->qclki > 0 && dt > 0)) return p->vlki;
+    const float inner = fminf(p->dclki, p->qclki) / p->motor_rs;
+    const float w = fminf(MATH_2PI*10.f, fminf(.1f*inner, .05f/dt));
+    const float sum = (p->motor_b + kt*p->vlkp*p->vsched_ratio)/p->motor_j;
+    const float limit = p->motor_j*fminf(.5f*w*w, .25f*sum*sum)/kt;
+    return fminf(p->vlki, limit);
+}
+
+void ctrl_configure_mode(tCtrl *c, const tParameter *p, const tCmdCfg *cfg) {
+    c->mode = cfg->mode;
     switch (cfg->mode) {
     case MOTOR_POSITION_MODE: {
         c->cascade_position = p->pos_pidmode == POS_PID_PVC;
@@ -35,6 +74,8 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
         break;
     }
     case MOTOR_SPEED_MODE:
+        c->flux_speed.active = cfg->flux_calibration;
+        c->cruise_ki_dt = cruise_ki(p, c->medium_dt)*c->medium_dt;
         pi_init(&c->vel, cfg->flux_calibration ? .10f : p->vlkp,
                 cfg->flux_calibration ? .08f : p->vlki, c->medium_dt, -c->imax, c->imax);
         c->fw_enable = p->fw_enable && !cfg->flux_calibration;
@@ -55,6 +96,24 @@ void ctrl_configure(tCtrl *c, const tParameter *p, const tMotorTiming *t,
     default:
         break;
     }
+}
+
+// Called after speed PI, before the next current tick. Never displace
+// torque-producing Iq or override a negative field-weakening request.
+void ctrl_boost(tCtrl *c, const tParameter *p, float speed, float temperature) {
+    if (c->fw_enable && c->iref.d < 0.f) {
+        c->boost_id=0.f;
+        return;
+    }
+    float rate=fabsf(c->vref);
+    float fade=MATH_CLAMP((p->boost_exit_speed-rate) /
+                          (p->boost_exit_speed-p->boost_full_speed),0.f,1.f);
+    float request=rate>0.f ? fminf(.5f,p->boost_ratio*c->imax)*fade : 0.f;
+    if (!isfinite(speed) || fabsf(speed)>=p->boost_exit_speed) request=0.f;
+    tBoostInput in={c->qref,c->imax,c->voltage.d,c->voltage.q,c->voltage_limit,
+                    temperature,p->overtemp_threshold,false,c->saturated};
+    c->boost_id=boost_step_dt(c->boost_id,request,in,c->medium_dt);
+    c->iref.d=c->boost_id;
 }
 
 void ctrl_measure(tCtrl *c, tDq current) {
@@ -86,12 +145,50 @@ void ctrl_position_step(tCtrl *c, const tRef *ref, const tRotor *rotor) {
     }
 }
 
+// Only the temporary flux calibration PI is adjusted. Detect repeated
+// excursions across both sides of the ramped reference, not steady load error.
+static void flux_speed_update(tCtrl *c, float speed) {
+    const float band = fmaxf(.5f, .08f * fabsf(c->vref));
+    const float error = c->vref - speed;
+    if (fabsf(error) > band) {
+        int8_t side = error > 0.f ? 1 : -1;
+        if (c->flux_speed.side && side != c->flux_speed.side && c->flux_speed.crossings < 4)
+            ++c->flux_speed.crossings;
+        c->flux_speed.side = side;
+    }
+    c->flux_speed.elapsed += c->medium_dt;
+    if (c->flux_speed.elapsed < .2f) return;
+    if (c->flux_speed.crossings >= 4) {
+        // Preserve the integral current, PI zero and all output limits.
+        c->vel.kp *= .7f;
+        c->vel.ki_dt *= .7f;
+        if (++c->flux_speed.reductions == 2) c->flux_speed.active = false;
+    }
+    c->flux_speed.elapsed = 0.f;
+    c->flux_speed.crossings = 0;
+    c->flux_speed.side = 0;
+}
+
+void ctrl_schedule_velocity(tCtrl *c, const tParameter *p, float reference) {
+    // Scale the calibrated base Kp, never the previous slot's gain.
+    float blend = MATH_CLAMP((fabsf(reference) - p->vsched_start) /
+                             (p->vsched_end - p->vsched_start), 0.f, 1.f);
+    c->vel.kp = p->vlkp * ((1.f - blend) + blend * p->vsched_ratio);
+    // Finish the crawl Ki transition before reducing Kp when possible.
+    // Only the next integral increment changes, never the stored current.
+    float mix = p->vsched_start > 2.f ?
+        MATH_CLAMP((fabsf(reference)-2.f)/(p->vsched_start-2.f), 0.f, 1.f) : blend;
+    c->vel.ki_dt = (1.f-mix)*p->vlki*c->medium_dt + mix*c->cruise_ki_dt;
+}
+
 void ctrl_velocity_step(tCtrl *c, const tRef *ref, const tRotor *rotor) {
     if (c->mode != MOTOR_SPEED_MODE && !(c->mode == MOTOR_POSITION_MODE && c->cascade_position))
         return;
 
     if (c->mode == MOTOR_SPEED_MODE)
         c->vref = ref->vel;
+    if (c->flux_speed.active)
+        flux_speed_update(c, rotor->vel);
     if (c->fw_enable) {
         float id = pi_update(&c->fw, c->fw_duty_threshold, c->voltage_use);
         c->iref.d = id;
@@ -126,6 +223,10 @@ tDq ctrl_step(tCtrl *c, const tRef *ref, tDq current, float limit, float omega_e
         c->id.kp * ed + c->id.integral + c->voltage_compensation.d + c->hfi_voltage_d,
         c->iq.kp * eq + c->iq.integral + c->voltage_compensation.q
     };
+    if (c->phase_r_active) {
+        u.d += c->phase_voltage.d;
+        u.q += c->phase_voltage.q;
+    }
     if (c->ld > 0.0f) {
         u.d -= omega_e * c->lq * current.q;
         u.q += omega_e * (c->ld * current.d + c->flux);

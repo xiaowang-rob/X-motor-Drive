@@ -74,7 +74,111 @@ static void replay_angles(const char *path, int dir) {
     else assert(c.state==PSIF_LIVE_CANDIDATE && fabsf(c.replay.psi_wb-.0091f)<.00015f);
 }
 
+static void test_flux_and_torque_constant(void) {
+    tParameter active = {.motor_polepairs=14, .motor_psif=.001f, .motor_ke=.03f};
+    tParameter settings = active;
+    tPsifLive c = {.cfg=config(1), .state=PSIF_LIVE_ABORTED};
+    c.replay.psi_wb = .00064f;
+    psif_live_apply(&c, &active, &settings);
+    assert(active.motor_ke==.03f && settings.motor_psif==.001f);
+    c.state = PSIF_LIVE_CANDIDATE;
+    c.replay.psi_wb = NAN;
+    psif_live_apply(&c, &active, &settings);
+    assert(c.state==PSIF_LIVE_FIT && active.motor_psif==.001f && settings.motor_ke==.03f);
+    c.state = PSIF_LIVE_CANDIDATE;
+    c.replay.psi_wb = .00064f;
+    psif_live_apply(&c, &active, &settings);
+    assert(c.state==PSIF_LIVE_APPLIED && fabsf(active.motor_ke-.01344f)<1e-7f);
+    assert(settings.motor_ke==active.motor_ke && settings.motor_psif==active.motor_psif &&
+           active.motor_psif==c.replay.psi_wb);
+}
+
+// Quantize each rotating phase separately. A frozen electrical angle locks
+// the same PWM rounding error to every sample of a low-voltage plateau.
+static void rotating_pwm(tPsifSample *s, float angle, float uq) {
+    s->electrical_angle=angle;
+    for (unsigned phase=0;phase<3;phase++)
+        s->ccr[phase]=lroundf(s->pwm_period*(.5f-uq/s->vdc*sinf(angle-phase*2.0943951f)));
+}
+
+static void test_generic_motor(void) {
+    const unsigned poles[] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,28};
+    for (unsigned i=0;i<sizeof poles/sizeof poles[0];++i) {
+        tParameter p={.motor_polepairs=poles[i],.rotor_enc=i%2 ? ENC_SINCOS : ENC_SPI,
+            .motor_rated_current=.75f,.velocity_limit=500,.motor_rs=.077f,
+            .motor_ld=.003f,.motor_lq=.0032f,.dclkp=1,.dclki=1,.qclkp=1,.qclki=1};
+        assert(psif_motor_valid(&p,true));
+        tPsifLiveConfig cfg=psif_live_config(&p,170000000,1,12,30,4);
+        float scale = fminf(1.f, poles[i]/14.f);
+        assert(psif_stage_target_e(true,3,poles[i])==300.f);
+#ifdef XDR_PSIF_MID_SPEED
+        assert(fabsf(psif_stage_target_e(false,3,poles[i])-fminf(315.f,400.f*scale))<.001f);
+#else
+        assert(fabsf(psif_stage_target_e(false,3,poles[i])-300.f*scale)<.001f);
+#endif
+        assert(cfg.iq_cap==.75f && cfg.current_limit==4);
+        tPsifLive c;
+        psif_live_init(&c,&cfg);
+        float angle=0;
+        for (unsigned ms=0;ms<30000 && c.state==PSIF_LIVE_RUNNING;++ms) {
+            float w=psif_target_e(&c);
+            tPsifSample s=frame(ms,w,0);
+            angle=remainderf(angle+w*.001f/poles[i],6.283185307f);
+            s.mechanical_angle=angle;
+            if (poles[i]<7) rotating_pwm(&s,angle*poles[i],w*.0091f);
+            psif_live_update(&c,&s,true,.5f);
+        }
+        assert(c.state==PSIF_LIVE_CANDIDATE);
+        tParameter settings=p;
+        psif_live_apply(&c,&p,&settings);
+        assert(c.state==PSIF_LIVE_APPLIED && fabsf(p.motor_psif-.0091f)<.00005f);
+        assert(fabsf(p.motor_ke-1.5f*poles[i]*p.motor_psif)<1e-6f);
+        p.velocity_limit=.1f;
+        cfg=psif_live_config(&p,170000000,1,12,30,4);
+        assert(cfg.overspeed_e==375.f);
+        psif_live_init(&c,&cfg);
+        assert(psif_target_e(&c)==psif_stage_target_e(false,0,poles[i]));
+        p.motor_polepairs=0;
+        assert(!psif_motor_valid(&p,true));
+    }
+}
+
+#ifdef XDR_PSIF_MID_SPEED
+static void test_low_flux_ramp(void) {
+    tPsifLiveConfig cfg=config(1);
+    cfg.pole_pairs=7;
+    cfg.overspeed_e=375.f;
+    cfg.measurement.rs=.19117f;
+    tPsifLive c;
+    psif_live_init(&c,&cfg);
+    float angle=0, w=0;
+    const float psi=.00069f;
+    for (unsigned ms=0;ms<24000 && c.state==PSIF_LIVE_RUNNING;ms++) {
+        w=fminf(psif_target_e(&c),w+.18f*psif_speed_scale(cfg.pole_pairs));
+        tPsifSample s=frame(ms,w,.2f);
+        angle=remainderf(angle+w*.001f/7.f,6.283185307f);
+        s.mechanical_angle=angle;
+        s.vdc=24.47f;
+        s.pwm_period=s.peak_to_valley_ticks=4249;
+        float uq=w*psi+cfg.measurement.rs*s.iq;
+        rotating_pwm(&s,angle*7.f,uq);
+        psif_live_update(&c,&s,true,.2f);
+    }
+    assert(c.state==PSIF_LIVE_CANDIDATE && c.stage==2);
+    assert(fabsf(c.replay.psi_wb-psi)<.01f*psi);
+    printf("7 pairs: %.6f mWb, %u windows\n",1000.f*c.replay.psi_wb,c.replay.count);
+    psif_live_init(&c,&cfg);
+    tPsifSample spike=frame(0,389.716f,0);
+    assert(psif_live_update(&c,&spike,true,.2f)==PSIF_LIVE_PROTECTION);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef XDR_PSIF_MID_SPEED
+    test_low_flux_ramp();
+#endif
+    test_generic_motor();
+    test_flux_and_torque_constant();
     if (argc>=2) replay_angles(argv[1],1);
     if (argc>=3) replay_angles(argv[2],-1);
     test_speed_sweep();

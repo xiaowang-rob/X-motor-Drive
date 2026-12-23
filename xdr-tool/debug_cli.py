@@ -684,6 +684,8 @@ class Session:
             raise ValueError(f"不是校准命令：{args['cmd']}")
         payload = codec.pack_calibration(cmd, args.get("values") or {})
         reply = link.request(cmd, payload, timeout=float(args.get("timeout", 60.0)))
+        if cmd == CmdId.CMD_OBS_TUNNING:
+            return codec.unpack_encoder_feedback(reply)
         if cmd == CmdId.CMD_RL_DIAGNOSTIC:
             (failure, flags, r_status, l_status, rs, l0,
              residual, stage, peak, limit) = codec.unpack_rl_diagnostic(reply)
@@ -782,6 +784,8 @@ def decode_reply(cmd, req_payload, reply):
                 value, _ = codec.unpack_value(meta, reply)
                 return {"obs": meta.id_name, "value": value}
         if cmd in codec.CALIBRATION_FIELDS:
+            if cmd == CmdId.CMD_OBS_TUNNING:
+                return codec.unpack_encoder_feedback(reply)
             if cmd == CmdId.CMD_RL_DIAGNOSTIC:
                 return {"rl_diagnostic": codec.unpack_rl_diagnostic(reply)}
             return {"failure": codec.unpack_calibration_feedback(reply)}

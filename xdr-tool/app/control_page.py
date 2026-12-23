@@ -5,6 +5,7 @@ from app import ripple
 from PyQt5.QtCore import Qt, QTimer, QSignalBlocker
 from PyQt5.QtWidgets import (
     QDialog,
+    QMenu,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -33,7 +34,6 @@ from qfluentwidgets import (
 from protocol import Didx, OBSDATA, eMotorState
 from app.ui_components import ContentPage, icon_action, preview_button
 from app.waveform_widget import CHANNEL_COLORS, CHANNEL_COUNT, WaveformWidget
-from app.speed_response import analyze_speed
 
 # Keep the customer list explicit. New protocol signals are developer-only.
 CUSTOMER_CHANNELS = (
@@ -51,7 +51,7 @@ MODE_PAGE_MODES = (
     ("位置模式", eMotorState.MOTOR_POSITION_MODE),
     ("MIT", eMotorState.MOTOR_MIT_MODE),
 )
-MODE_STACK_HEIGHT = 84
+MODE_STACK_HEIGHT = 100
 
 
 class TargetControl(QWidget):
@@ -91,7 +91,13 @@ class TargetControl(QWidget):
         if handle is not None:
             handle.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         row.addWidget(self.minimum)
-        row.addWidget(self.slider, 1)
+        scale = QVBoxLayout()
+        scale.setSpacing(0)
+        self.slider_value = CaptionLabel("0.00")
+        self.slider_value.setAlignment(Qt.AlignCenter)
+        scale.addWidget(self.slider_value)
+        scale.addWidget(self.slider)
+        row.addLayout(scale, 1)
         row.addWidget(self.maximum)
         row.addWidget(self.target)
         self.send_button = icon_action(FIF.SEND, f"发送{name}目标")
@@ -149,6 +155,7 @@ class TargetControl(QWidget):
         self.slider.setEnabled(end != 0.0)
         if end == 0.0:
             self.target.setText("0.00")
+            self.slider_value.setText("0.00")
             self._syncing = True
             try:
                 self.slider.setValue(0)
@@ -170,6 +177,7 @@ class TargetControl(QWidget):
             return
         end = self._number(self.maximum, 0.0)
         value = end * position / 10000
+        self.slider_value.setText(f"{value:.2f}")
         self.target.blockSignals(True)
         self.target.setText(f"{value:.2f}")
         self.target.blockSignals(False)
@@ -180,6 +188,7 @@ class TargetControl(QWidget):
         if end != 0.0:
             value = max(min(value, max(0.0, end)), min(0.0, end))
         self.target.setText(f"{value:.2f}")
+        self.slider_value.setText(f"{value:.2f}")
         position = round(value / end * 10000) if end != 0.0 else 0
         # 不能 blockSignals：指示标位置靠 valueChanged 跟随。
         # 用标志位让本类跳过下发，库侧照常收到信号更新绘制。
@@ -297,7 +306,6 @@ class ControlPage(ContentPage):
         self._wave_rows = [False] * WAVE_CHANNEL_COUNT
         self._latest_values = [None] * WAVE_CHANNEL_COUNT
         self._stream_loss = 0
-        self._speed_capture = False
         self.ripple_capture = None
         self._ripple_runs = {}
         self._ripple_state = None
@@ -312,31 +320,16 @@ class ControlPage(ContentPage):
         self._value_timer.timeout.connect(self._refresh_wave_values)
         self._value_timer.start(100)
 
-        content.addWidget(HorizontalSeparator())
+        content.insertWidget(1, HorizontalSeparator())
         self.control_card = QWidget()
         self.control_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         control_body = QHBoxLayout(self.control_card)
         control_body.setContentsMargins(0, 0, 0, 0)
         control_body.setSpacing(12)
 
-        self.control_side = QWidget()
-        self.control_side.setFixedWidth(120)
-        side = QVBoxLayout(self.control_side)
-        side.setContentsMargins(0, 0, 0, 0)
-        side.setSpacing(8)
-        self.action_buttons = []
-        for text in ["释放电机", "设置零点"]:
-            button = preview_button(text)
-            button.setFixedWidth(120)
-            side.addWidget(button)
-            self.action_buttons.append(button)
-        side.addStretch()
-        control_body.addWidget(self.control_side)
-
-        divider = VerticalSeparator()
-        divider.setFixedWidth(1)
-        control_body.addWidget(divider)
-
+        self.action_buttons = [preview_button(text) for text in ("释放电机", "设置零点")]
+        self.selectors = QStackedWidget()
+        self.selectors.setFixedSize(144, 32)
         mode = QVBoxLayout()
         mode.setSpacing(8)
         self.mode_combo = ComboBox()
@@ -347,9 +340,8 @@ class ControlPage(ContentPage):
         self.enable_button.setFixedSize(144, 32)
         self.enable_button.setAccessibleName("使能电机")
         self.enable_button.clicked.connect(lambda: self.action_requested.emit("enable", None))
-        mode.addWidget(self.enable_button)
+        mode.addWidget(self.selectors)
         mode.addStretch()
-        control_body.addLayout(mode)
         self.mode_stack = QStackedWidget()
         self.mode_stack.setFixedHeight(MODE_STACK_HEIGHT)
         builders = (
@@ -363,7 +355,9 @@ class ControlPage(ContentPage):
             self.mode_combo.addItem(label)
             self.mode_stack.addWidget(builder())
         control_body.addWidget(self.mode_stack, 1)
-        content.addWidget(self.control_card)
+        control_body.addLayout(mode)
+        control_body.addWidget(self.enable_button, 0, Qt.AlignTop)
+        content.insertWidget(1, self.control_card)
 
         # 对外暴露的三个目标控件：位置 / 速度 / 电流
         self.target_controls = [
@@ -395,21 +389,10 @@ class ControlPage(ContentPage):
         return control
 
     def _mode_page(self, selector, *controls):
-        """模式页：左侧输入类型，右侧目标与模式说明。"""
+        self.selectors.addWidget(selector if selector is not None else QWidget())
         page = QWidget()
         row = QHBoxLayout(page)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(10)
-
-        if selector is not None:
-            selector.setFixedSize(108, 32)
-            row.addWidget(selector, 0, Qt.AlignTop)
-
-        divider = VerticalSeparator()
-        divider.setFixedWidth(1)
-        divider.setMinimumHeight(60)
-        row.addWidget(divider)
-
         right = QVBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(8)
@@ -474,30 +457,67 @@ class ControlPage(ContentPage):
     def _build_pid_speed_page(self):
         self.speed_control = self._make_target("速度", "rad/s", 100)
         tools = QHBoxLayout()
-        self.speed_watch = PushButton("速度采样")
-        self.speed_iq = PushButton("Iq 对照")
-        self.speed_watch.setToolTip("清空波形并采集速度参考、实际速度和当前电流")
-        self.speed_iq.setToolTip("清空波形并采集实际速度、Iq 参考和 Iq 反馈")
-        self.speed_iq.setVisible(self.developer_mode.isChecked())
-        self.developer_mode.toggled.connect(self.speed_iq.setVisible)
-        self.speed_watch.clicked.connect(lambda: self._speed_preset(False))
-        self.speed_iq.clicked.connect(lambda: self._speed_preset(True))
-        self.speed_analysis = PushButton("响应分析")
-        self.speed_analysis.clicked.connect(self._speed_report)
-        guide = PushButton("调参说明")
-        guide.clicked.connect(lambda: QMessageBox.information(self, "速度环调参",
-            "先确认限流与机械行程，在实际负载下从小幅速度变化开始。\n"
-            "先减小 Ki，逐步提高 Kp 改善跟踪，出现振荡就回退。再逐步增加 Ki 消除持续误差，观察卸载超调。\n"
-            "点击速度采样后手动改变一次目标，前后各留至少 100 ms，待稳定后暂停并分析。"
-            "速度参考包含加减速规划。电流长期满载时先检查负载与加速度。"))
-        self.ripple_button = PushButton("低速补偿")
-        self.ripple_button.setVisible(self.developer_mode.isChecked())
-        self.developer_mode.toggled.connect(self.ripple_button.setVisible)
-        self.ripple_button.clicked.connect(self._show_ripple)
-        for button in (self.speed_watch, self.speed_iq, self.speed_analysis, guide, self.ripple_button):
-            tools.addWidget(button)
+        self.speed_from = TargetControl._line_edit("起始速度", "", 76)
+        self.speed_to = TargetControl._line_edit("结束速度", "", 76)
+        self.speed_watch = PushButton("开始测试")
+        self.speed_watch.setToolTip("收到采样后运行起速，稳定 200 ms 后切换目标，参考到达后再采 600 ms 并释放。")
+        self.speed_watch.clicked.connect(self._request_speed_test)
+        self.speed_hint = CaptionLabel("先使能速度模式。测试会清空波形，依次运行两个速度，完成后自动释放。")
+        self.speed_hint.setMinimumWidth(0)
+        self.speed_hint.setTextFormat(Qt.PlainText)
+        self.speed_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.speed_analysis = PushButton("查看结果")
+        self.speed_analysis.setEnabled(False)
+        self.speed_analysis.clicked.connect(lambda: QMessageBox.information(
+            self, "速度响应", self._speed_result))
+        self.speed_more = PushButton("调试工具 ▾")
+        self.speed_more.clicked.connect(self._speed_menu)
+        self.speed_testing = False
+        self._speed_result = ""
+        for item in (BodyLabel("起速"), self.speed_from, BodyLabel("→ 目标"),
+                     self.speed_to, CaptionLabel("rad/s"), self.speed_watch,
+                     self.speed_analysis, self.speed_more):
+            tools.addWidget(item)
         tools.addStretch()
-        return self._mode_page(None, self.speed_control, self._page(tools))
+        return self._mode_page(None, self.speed_control,
+                               self._page(tools, self.speed_hint))
+
+    def _speed_menu(self):
+        menu = QMenu(self)
+        menu.addAction("只看速度跟踪波形", lambda: self._speed_preset(False))
+        if self.developer_mode.isChecked():
+            menu.addAction("对比转矩电流指令与反馈（Iq）", lambda: self._speed_preset(True))
+            menu.addAction("低速波动补偿…", self._show_ripple)
+        menu.addAction("如何调整速度 PI？", lambda: QMessageBox.information(
+            self, "速度环调参",
+            "先确认限流与机械行程，在实际负载下从小幅速度变化开始。\n"
+            "逐步提高 Kp 改善跟踪，出现振荡就回退。再逐步增加 Ki 消除持续误差。\n"
+            "电流长期满载时先检查负载与加速度。速度参考包含加减速规划。"))
+        menu.exec_(self.speed_more.mapToGlobal(self.speed_more.rect().bottomLeft()))
+        menu.deleteLater()
+
+    def _request_speed_test(self):
+        if self.speed_testing:
+            self.action_requested.emit("disable", None)
+        else:
+            self.action_requested.emit("speed_test", (self.speed_from.text(), self.speed_to.text()))
+
+    def speed_message(self, text):
+        self.speed_hint.setText(text)
+        self.speed_hint.setToolTip(text)
+
+    def set_speed_testing(self, active, text, result=""):
+        self.speed_testing = active
+        if active and hasattr(self, "_ripple_dialog"):
+            self._ripple_dialog.hide()
+        self.speed_watch.setText("中止并释放" if active else "开始测试")
+        for widget in (self.speed_from, self.speed_to, self.speed_control, self.speed_more,
+                       self.channel_card, self.enable_button,
+                       self.mode_combo, self.action_buttons[1]):
+            widget.setEnabled(not active)
+        self._speed_result = result
+        self.speed_analysis.setEnabled(bool(result))
+        self.speed_message(text)
 
     def _show_ripple(self):
         if not hasattr(self,"_ripple_dialog"):
@@ -562,7 +582,9 @@ class ControlPage(ContentPage):
         if request[0] == 1 or state == 2:
             self._ripple_runs.clear()
         self._ripple_label.setText(("未装载","已关闭","已开启")[state] + "  ·  余弦 / 正弦 (mA)" +
-            "".join(f"\n{n} 阶   {a} / {b}" for n,a,b in terms))
+            ("\n双向表 · 4～5 rad/s 全量，≤3 或 ≥6 关闭" if len(terms)==8 else "") +
+            "".join((("\n正向" if i==0 else "\n反向" if i==4 else "") if len(terms)==8 else "") +
+                    f"\n{n} 阶   {a} / {b}" for i,(n,a,b) in enumerate(terms)))
 
     def _capture_ripple(self):
         if self._ripple_state not in (0,1):
@@ -588,7 +610,8 @@ class ControlPage(ContentPage):
         if iq and not self.developer_mode.isChecked():
             return
         self._start_preset(channels)
-        self._speed_capture = not iq
+        self.speed_message("观察 Iq 指令和实际电流能否跟上。这里只切换波形，暂停采样不会停机。" if iq else
+                           "观察速度参考、实际速度和电流。这里只切换波形，暂停采样不会停机。")
 
     def _start_preset(self,channels):
         self._clear_wave()
@@ -598,20 +621,6 @@ class ControlPage(ContentPage):
         self._wave_rows = [True] * WAVE_CHANNEL_COUNT
         self._sync_wave_buttons()
         self._resubscribe()
-
-    def _speed_report(self):
-        if not self._speed_capture:
-            text = "请用速度采样重新采集，避免丢点、换通道或暂停后续采。"
-        elif any(self._wave_rows):
-            text = "请先暂停全部采样。"
-        else:
-            try:
-                text = analyze_speed(self.wave_canvas._channel_view(0),
-                                     self.wave_canvas._channel_view(1),
-                                     self.wave_canvas.sample_interval_ms)
-            except ValueError as exc:
-                text = str(exc)
-        QMessageBox.information(self, "速度响应", text)
 
     def _build_pid_position_page(self):
         self.position_control = self._make_target("位置", "rad", 180)
@@ -628,7 +637,11 @@ class ControlPage(ContentPage):
         if not 0 <= index < len(MODE_PAGE_MODES):
             return
         self.current_mode = MODE_PAGE_MODES[index][1]
+        speed_mode = self.current_mode == eMotorState.MOTOR_SPEED_MODE
+        height = MODE_STACK_HEIGHT if index == 0 else 76
+        self.mode_stack.setFixedHeight(120 if speed_mode else height)
         self.mode_stack.setCurrentIndex(index)
+        self.selectors.setCurrentIndex(index)
         with QSignalBlocker(self.mode_combo):
             self.mode_combo.setCurrentIndex(index)
 
@@ -698,7 +711,6 @@ class ControlPage(ContentPage):
         self.ripple_capture = None
         channels = self._selected_wave_channels()
         if channels:
-            self._speed_capture = False
             self.wave_canvas.start()
             self.action_requested.emit("wave_start", {"channels": channels})
         else:
@@ -789,7 +801,6 @@ class ControlPage(ContentPage):
     def record_stream_loss(self, count):
         if count:
             self.ripple_capture = None
-            self._speed_capture = False
         self._stream_loss += count
         self.set_stream_status(self._stream_state)
 
@@ -807,7 +818,6 @@ class ControlPage(ContentPage):
         self._ripple_runs.clear()
         if hasattr(self,"_ripple_dialog"):
             self._ripple_dialog.hide()
-        self._speed_capture = False
         self._pause_all_waves()
         self._stream_loss = 0
         self.set_stream_status("待采样")

@@ -17,28 +17,22 @@ uint8_t crc8(const uint8_t *data, uint16_t len) {
 }
 
 // ---- CRC32：IEEE 802.3（反射，poly 0xEDB88320） ----
-// 表在首次使用时惰性构建：省 1KB flash，只多一次性 256×8 次循环
-static uint32_t s_crc32_table[256];
-static bool s_crc32_table_ready = false;
-
-static void crc32_build_table(void) {
-    for (uint32_t i = 0U; i < 256U; i++) {
-        uint32_t c = i;
-        for (uint8_t k = 0U; k < 8U; k++)
-            c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
-        s_crc32_table[i] = c;
-    }
-    s_crc32_table_ready = true;
-}
+// Two nibble lookups per byte keep the parameter checksum table in 64 B of Flash.
+static const uint32_t crc32_nibble[16] = {
+    0x00000000U, 0x1DB71064U, 0x3B6E20C8U, 0x26D930ACU,
+    0x76DC4190U, 0x6B6B51F4U, 0x4DB26158U, 0x5005713CU,
+    0xEDB88320U, 0xF00F9344U, 0xD6D6A3E8U, 0xCB61B38CU,
+    0x9B64C2B0U, 0x86D3D2D4U, 0xA00AE278U, 0xBDBDF21CU,
+};
 
 uint32_t crc32_update(uint32_t crc, const uint8_t *data, uint32_t len) {
     if (!data)
         return crc;
-    if (!s_crc32_table_ready)
-        crc32_build_table();
-
-    for (uint32_t i = 0U; i < len; i++)
-        crc = s_crc32_table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
+    for (uint32_t i = 0U; i < len; i++) {
+        crc ^= data[i];
+        crc = crc32_nibble[crc & 15U] ^ (crc >> 4);
+        crc = crc32_nibble[crc & 15U] ^ (crc >> 4);
+    }
     return crc;
 }
 

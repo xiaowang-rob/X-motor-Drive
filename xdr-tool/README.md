@@ -217,6 +217,18 @@ USB 帧：`A5 5A | id:u8 | len:u16 LE | data | CRC16 LE`。`len` 只计算数据
 python3 -B -m unittest discover -s xdr-tool -p test_debug_cli.py -v
 ```
 
+## SinCos 滑行分析（开发者离线工具）
+
+在 xdr-tool 目录下用装有 NumPy 的 Python 运行。每个 CSV 对应一次独立、已确认 PWM 关闭的单向滑行，最后一份只做验证。
+
+```bash
+python bench_sincos.py coast1.csv coast2.csv check.csv
+```
+
+列名用 `time_us`（板端采样时间，微秒）和 `phase_rad`（椭圆校正后、滤波前的 SinCos 信号角，弧度）。`debug_cli stream` 导出的 `t_s` 是主机接收时间，不能代替板端采样时间。截取连续无缺帧、无反转的滑行段，至少四个完整信号周期，前半段的周期频率中位数应达到后半段的 1.3 倍。
+
+默认检查信号角 1～6 阶，最小幅值 1 mrad，可通过 `--max-order` 和 `--floor-mrad` 调整。输出是跨速度和记录重复出现的候选项，无法单独区分角测误差和轴速变化。工具不连接设备或写入参数。
+
 ## 测试
 
 协议测试不依赖 Qt：
@@ -235,3 +247,26 @@ QT_QPA_PLATFORM=offscreen python3 -B -m unittest test_ui -v
 ```
 
 它需要 Python、PyQt5、QFluentWidgets 和 `cffi` 后端版本一致。
+
+## 正向低速整圈补偿（图形界面）
+
+USB 连接后先暂停波形并释放电机。在“控制器校准”中勾选“整圈补偿（1～2 rad/s）”，点击“打开整圈补偿”。打开窗口只查询状态。请确认 SPI 编码器、机械辨识和速度 PI 已整定并应用，关闭弱磁及旧补偿。此功能沿用设备当前 PI，不会自动修改增益。
+
+1. 固定电机外壳，保持轴端空载净空，准备好随时断电。输入校准电流（大于 0，不超过额定电流和 5 A），点击“校准并另存为”，选择新的 JSON 文件并确认启动。最多自动正转 24 轮，每轮约 4.25 秒。窗口显示每轮波动率和最低百毫秒均速。点击“中止并释放”或按 Esc 取消后续启动。
+2. 两档各连续两次达标才生成配置文件，原始数据保存在同名 .runs 目录。补偿保持关闭。选择“加载并启用”后会核对设备序列号、参数和表校验值。若设备的 PI、编码器或电机参数与校准时不同，先核对参数，必要时重新校准。
+3. 在窗口中“查询状态”或停机后“关闭并清除”。加载仅作用于 RAM。断开 USB 后仍生效，复位和重新应用参数会清除。仅验证过正向空载 1 和 2 rad/s。
+
+## 正向低速整圈补偿（USB 命令行）
+
+仅在已验证稳定的速度 PI、有效 J/B、Kt 和 SPI 编码器下使用。先退出图形上位机，固定电机外壳，确认转子空载、轴端净空、可断电。关闭弱磁和已有补偿。使用仓库虚拟环境在 xdr-tool 目录运行。以下命令中只有 calibrate 会启动电机，示例电流需按电机额定值调整，最高 5 A。
+
+```powershell
+python anticog_cli.py status --serial $serial
+python anticog_cli.py calibrate --serial $serial --current 5 --file motor.json --start-unloaded
+python anticog_cli.py install --serial $serial --file motor.json
+python anticog_cli.py clear --serial $serial
+```
+
+将 $serial 设为目标 USB 序列号。校准自动正转 2、1 rad/s，最多 24 轮，每轮约 4.25 秒，轮间自动重新启动。Ctrl+C 中止，异常时现场切断动力电。命令沿用板上 PI，不自动重调。保留同名 .runs 目录，输出文件和目录均需为新路径。
+
+校准生成文件后仍保持关闭。停机加载时核对设备、参数和表校验值。加载成功后普通速度模式按正向 1～2 rad/s 指令插值，区间外关闭。断开上位机不会清除已启用的 RAM 表。更换电机或编码器前请停机清除。复位或重新应用参数后需重新核对加载。尚未验证带载、反转和长时稳定性。

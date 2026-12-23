@@ -12,22 +12,25 @@ static float position_limit(float x, const tParameter *p) {
 void motion_begin(tMcMotion *s, const tCmdCfg *cfg, const tParameter *p,
                   const tRotor *r, const tMotorTiming *timing) {
     float dt = timing->dt * timing->medium_div;
-    float initial = MATH_CLAMP(r->vel, -p->velocity_limit, p->velocity_limit);
-    *s = (tMcMotion){
-        .cfg = *cfg,
-        .ref.pos = r->pos,
-        .ref.vel = cfg->mode == MOTOR_SPEED_MODE ? initial : 0.0f,
-        .target_speed = initial,
-        .target_pos = r->pos,
-        .dt = dt,
-        .inv_dt = 1.0f / dt,
-        .speed_limit = p->velocity_limit,
-        .accel_step = p->acceleration_limit * dt,
-        .decel_step = p->deceleration_limit * dt,
-        .pwm_dt = timing->dt,
-        .phase = r->theta_e
-    };
-    if (cfg->mode == MOTOR_SPEED_MODE && cfg->acceleration_cap > 0.f &&
+    bool sweep = cfg->mode == MOTOR_SPEED_MODE && cfg->calibration_speed > 0.f;
+    float limit = sweep ? cfg->calibration_speed : p->velocity_limit;
+    float initial = MATH_CLAMP(r->vel, -limit, limit);
+    tCmdCfg config = *cfg;
+    mc_clear(s, sizeof *s);
+    s->cfg = config;
+    s->ref.pos = s->target_pos = r->pos;
+    s->ref.vel = config.mode == MOTOR_SPEED_MODE ? initial : 0.0f;
+    s->target_speed = initial;
+    s->dt = dt;
+    s->inv_dt = 1.0f / dt;
+    s->speed_limit = limit;
+    s->accel_step = p->acceleration_limit * dt;
+    s->decel_step = p->deceleration_limit * dt;
+    s->pwm_dt = timing->dt;
+    s->phase = r->theta_e;
+    if (sweep)
+        s->accel_step = s->decel_step = cfg->acceleration_cap * dt;
+    else if (cfg->mode == MOTOR_SPEED_MODE && cfg->acceleration_cap > 0.f &&
         (!s->accel_step || s->accel_step > cfg->acceleration_cap * dt))
         s->accel_step = cfg->acceleration_cap * dt;
 }
@@ -51,7 +54,7 @@ void motion_accept(tMcMotion *s, const tCmdValue *c, const tParameter *p) {
         break;
     }
     case MOTOR_SPEED_MODE:
-        s->target_speed = MATH_CLAMP(c->value.vel, -p->velocity_limit, p->velocity_limit);
+        s->target_speed = MATH_CLAMP(c->value.vel, -s->speed_limit, s->speed_limit);
         break;
     case MOTOR_POSITION_MODE:
         s->target_pos = position_limit(c->value.position.pos, p);

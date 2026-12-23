@@ -2,6 +2,8 @@
 #include "app_cmd.h"
 
 #include "bsp_adc.h"
+#include "bsp_enc_adc.h"
+#include "spi.h"
 #include "bsp_pwm.h"
 #include "bsp_config.h"
 #include "bsp_critical.h"
@@ -12,7 +14,7 @@
 #include "fault_log.h"
 #include <string.h>
 #if XDR_PSIF_LIVE
-#include "calibration/mc_psif_live.h"
+#include "psif_service.h"
 #endif
 
 #if XDR_IQ_STEP
@@ -24,6 +26,7 @@ static tMotorCtrl motor;
 static tParamService param;
 static tGateDrv gate_drv;
 static tEncManager enc_manager;
+static const char *feedback_error;
 static tComm comm;
 static tObsDataService obs_service;
 #if XDR_AF_MONITOR
@@ -43,286 +46,18 @@ static const tAppCmdServices cmd_services = {
     .motor = &motor,
 };
 
-#if XDR_PSIF_LIVE
-enum { PSIF_BENCH_IDLE, PSIF_BENCH_DRY, PSIF_BENCH_POWERED };
-
-static struct {
-    tPsifLive fit;
-    tPsifSample sample;
-    tMcSample input;
-    uint32_t frames, missed, last_host_ms, tick;
-    float iq_filtered, id_filtered, peak, run_peak, start_angle;
-    uint8_t mode, reason;
-    bool armed, ready, aborted;
-} psif_bench;
-
-#if XDR_PSIF_BENCH
-// Temporary 500 Hz SWD capture, only in the USB diagnostic build.
-typedef struct { float raw_angle, speed_e; } tSpeedPoint;
-static volatile struct {
-    uint32_t count;
-    tSpeedPoint data[8192];
-} speed_trace;
-#endif
-
-bool app_psif_busy(void) {
-    return psif_bench.mode != PSIF_BENCH_IDLE;
-}
-
-static void psif_close(void) {
-    if (psif_bench.mode == PSIF_BENCH_POWERED)
-        motor_stop(&motor);
-    if (motor.sensor.flux_calibration) {
-        motor.sensor.flux_calibration = false;
-        if (psif_bench.fit.state == PSIF_LIVE_CANDIDATE && !psif_bench.aborted &&
-            gate_drv.fault == FAULT_NONE && !motor.pwm.enabled && !gate_drv.enable) {
-            param.value.motor_psif = motor.param.motor_psif = psif_bench.fit.replay.psi_wb;
-            psif_bench.fit.state = PSIF_LIVE_APPLIED;
-        }
-    }
-    psif_bench.mode = PSIF_BENCH_IDLE;
-    psif_bench.armed = psif_bench.ready = false;
-}
-
-void app_psif_stop(void) {
-    uint32_t token = bsp_critical_enter();
-    if (app_psif_busy()) {
-        psif_bench.aborted = true;
-        psif_live_abort(&psif_bench.fit);
-        psif_close();
-    }
-    bsp_critical_exit(token);
-}
-
-void app_psif_status(tAppPsifStatus *out) {
-    uint32_t token = bsp_critical_enter();
-    psif_bench.last_host_ms = bsp_time_ms();
-    *out = (tAppPsifStatus){
-        .frames = psif_bench.frames, .missed = psif_bench.missed, .tick = psif_bench.tick,
-        .mode = psif_bench.mode, .state = psif_bench.aborted ? PSIF_LIVE_ABORTED : psif_bench.fit.state,
-        .stage = psif_bench.fit.stage, .windows = psif_bench.fit.replay.count,
-        .psi = psif_bench.fit.replay.psi_wb, .iq_request = motor.ctrl.iref.q,
-        .speed = motor.sensor.rotor.vel_e, .reason = psif_bench.reason,
-        .peak_current = psif_bench.run_peak, .sample_vdc = psif_bench.sample.vdc,
-        .id_feedback = psif_bench.id_filtered, .iq_feedback = psif_bench.iq_filtered,
-        .start_angle = psif_bench.start_angle,
-    };
-    bsp_critical_exit(token);
-}
-
-eCalibrationResult app_psif_begin(bool dry_run, int direction, bool sweep, bool apply) {
-#if XDR_PSIF_BENCH && defined(XDR_ANGLE_TRIAL)
-    if (apply || motor.param.motor_polepairs != 14U) return CAL_INVALID_REQUEST;
-    sweep = true; // Signed first stage only, 75 electrical rad/s.
-#endif
-    uint32_t token = bsp_critical_enter();
-    eCalibrationResult result = CAL_NOT_READY;
-    float bus = 0;
-    uint32_t bus_tick = 0;
-    if (motor.mode != MOTOR_IDLE || motor.pwm.enabled || gate_drv.enable ||
-        app_psif_busy() || enc_manager.cal.active) {
-        result = CAL_BUSY;
-    } else if (gate_drv.fault == FAULT_NONE && gate_drv.sp.zero_ready &&
-               bsp_adc_psif_vdc(&bus, &bus_tick) && bus >= gate_drv.min_voltage && bus <= gate_drv.max_voltage &&
-               DWT->CYCCNT - bus_tick <= SystemCoreClock / 160U &&
-               (dry_run || (direction == -1 || direction == 1))) {
-        const tParameter *p = &motor.param;
-        bool motor_ok = (!apply || (!sweep && direction == 1 && p->motor_polepairs == 14U &&
-                        p->motor_rated_current >= 2.f && gate_drv.max_current >= 2.5f)) &&
-                        gate_drv.ready && enc_manager.raw_sample.referenced &&
-                        p->sensorless == SENSORLESS_NONE && p->rotor_enc == ENC_SPI &&
-                        (p->motor_polepairs == 7U || p->motor_polepairs == 14U) && isfinite(p->motor_rated_current) && p->motor_rated_current > 0.f &&
-                        gate_drv.max_current >= p->motor_rated_current &&
-                        p->motor_rs > .005f && p->motor_rs < 2.f &&
-                        p->motor_ld > .000001f && p->motor_ld < .02f &&
-                        p->motor_lq > .000001f && p->motor_lq < .02f &&
-                        (apply || p->vlkp > 0.f || p->vlki > 0.f) && p->velocity_limit * p->motor_polepairs >= psif_stage_target_e(sweep, 3U) &&
-                        p->dclkp > 0.f && p->dclki > 0.f && p->qclkp > 0.f && p->qclki > 0.f &&
-                        fabsf(motor.sensor.rotor.vel_e) < 5.f;
-        if ((dry_run && em_feedback_ready(&enc_manager)) || (!dry_run && motor_ok)) {
-            memset(&psif_bench, 0, sizeof(psif_bench));
-            psif_bench.start_angle = enc_manager.raw_sample.angle_rad;
-            psif_bench.last_host_ms = bsp_time_ms();
-            if (dry_run) {
-                psif_bench.mode = PSIF_BENCH_DRY;
-                result = CAL_OK;
-            } else {
-                tPsifLiveConfig cfg = psif_live_config(p, SystemCoreClock, direction,
-                    gate_drv.min_voltage, gate_drv.max_voltage, gate_drv.max_current);
-                cfg.speed_sweep = sweep;
-                tCmdCfg control = {.mode=MOTOR_SPEED_MODE, .speed_current_cap=2.f, .flux_calibration=apply,
-                                   .bypass_ripple=true, .acceleration_cap=180.f / p->motor_polepairs};
-                psif_live_init(&psif_bench.fit, &cfg);
-                if (psif_bench.fit.state == PSIF_LIVE_RUNNING &&
-                    motor_cmd_cfg(&motor, &control)) {
-#if XDR_PSIF_BENCH
-                    speed_trace.count = 0;
-#endif
-                    motor.sensor.flux_calibration = apply;
-                    psif_bench.mode = PSIF_BENCH_POWERED;
-                    result = CAL_OK;
-                }
-            }
-        }
-    }
-    bsp_critical_exit(token);
-    return result;
-}
-
-_Static_assert(PWM_FREQ == 20000, "Psif diagnostic decimates 20 kHz to 1 kHz");
-
-// The conversion burst is centered on the peak. Snapshot the applied PWM
-// before the next valley latches new compares, even if preload has changed.
-static void psif_snapshot(void) {
-    tPsifSample *s = &psif_bench.sample;
-    s->paired_frame = gate_drv.sp.sequence + 1U;
-    s->current_dwt = pwm_timing.control_start - pwm_timing.peak_delay;
-    s->pwm_period = gate_drv.pwm_arr;
-    for (unsigned i = 0; i < 3; ++i)
-        s->ccr[i] = gate_drv.applied.compare[i];
-    if (!bsp_adc_psif_vdc(&s->vdc, &s->vdc_dwt))
-        s->paired_frame = 0;
-    const tEncSample enc = enc_manager.raw_sample;
-    s->angle_dwt = enc.ts_us * (SystemCoreClock / 1000000U);
-    const uint32_t age = s->current_dwt - s->angle_dwt;
-    if (!enc.referenced || age > SystemCoreClock / 1000U) {
-        s->paired_frame = 0;
-        return;
-    }
-    s->mechanical_angle = enc_manager.theta_r;
-    s->electrical_speed = motor.sensor.rotor.vel_e;
-    s->electrical_angle = sensor_electrical_angle(&motor.sensor, enc_manager.theta_r,
-                                                  (float)age / SystemCoreClock);
-}
-
-static void psif_capture(void) {
-    if (!psif_bench.armed)
-        return;
-    tPsifSample *s = &psif_bench.sample;
-    s->current_frame = gate_drv.sp.sequence;
-    s->peak_to_valley_ticks = DWT->CYCCNT - TIM1->CNT - s->current_dwt;
-    if (!psif_sample_paired(s))
-        return;
-    for (unsigned i = 0; i < 3; ++i)
-        if (s->ccr[i] != gate_drv.sampled.compare[i])
-            return;
-    tMcSample *input = &psif_bench.input;
-    gd_read_completed_sample(&gate_drv, input->current, &input->vbus);
-    em_read_sample(&enc_manager, input);
-    input->vbus = s->vdc;
-    ++psif_bench.frames;
-    psif_bench.ready = true;
-}
-
-static bool psif_consume(void) {
-    if (!psif_bench.ready)
-        return true;
-    tPsifSample *s = &psif_bench.sample;
-    const float *abc = psif_bench.input.current;
-    const float peak = fmaxf(fabsf(abc[0]), fmaxf(fabsf(abc[1]), fabsf(abc[2])));
-    psif_bench.run_peak = fmaxf(peak, psif_bench.run_peak);
-    if (!isfinite(abc[0]) || !isfinite(abc[1]) || !isfinite(abc[2]) || peak > (psif_bench.mode == PSIF_BENCH_POWERED ?
-        psif_bench.fit.cfg.current_limit : gate_drv.max_current))
-        psif_bench.reason = 1U;
-    else if (!(s->vdc >= gate_drv.min_voltage && s->vdc <= gate_drv.max_voltage))
-        psif_bench.reason = 2U;
-    else if (fabsf(motor.sensor.rotor.vel_e) > 375.f)
-        psif_bench.reason = 3U;
-    else if (s->current_dwt - s->vdc_dwt > SystemCoreClock/160U)
-        psif_bench.reason = 4U;
-    if (peak >= 2.5f)
-        psif_bench.reason = 1U;
-    if (psif_bench.reason)
-        return false;
-    if (psif_bench.mode == PSIF_BENCH_DRY)
-        return true;
-
-    float sn, cs;
-    MATH_SIN_COS(s->electrical_angle, &sn, &cs);
-    float beta = (abc[1] - abc[2]) * MATH_INSQRT3;
-    psif_bench.id_filtered += .02f*(abc[0]*cs + beta*sn - psif_bench.id_filtered);
-    psif_bench.iq_filtered += .02f*(beta*cs - abc[0]*sn - psif_bench.iq_filtered);
-    psif_bench.peak = fmaxf(peak, psif_bench.peak);
-    if (psif_bench.frames % 20U != 0U)
-        return true;
-
-#if XDR_PSIF_BENCH
-    if (psif_bench.frames % 40U == 0U) {
-        uint32_t n = speed_trace.count;
-        speed_trace.data[n % 8192U] = (tSpeedPoint){enc_manager.raw_sample.angle_rad,
-                                                   s->electrical_speed};
-        speed_trace.count = n + 1U;
-    }
-#endif
-    s->id = psif_bench.id_filtered;
-    s->iq = psif_bench.iq_filtered;
-    const uint8_t stage = psif_bench.fit.stage;
-    if (psif_live_update(&psif_bench.fit, s, true, psif_bench.peak) != PSIF_LIVE_RUNNING)
-        return false;
-    psif_bench.peak = 0;
-    if (psif_bench.frames != 20U && stage == psif_bench.fit.stage)
-        return true;
-    const tCmdValue command = {.mode=MOTOR_SPEED_MODE,
-        .value.vel=psif_target_e(&psif_bench.fit) / motor.param.motor_polepairs};
-    return motor_cmd_set(&motor, &command);
-}
-
-static void psif_tick(void) {
-    if (gate_drv.fault != FAULT_NONE || gate_drv.Temp > gate_drv.max_temp ||
-        bsp_time_ms() - psif_bench.last_host_ms >= 500U ||
-        (psif_bench.mode == PSIF_BENCH_POWERED &&
-         motor.mode != MOTOR_STARTING && motor.mode != MOTOR_SPEED_MODE)) {
-        app_psif_stop();
-        return;
-    }
-    if (psif_bench.armed && !psif_bench.ready) {
-        ++psif_bench.missed;
-        /* The arm command may arrive at either PWM phase. Retry acquisition
-         * only before the first valid frame and with outputs still disabled. */
-        bool starting = psif_bench.mode == PSIF_BENCH_POWERED &&
-                        !psif_bench.frames && !motor.pwm.enabled &&
-                        !gate_drv.enable && psif_bench.missed <= 20U;
-        if (!starting) {
-            psif_bench.reason = 5U;
-            psif_bench.fit.state = PSIF_LIVE_FEEDBACK;
-            psif_close();
-            return;
-        }
-    }
-    ++psif_bench.tick;
-#if XDR_PSIF_BENCH && defined(XDR_ANGLE_TRIAL)
-    if (psif_bench.mode == PSIF_BENCH_POWERED && psif_bench.tick >= 56000U) {
-        psif_bench.fit.state = PSIF_LIVE_SWEEP_DONE;
-        psif_close();
-        return;
-    }
-#endif
-    if (psif_bench.mode == PSIF_BENCH_DRY && psif_bench.frames >= 1024U) {
-        psif_close();
-        return;
-    }
-
-    bool powered = psif_bench.mode == PSIF_BENCH_POWERED;
-    if (powered && psif_bench.ready) {
-        motor_tick(&motor);
-        if (!app_psif_busy())
-            return;
-    }
-    psif_snapshot();
-    psif_bench.armed = true;
-    psif_bench.ready = false;
-}
-#endif
 
 static void motor_read_sample(tMcSample *sample) {
+    sample->driver_temp = gate_drv.Temp;
 #if XDR_PSIF_LIVE
-    if (psif_bench.mode == PSIF_BENCH_POWERED && psif_bench.ready) {
-        *sample = psif_bench.input;
+    if (psif_read_input(sample)) {
+        sample->startup_hold = gd_startup_hold(&gate_drv);
         sample->voltage_base = gd_voltage_base(sample->vbus);
         return;
     }
 #endif
     const bool calibrating = motor.rl.state == MOTOR_RL_RUNNING;
+    sample->startup_hold = gd_startup_hold(&gate_drv);
 #if XDR_RS_BENCH
     const bool trace = calibrating && motor.rl.staircase;
     uint32_t token = trace ? bsp_critical_enter() : 0;
@@ -351,15 +86,56 @@ static void motor_read_sample(tMcSample *sample) {
 #ifdef XDR_START_TRACE
 static void bridge_begin(unsigned direction);
 #endif
+#ifdef XDR_MIT_ACCEPTANCE
+// Single-shot RAM trace. CNT bounds the enable call, not the physical gate edge.
+static volatile struct {
+    uint32_t before, after, dir, ccer, trigger, trip_sequence, count;
+    float zero[4], scale;
+    struct {
+        uint32_t sequence, raw, pair, status, u, v, w;
+        float current[3];
+    } frame[8];
+    uint32_t pending[8];
+} mit_start;
+
+static void mit_record(void) {
+    unsigned n = mit_start.count;
+    if (n >= 8) return;
+    mit_start.frame[n].sequence = gate_drv.sp.sequence;
+    mit_start.frame[n].raw = gate_drv.sp.raw;
+    mit_start.frame[n].pair = gate_drv.sp.pair;
+    mit_start.frame[n].status = gate_drv.sp.reason;
+    mit_start.pending[n] = gate_drv.startup_pending;
+    mit_start.frame[n].u = TIM1->CCR1;
+    mit_start.frame[n].v = TIM1->CCR2;
+    mit_start.frame[n].w = TIM1->CCR3;
+    for (unsigned j = 0; j < 3; ++j)
+        mit_start.frame[n].current[j] = gate_drv.sp.cur[j];
+    mit_start.count = n + 1;
+}
+#endif
 static void motor_enable(bool enable) {
 #ifdef XDR_START_TRACE
     if (enable && !gate_drv.enable) bridge_begin(0);
 #endif
-#if XDR_IQ_STEP
     if (!enable && pwm_timing.in_control)
         pwm_timing.phase = PWM_RELEASE;
+#ifdef XDR_MIT_ACCEPTANCE
+    bool opening = enable && !gate_drv.enable && !mit_start.count;
+    if (opening) mit_start.before = TIM1->CNT;
 #endif
     gd_pwmenable(&gate_drv, enable);
+#ifdef XDR_MIT_ACCEPTANCE
+    if (opening && gate_drv.enable) {
+        mit_start.after = TIM1->CNT;
+        mit_start.dir = TIM1->CR1 & TIM_CR1_DIR;
+        mit_start.ccer = TIM1->CCER;
+        mit_start.trigger = TIM1->CCR4;
+        mit_start.scale = gate_drv.sp.amps_per_count;
+        for (unsigned j = 0; j < 4; ++j) mit_start.zero[j] = gate_drv.sp.zero[j];
+        mit_record(); // Last published frame before output enable.
+    }
+#endif
 }
 
 #if defined(XDR_LOSS_TRIAL)
@@ -426,6 +202,8 @@ static unsigned fixed_code;
 #endif
 
 static tPwmFrame motor_prepare_pwm(const tPwm *pwm) {
+    if (gd_startup_hold(&gate_drv))
+        return gd_prepare_voltage(&gate_drv, &(tPwm){.vbus = pwm->vbus}, NULL);
 #ifdef LOCKED_FIXED_PWM
     if (motor.mode == MOTOR_CURRENT_MODE) {
         if (!fixed_code)
@@ -495,6 +273,14 @@ static tPwmFrame motor_prepare_pwm(const tPwm *pwm) {
 
 static void motor_set_pwm(const tPwmFrame *frame) {
     gd_commit_pwm(&gate_drv, frame);
+    if (frame && pwm_maxima.running && gate_drv.fault == FAULT_NONE) {
+        // A valley crossed after the driver's check leaves no measurable margin.
+        uint32_t left = TIM1->CNT;
+        if (LL_TIM_IsActiveFlag_UPDATE(TIM1) || LL_TIM_GetDirection(TIM1) != LL_TIM_COUNTERDIRECTION_DOWN)
+            left = 0;
+        if (left < pwm_maxima.commit_min)
+            pwm_maxima.commit_min = left;
+    }
 }
 
 static inline void tick_motor_checked(void) {
@@ -530,7 +316,7 @@ static void calibration_missed_frame(void) {
         motor_rl_abort(&motor, CAL_SAMPLE_SYNC);
     }
 #if XDR_PSIF_LIVE
-    if (app_psif_busy()) app_psif_stop();
+    if (psif_busy()) psif_stop();
 #endif
 }
 
@@ -540,6 +326,52 @@ static volatile struct {
     uint32_t count, ccer, invalid;
     struct { uint32_t raw, sequence, pair; } frames[3960];
 } idle_trace;
+#if XDR_IDLE_TRACE == 2
+// Output-inhibited bench only. Observe DMA completion without consuming TC.
+static volatile struct {
+    uint32_t count, ccer, trigger, arr;
+    struct { uint32_t entry, last_busy, seen, flags, raw, pair, valley_raw, valley_pair; } row[300];
+} adc_timing;
+
+static void adc_timing_peak(void) {
+    unsigned n = adc_timing.count;
+    if (n >= 300 || gate_drv.sp.sequence < 20000U || !gate_drv.sp.zero_ready) return;
+    uint32_t entry = TIM1->CNT, busy = entry, start = DWT->CYCCNT;
+    unsigned budget = 128;
+    while (!(DMA1->ISR & DMA_ISR_TCIF1) && --budget && DWT->CYCCNT - start < 1600U)
+        busy = TIM1->CNT;
+    adc_timing.row[n].seen = TIM1->CNT;
+    adc_timing.row[n].flags = (DMA1->ISR & 15U) | (TIM1->CR1 & TIM_CR1_DIR);
+    adc_timing.row[n].entry = entry;
+    adc_timing.row[n].last_busy = busy;
+    adc_timing.row[n].raw = *(volatile uint32_t *)(uintptr_t)DMA1_Channel1->CMAR;
+    adc_timing.row[n].pair = gate_drv.sp.scheduled;
+    adc_timing.ccer |= TIM1->CCER;
+    adc_timing.trigger = TIM1->CCR4;
+    adc_timing.arr = TIM1->ARR;
+    adc_timing.count = n + 1;
+}
+#endif
+#endif
+
+#ifndef XDR_SINCOS_CAPTURE
+// Alternate conversion and feedback on successive valleys. This keeps the
+// ADC2 burst and the angle calculation off the peak control path.
+_Static_assert(PWM_FREQ == 20000, "SinCos tracking assumes 50 us PWM periods");
+static void sincos_valley(void) {
+    static unsigned tick;
+    tick = (tick + 1U) % 20U;
+    if (!enc_manager.sc_fast) {
+        if (!tick) bsp_adc_trigger_sincos();
+    } else if (!(tick & 1U)) {
+        bsp_adc_trigger_sincos();
+    } else {
+        uint16_t a, b;
+        uint32_t ts;
+        if (bsp_enc_adc_read_timed(&a, &b, &ts))
+            em_sincos_sample(&enc_manager, a, b, ts);
+    }
+}
 #endif
 
 static void arm_current_frame(void) {
@@ -549,14 +381,28 @@ static void arm_current_frame(void) {
     if (sample_armed) {
         tCurrentFrame frame = bsp_adc_take_current();
         sample_ready = gd_capture_current(&gate_drv, frame);
+#if defined(XDR_IDLE_TRACE) && XDR_IDLE_TRACE == 2
+        unsigned ix = adc_timing.count;
+        if (ix && ix <= 300 && !adc_timing.row[ix - 1].valley_pair) {
+            adc_timing.row[ix - 1].valley_raw = frame.word;
+            adc_timing.row[ix - 1].valley_pair = 1U + frame.pair + 16U * frame.status;
+        }
+#endif
         if (frame.status != FRAME_VALID)
             calibration_missed_frame();
 #if XDR_PSIF_LIVE
-        if (sample_ready && app_psif_busy())
+        if (sample_ready && psif_busy())
             psif_capture();
 #endif
     }
     sample_armed = gd_arm_current(&gate_drv);
+#ifndef XDR_SINCOS_CAPTURE
+    if (sample_armed && bsp_adc_sincos_active())
+        sincos_valley();
+#endif
+#ifdef XDR_MIT_ACCEPTANCE
+    if (mit_start.count && gate_drv.enable) mit_record();
+#endif
 #ifdef XDR_IDLE_TRACE
     uint32_t n = idle_trace.count;
     if (n < 3960 && gate_drv.sp.zero_ready && gate_drv.sp.sequence >= 20000U) {
@@ -585,12 +431,7 @@ static void arm_current_frame(void) {
 #endif
 #if XDR_PSIF_LIVE
     // Arm ADC first. Keep the 1 kHz estimator outside the peak-to-PWM deadline.
-    if (control_slot == RUN_PEAK && app_psif_busy() && !psif_consume()) {
-        if (psif_bench.fit.state == PSIF_LIVE_RUNNING) {
-            psif_bench.fit.state = PSIF_LIVE_PROTECTION;
-        }
-        psif_close();
-    }
+    if (control_slot == RUN_PEAK && psif_busy()) psif_process_frame();
 #endif
 }
 
@@ -762,6 +603,28 @@ static void motors_main_tick(void) {
 #if XDR_AF_MONITOR
     af_peak();
 #endif
+#if defined(XDR_IDLE_TRACE) && XDR_IDLE_TRACE == 2
+    adc_timing_peak();
+#endif
+#ifdef XDR_MIT_ACCEPTANCE
+    // Bench only. Independent of USB delivery and host clock granularity.
+    static unsigned elapsed, quiet;
+    static float origin;
+    if (motor.mode == MOTOR_MIT_MODE ||
+        (motor.mode == MOTOR_STARTING && motor.pending_config.mode == MOTOR_MIT_MODE)) {
+        if (!elapsed) origin = motor.sensor.rotor.pos;
+        if (motor.value_pending) quiet = 0;
+        const float *i = gate_drv.sp.cur;
+        if (!(fabsf(i[0]) < 1.6f && fabsf(i[1]) < 1.6f && fabsf(i[2]) < 1.6f)) {
+            gd_trip(&gate_drv, FAULT_OVERCURRENT);
+            mit_start.trip_sequence = gate_drv.sp.sequence;
+        } else if (!(fabsf(motor.sensor.rotor.vel) < 2.f))
+            gd_trip(&gate_drv, FAULT_OVERSPEED);
+        else if (++elapsed >= 9U * PWM_FREQ / 2U || ++quiet >= PWM_FREQ / 10U ||
+                 !(fabsf(motor.sensor.rotor.pos - origin) < .08f))
+            motor_stop(&motor);
+    } else elapsed = quiet = 0;
+#endif
 #if defined(XDR_SPEED_ACCEPTANCE) || defined(XDR_POSITION_ACCEPTANCE)
     static unsigned ticks;
 #ifdef XDR_POSITION_ACCEPTANCE
@@ -814,10 +677,8 @@ static void motors_main_tick(void) {
     } else ticks = 0;
 #endif
     pwm_timing_run(motor.mode != MOTOR_IDLE);
-#if XDR_IQ_STEP
     if (pwm_maxima.running)
         pwm_timing.phase = motor.pwm.enabled ? PWM_STEADY : PWM_STARTUP;
-#endif
     if (control_slot == WAIT_VALLEY && gate_drv.enable)
         missed_pwm_update();
     const bool run = control_slot == RUN_PEAK;
@@ -834,12 +695,13 @@ static void motors_main_tick(void) {
     if (!run)
         return;
     eMotorState requested = motor.mode == MOTOR_STARTING ? motor.pending_config.mode : motor.mode;
-    if (requested >= MOTOR_CURRENT_MODE && !em_feedback_ready(&enc_manager)) {
+    if (requested >= MOTOR_CURRENT_MODE && (feedback_error = em_feedback_error(&enc_manager))) {
         gd_trip(&gate_drv, FAULT_OBS_RUN);
+        feedback_error = NULL;
         return;
     }
 #if XDR_PSIF_LIVE
-    if (app_psif_busy()) {
+    if (psif_busy()) {
         psif_tick();
         return;
     }
@@ -887,7 +749,13 @@ const static tMotorOps motor_ops = {
     .write_pwm = motor_set_pwm,
 };
 
+static tScObservation sc_snapshot;
 const static tObsData obs_data = {
+    .sin_raw = &sc_snapshot.sin_raw,
+    .cos_raw = &sc_snapshot.cos_raw,
+    .sin_norm = &sc_snapshot.sin_norm,
+    .cos_norm = &sc_snapshot.cos_norm,
+    .sincos_angle = &sc_snapshot.angle,
     .zero_w1 = &gate_drv.sp.zero[0],
     .zero_v1 = &gate_drv.sp.zero[1],
     .zero_u2 = &gate_drv.sp.zero[2],
@@ -932,6 +800,10 @@ void PM_error_Callback(eFault fault) {
     const uint32_t elapsed = at_peak ? DWT->CYCCNT - pwm_timing.control_start : 0U;
     const uint16_t cnt = (uint16_t)TIM1->CNT;
     fault_log_capture((tFaultEvent){
+        .obs_cause = feedback_error,
+        .age_us = fault == FAULT_OBS_RUN ? bsp_elapsed_us(bsp_time_us(), enc_manager.raw_sample.ts_us) : 0U,
+        .sin_raw = enc_manager.sc_a, .cos_raw = enc_manager.sc_b,
+        .sc_delta = enc_manager.sc_delta, .sc_dt_us = enc_manager.sc_dt_us,
         .control_cycles = elapsed, .peak_delay = at_peak ? pwm_timing.peak_delay : 0U,
         .valley_delay = pwm_timing.valley_delay, .check_count = at_peak ? cnt : pwm_timing.check_count,
         .switching = pwm_timing.switching, .at_peak = at_peak,
@@ -942,7 +814,16 @@ void PM_error_Callback(eFault fault) {
         .temperature = gate_drv.Temp, .limit = gate_drv.max_current
     });
     eCalibrationResult reason = CAL_PROTECTION;
-    if (fault == FAULT_OVERCURRENT) reason = CAL_OVERCURRENT;
+    if (fault == FAULT_OVERCURRENT) {
+        reason = CAL_OVERCURRENT;
+        // gate_drv can trip before mc_rl_tick sees the offending sample.
+        tMotorRl *rl = &motor.rl;
+        if (rl->state == MOTOR_RL_RUNNING && rl->diagnostic) {
+            rl->diagnostic_peak = fmaxf(rl->diagnostic_peak, feedback);
+            rl->diagnostic_overcurrent_phase = rl->solve_pending ? rl->spectral.debug.last_stage :
+                rl->spectral.tick ? rl->spectral.phase : XMC_IDLE;
+        }
+    }
     if (fault == FAULT_OVERVOLTAGE) reason = CAL_OVERVOLTAGE;
     if (fault == FAULT_UNDERVOLTAGE) reason = CAL_UNDERVOLTAGE;
     if (fault == FAULT_OVERTEMP) reason = CAL_OVERTEMP;
@@ -953,8 +834,8 @@ void PM_error_Callback(eFault fault) {
     else
         motor_stop(&motor);
 #if XDR_PSIF_LIVE
-    if (app_psif_busy())
-        app_psif_stop();
+    if (psif_busy())
+        psif_stop();
 #endif
 }
 
@@ -966,6 +847,13 @@ bool app_main_init(void) {
     // 初始化参数服务+读参数
     if (!param_init(&param))
         return false;
+    if (!bsp_adc_select_sincos(param.value.rotor_enc == ENC_SINCOS))
+        return false;
+#ifndef XDR_SC_USB_SETUP
+    if (!param.recovery_required &&
+        (param.value.rotor_enc == ENC_SPI || param.value.rotor_enc == ENC_INT))
+        encoder_spi_start();
+#endif
     // Clamp old records to the immutable board limits before validating.
     param.value.undervoltage_threshold = fmaxf(MIN_VOLTAGE, param.value.undervoltage_threshold);
     param.value.overvoltage_threshold = fminf(MAX_VOLTAGE, param.value.overvoltage_threshold);
@@ -987,9 +875,13 @@ bool app_main_init(void) {
     return gd_init(&gate_drv);
 }
 
-static bool app_config_valid(const tParameter *p) {
-    return comm_can_valid(p) &&
-           gd_limits_valid(p) && em_config_valid(p) && mc_config_valid(p, &motor.timing);
+static eApplyResult app_config_check(const tParameter *p) {
+    if (!(p->mit_kp >= 0 && p->mit_kp <= p->mit_kpmax)) return APPLY_MIT_KP;
+    if (!(p->mit_kd >= 0 && p->mit_kd <= p->mit_kdmax)) return APPLY_MIT_KD;
+    if (!comm_can_valid(p)) return APPLY_CAN;
+    if (!gd_limits_valid(p)) return APPLY_LIMITS;
+    if (!em_config_valid(p)) return APPLY_ENCODER;
+    return mc_config_valid(p, &motor.timing) ? APPLY_OK : APPLY_MOTOR;
 }
 
 // Main-loop only. Block new enables before releasing the interrupt mask.
@@ -1018,7 +910,11 @@ static void resume_idle_control(void) {
 }
 
 bool app_store_parameters(bool restore_defaults) {
-    if ((!restore_defaults && !app_config_valid(&param.value)) || !pause_idle_control())
+    // Defaults select SPI and would drive PA7 on the next boot.
+    if (restore_defaults && bsp_adc_sincos_active()) return false;
+    if (!restore_defaults && (param.pending || app_config_check(&param.value) != APPLY_OK))
+        return false;
+    if (!pause_idle_control())
         return false;
     bool ok = restore_defaults ? param_reset(&param) : param_save(&param);
     if (!ok)
@@ -1026,27 +922,38 @@ bool app_store_parameters(bool restore_defaults) {
     return ok; // On success keep dispatch suspended until system reset.
 }
 
-bool app_main_config(void) {
-    tParameter candidate = param.value;
+eApplyResult app_main_config(uint8_t port) {
+    if (!param.pending) return APPLY_EMPTY;
+    tParameter candidate;
+    if (!param_take_candidate(&param, port, &candidate)) return APPLY_BUSY;
     const tParameter *old = &motor.param;
     bool bandwidth = candidate.clbw_coef != old->clbw_coef ||
         candidate.dclbw != old->dclbw || candidate.qclbw != old->qclbw;
     bool plant = candidate.motor_rs != old->motor_rs ||
         candidate.motor_ld != old->motor_ld || candidate.motor_lq != old->motor_lq;
+    bool coordinates = candidate.rotor_enc != old->rotor_enc || candidate.enc_chip != old->enc_chip ||
+        candidate.motor_polepairs != old->motor_polepairs || candidate.theta_offset != old->theta_offset ||
+        candidate.positive_dir != old->positive_dir || candidate.sensorless != old->sensorless ||
+        candidate.sincos_ratio != old->sincos_ratio;
+    if (!mc_ripple_valid(&candidate) || (candidate.ripple_order1 && (plant || coordinates)))
+        return APPLY_RIPPLE;
     bool missing = candidate.dclkp == 0 && candidate.dclki == 0 &&
                    candidate.qclkp == 0 && candidate.qclki == 0;
     bool automatic = candidate.dclbw > 0 && candidate.qclbw > 0;
     if (automatic && (bandwidth || plant || missing) &&
         !motor_current_tune(&candidate, 1.0f / motor.timing.dt))
-        return false;
-    if (!app_config_valid(&candidate) || !pause_idle_control())
-        return false;
+        return APPLY_CURRENT_PI;
+    eApplyResult result = app_config_check(&candidate);
+    if (result != APPLY_OK) return result;
+    if (!pause_idle_control()) return APPLY_BUSY;
     motor_apply_idle_config(&motor, &candidate);
+    if ((candidate.rotor_enc == ENC_SINCOS) != bsp_adc_sincos_active())
+        gate_drv.ready = false; // Hardware ownership changes only on reboot.
     em_apply_calibration(&enc_manager, &candidate);
     param.value = candidate;
     gd_configure(&gate_drv, &param.value);
     resume_idle_control();
-    return true;
+    return APPLY_OK;
 }
 
 static void app_param_apply(void) {
@@ -1057,7 +964,14 @@ static void app_param_apply(void) {
     // Never claim a default CAN address when the stored identity is unknown.
     bool bus_ready = !param.recovery_required && comm_motor_start(&comm, &param.value);
     // 编码器初始化
-    bool encoder_ready = em_init(&enc_manager, &param.value, &motor, &gate_drv);
+#ifdef XDR_SC_USB_SETUP
+    // USB migration with analog signals connected and old SPI settings still in Flash.
+    enc_manager = (tEncManager){.settings = &param.value, .motor = &motor, .gate = &gate_drv};
+    bool encoder_ready = false;
+#else
+    bool encoder_ready = !param.recovery_required &&
+                         em_init(&enc_manager, &param.value, &motor, &gate_drv);
+#endif
     gate_drv.ready = bus_ready && encoder_ready;
     // 电机算法初始化
     tMotorTiming motor_timing = {
@@ -1072,6 +986,9 @@ static void app_param_apply(void) {
         startup = param_defaults();
     }
     motor_init(&motor, startup, &motor_timing, &motor_ops);
+#if XDR_PSIF_LIVE
+    psif_bind(&enc_manager);
+#endif
     if (param.recovery_required)
         gd_trip(&gate_drv, FAULT_PARAM_STORAGE);
     pwm_register_callback(motors_main_tick, arm_current_frame);
@@ -1085,10 +1002,35 @@ void app_main_start(void) {
     while (1) {
         gd_loop_task(&gate_drv, motor.ctrl.current_fb);
         motor_rl_poll(&motor);
+        if (bsp_adc_sincos_active()) {
+            // Raw pair, calibrated vector and angle in one USB frame must match.
+            uint32_t key = bsp_critical_enter();
+            sc_snapshot = sc_observation;
+            bsp_critical_exit(key);
+        }
         app_cmd_loop_task(&cmd_services);
         em_loop_task(&enc_manager);
 #if XDR_AF_MONITOR
         af_monitor_poll();
+#endif
+#ifndef XDR_SINCOS_CAPTURE
+        // Only foreground can hand ADC2 back to the ISR after a sweep/abort.
+        if (bsp_adc_sincos_active() && !enc_manager.sc_fast) {
+            if (em_sc_tracking(&enc_manager)) {
+                enc_manager.sc_fast = true;
+                continue;
+            }
+            static uint32_t last_sc_ms;
+            uint16_t a, b;
+            uint32_t ts;
+            if (bsp_enc_adc_read_timed(&a, &b, &ts)) {
+                last_sc_ms = bsp_time_ms();
+                em_sincos_sample(&enc_manager, a, b, ts);
+            } else if (bsp_time_ms() - last_sc_ms > 10U) {
+                enc_manager.raw_sample.referenced = false;
+                sc_observation = (tScObservation){0};
+            }
+        }
 #endif
         fault_log_led(gate_drv.fault, gate_drv.enable);
     }

@@ -4,7 +4,7 @@ import math
 import struct
 
 from protocol import CAN_CODE_SHIFT, CAN_CODES, CAN_NODE_MASK, CAN_REPLY_BIT
-from protocol import CmdId, Didx, FbId, OBSDATA, PARAMETERS, Pidx, eCalibrationResult, eMotorState
+from protocol import CmdId, Didx, FbId, OBSDATA, PARAMETERS, Pidx, eCalibrationResult, eMotorState, eEncList
 
 CAN_COMMANDS = {code: cmd for cmd, code in CAN_CODES.items()}
 
@@ -220,13 +220,21 @@ def pack_stream_set(channel_ids):
     return bytes([len(ids), *ids])
 
 
-def unpack_connect_versions(payload):
+def connect_version_codes(payload):
     """三个小端 u32，版本编码为 0x00MMmmpp。"""
     _length(payload, 12)
-    return tuple(
-        f"{version >> 16}.{(version >> 8) & 0xFF}.{version & 0xFF}"
-        for version in struct.unpack("<III", payload)
-    )
+    app, hw_min, hw_max = struct.unpack("<III", payload)
+    if max(app, hw_min, hw_max) > 0xFFFFFF or hw_min > hw_max:
+        raise ValueError("握手版本范围无效")
+    return app, hw_min, hw_max
+
+
+def format_version(version):
+    return f"{version >> 16}.{(version >> 8) & 0xFF}.{version & 0xFF}"
+
+
+def unpack_connect_versions(payload):
+    return tuple(map(format_version, connect_version_codes(payload)))
 
 
 def pack_heartbeat(status_values):
@@ -285,7 +293,7 @@ CALIBRATION_FIELDS = {
     CmdId.CMD_RL_DIAGNOSTIC: ("tune_current",),
     CmdId.CMD_PSIF_TUNNING: ("tune_vel",),
     CmdId.CMD_MECH_TUNNING: (),  # dedicated opt-in only
-    CmdId.CMD_OBS_TUNNING: ("tune_current", "tune_vel"),
+    CmdId.CMD_OBS_TUNNING: ("tune_current",),
     CmdId.CMD_PID_TUNNING: ("scope",),
     CmdId.CMD_MIT_TUNNING: ("tune_current", "tune_vel"),
 }
@@ -311,7 +319,7 @@ CALIBRATION_FAILURES = {
     eCalibrationResult.CAL_RS_FIT_RESIDUAL: "R 电压电流拟合残差过大",
     eCalibrationResult.CAL_LS_WEAK_SIGNAL: "L 注入响应过小",
     eCalibrationResult.CAL_SAMPLE_SYNC: "三相 ADC 样本未按时完成，校准已停止",
-    eCalibrationResult.CAL_ENCODER_SIGNAL: "SPI 编码器数据失效或超时",
+    eCalibrationResult.CAL_ENCODER_SIGNAL: "编码器数据失效或采样超时",
     eCalibrationResult.CAL_ENCODER_FIT: "编码器方向或零偏拟合失败",
     eCalibrationResult.CAL_ENCODER_POLE_PAIRS: "编码器扫描极对数不匹配",
 }
@@ -328,6 +336,53 @@ def unpack_calibration_feedback(payload):
     return None if success else CALIBRATION_FAILURES.get(result, f"未知原因（0x{result:02X}）")
 
 
+def unpack_rl_feedback(payload):
+    if len(payload) == 2:
+        return unpack_calibration_feedback(payload), None
+    _length(payload, 14)
+    failure = unpack_calibration_feedback(payload[:2])
+    phases = struct.unpack_from("<3f", payload, 2)
+    if (payload[1] not in (eCalibrationResult.CAL_OK, eCalibrationResult.CAL_IMBALANCE)
+            or not all(math.isfinite(r) and r > 0 for r in phases)):
+        raise ValueError("三相电阻回包无效")
+    return failure, phases
+
+
+def unpack_encoder_feedback(payload):
+    if len(payload) == 2:  # 0.3.9 and earlier
+        return {"failure": unpack_calibration_feedback(payload), "detail": ""}
+    _length(payload, 5)
+    failure = unpack_calibration_feedback(payload[:2])
+    encoder, configured, fitted = payload[2:]
+    detail = ""
+    if failure is None:
+        if encoder == eEncList.ENC_SINCOS and fitted:
+            if not configured or configured % fitted:
+                raise ValueError("换相倍率与配置极对数不兼容")
+            detail = f"换相倍率 {fitted}，按配置 {configured} 极对换算为转子每圈 {configured // fitted} 个信号周期"
+        elif encoder == eEncList.ENC_SINCOS:
+            detail = f"信号周期验证通过，沿用配置的 {configured} 极对，无法独立核验极对数"
+        elif fitted and fitted == configured:
+            detail = f"极对数匹配（{configured}）"
+        else:
+            raise ValueError("编码器校准成功回包中的极对数不一致")
+    elif payload[1] == eCalibrationResult.CAL_INVALID_DATA:
+        failure = "对齐电流未满足校准要求，请检查电流反馈、母线电压和电流环增益"
+    elif payload[1] == eCalibrationResult.CAL_NOT_READY:
+        failure = "校准条件未满足，请检查编码器配置、采样零点和电流环增益"
+    elif payload[1] == eCalibrationResult.CAL_ENCODER_POLE_PAIRS:
+        if encoder == eEncList.ENC_SINCOS:
+            failure = (f"拟合换相倍率 {fitted} 与配置的 {configured} 极对不兼容，未应用校准结果"
+                       if fitted else "正反扫未得到可信的换相倍率，无法推算极对数")
+        elif fitted and fitted != configured:
+            failure = f"极对数不匹配，当前配置 {configured}，正反扫拟合为 {fitted}。未应用校准结果"
+        else:
+            failure = f"极对数核验未通过，当前配置 {configured}，正反扫未得到可信的极对数"
+    return {"failure": failure, "detail": detail, "configured_poles": configured,
+            "fitted_poles": None if encoder == eEncList.ENC_SINCOS else fitted or None,
+            "fitted_ratio": fitted or None}
+
+
 def unpack_rl_diagnostic(payload):
     """解析 RL 参数诊断的质量标志和 SI 单位结果。"""
     _length(payload, 26)
@@ -337,12 +392,43 @@ def unpack_rl_diagnostic(payload):
     return failure, flags, r_status, l_status, rs, l0, residual, stage, peak, limit
 
 
-def pack_mechanical_sweep(kt, current, *, low_speed=False):
+def pack_mechanical_sweep(kt, current, *, low_speed=False, reverse=False, hold=None, schedule_kp=False, ripple_run=None, trial_terms=None):
+    if ripple_run is not None and (ripple_run not in ("baseline", "trial") or
+                                   not low_speed or reverse or hold is not None or schedule_kp):
+        raise ValueError("补偿辨识只支持正向双档验证")
+    if schedule_kp and (not low_speed or hold is not None):
+        raise ValueError("Kp scheduling requires a two-speed verification")
+    if hold is not None and (not low_speed or isinstance(hold, bool) or hold not in (1, 2, 3, 4, 5, 10)):
+        raise ValueError("恒速验证支持 1～5 或 10 rad/s")
+    if reverse and not low_speed:
+        raise ValueError("仅低速验证可反转。")
     if _finite(kt) <= 0:
         raise ValueError("请输入有效 Kt")
     if _finite(current) <= 0:
         raise ValueError("校准电流必须大于 0")
-    return pack_single(kt) + pack_single(current) + bytes([2 if low_speed else 1])
+    if trial_terms is not None:
+        if (not low_speed or type(hold) is not int or not 1 <= hold <= 5
+                or not isinstance(trial_terms, (tuple, list)) or len(trial_terms) != 4):
+            raise ValueError("临时四阶补偿仅限正反向 1～5 rad/s 恒速试验")
+        seen = set()
+        packet = bytearray(struct.pack("<ffB", kt, current, (28 if reverse else 19)+hold))
+        total = 0.
+        for k, a, b in trial_terms:
+            if (any(type(x) is not int for x in (k,a,b)) or k in seen or
+                    not 1 <= k <= 192 or not 0 < max(abs(a), abs(b)) <= 400):
+                raise ValueError("临时补偿阶次或系数无效")
+            total += math.hypot(a, b)
+            seen.add(k)
+            packet.extend(struct.pack("<Bhh", k, a, b))
+        if total > min(600, math.floor(120*current)):
+            raise ValueError("临时补偿超过校准电流的 12% 或 600 mA")
+        return bytes(packet)
+    profile = {None: 2, 5: 4, 10: 6, 1: 12, 2: 14, 3: 16, 4: 18}[hold] if low_speed else 1
+    if schedule_kp:
+        profile = 8
+    if ripple_run:
+        profile = 10 if ripple_run == "baseline" else 11
+    return pack_single(kt) + pack_single(current) + bytes([profile + bool(reverse)])
 
 
 def pack_calibration(command, values):

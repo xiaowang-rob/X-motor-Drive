@@ -132,14 +132,70 @@ class OrderFit:
     spread: float
 
 
-def order_fit(frames, dt, pole_pairs, kt, inertia, friction):
+def _basis(theta, average, orders):
+    harmonics = [average(f(k*theta)) for k in orders for f in (np.cos, np.sin)]
+    return np.column_stack([np.ones_like(harmonics[0]), *harmonics])
+
+
+def _discover_orders(records, average, direction):
+    """Select on first halves only. The other halves check phase and amplitude."""
+    training = []
+    for _, theta, y in records:
+        n = len(y)//2
+        # Leave one integration window between training and validation.
+        size = n - (len(theta)-len(y))
+        span = direction*(theta[size-1]-theta[0])
+        training.append((theta[:n], y[:size], span))
+    selected = []
+    for _ in range(2):
+        best, gain = None, 0.
+        for k in range(1, 65):
+            if k in selected or any(k*span < 6*np.pi for _, _, span in training):
+                continue
+            score = 0.
+            for theta, y, _ in training:
+                x = _basis(theta, average, [*selected, k])
+                if np.linalg.cond(x) > 10:
+                    break
+                def loss(matrix):
+                    r = y - matrix @ np.linalg.lstsq(matrix, y, rcond=None)[0]
+                    return r @ r
+                score += (loss(x[:, :-2])-loss(x))/max(1e-12, len(y)*y.var())
+            else:
+                if score > gain:
+                    best, gain = k, score
+        # Require each new harmonic to explain at least 1% of original
+        # variance on average. A single strong order needs no filler term.
+        if best is None or gain < .01*len(training):
+            if selected:
+                break
+            raise ValueError("未找到可验证的扰动阶次。")
+        selected.append(best)
+    return selected
+
+
+def _speed_windows(hold):
+    if hold is None:
+        return [(.6, 5, 1.), (2.35, 10, 1.)]
+    if type(hold) is not int or hold not in (1, 2, 3, 4, 5, 10):
+        raise ValueError("恒速档仅支持 1～5 或 10 rad/s。")
+    return [(.6, hold, 2.7)]
+
+
+def order_fit(frames, dt, pole_pairs, kt, inertia, friction, *, direction=1, orders=None, hold=None):
     """Estimate equivalent load current in rotor coordinates, not time FFT bins."""
     v, iq, angle = _record(frames, dt)
-    if (not all(map(math.isfinite, (kt, inertia, friction, pole_pairs))) or
+    if (direction not in (-1, 1) or not all(map(math.isfinite, (kt, inertia, friction, pole_pairs))) or
             kt <= 0 or inertia <= 0 or friction < 0 or
             not 1 <= pole_pairs <= 16 or int(pole_pairs) != pole_pairs):
         raise ValueError("需要有效的极对数、Kt、J 和 B。")
-    orders = (2*int(pole_pairs), 4*int(pole_pairs))
+    automatic = isinstance(orders, str) and orders == "auto"
+    if orders is None:
+        orders = (2*int(pole_pairs), 4*int(pole_pairs))
+    elif not automatic and (not isinstance(orders, (tuple, list)) or len(orders) != 2 or
+          any(type(k) is not int or not 1 <= k <= 64 for k in orders) or
+          orders[0] == orders[1]):
+        raise ValueError("Expected two distinct mechanical orders in 1..64")
     n = round(.005/dt)
     weights = np.ones(n+1)/n
     weights[[0, -1]] *= .5
@@ -147,40 +203,54 @@ def order_fit(frames, dt, pole_pairs, kt, inertia, friction):
     def average(x):
         return np.convolve(x, weights, 'valid')
 
-    result = []
-    for start, target in ((.6, 5), (2.35, 10)):
-        sl = slice(round(start/dt), round((start+1)/dt))
+    windows = _speed_windows(hold)
+    records = []
+    for start, target, duration in windows:
+        sl = slice(round(start/dt), round((start+duration)/dt))
         theta = np.unwrap(angle[sl])
         velocity = v[sl]
         if (np.max(np.abs(np.diff(theta))) > .1 or
-                abs(theta[-1]-theta[0]-velocity.mean()) > .15*target):
+                abs(velocity.mean()-direction*target) > .1*target or
+                abs(theta[-1]-theta[0]-velocity.mean()*duration) > .15*target*duration):
             raise ValueError("机械角度与速度不一致。")
         # Integrate both the disturbance model and the angular basis over
         # the same 5 ms. This avoids point differentiation and phase shifts.
         y = average(iq[sl] - friction/kt*velocity)
         y -= inertia/kt*(velocity[n:]-velocity[:-n])/(n*dt)
-        columns = [np.ones_like(y)]
-        for order in orders:
-            columns.extend((average(np.cos(order*theta)), average(np.sin(order*theta))))
-        x = np.column_stack(columns)
+        records.append((target, theta, y))
+    if automatic:
+        orders = _discover_orders(records, average, direction)
+    result = []
+    for target, theta, y in records:
+        x = _basis(theta, average, orders)
         coeff = []
         for part in np.array_split(np.arange(len(y)), 2):
-            if ((theta[part[-1]]-theta[part[0]])*orders[0] < 6*np.pi or
+            if (direction*(theta[part[-1]]-theta[part[0]])*min(orders) < 6*np.pi or
                     np.linalg.cond(x[part]) > 10):
                 raise ValueError("角度覆盖不足，无法验证阶次。")
-            coeff.append(np.linalg.lstsq(x[part], y[part], rcond=None)[0][1:].reshape(2, 2))
+            coeff.append(np.linalg.lstsq(x[part], y[part], rcond=None)[0][1:].reshape(len(orders), 2))
         for order, a, b in zip(orders, *coeff):
             c, s = (a+b)/2
             result.append(OrderFit(target, order, float(c), float(s), float(np.linalg.norm(a-b))))
+    if automatic:
+        # Only report harmonics replicated on the unseen halves of all runs.
+        valid = {k for k in orders if all(
+            math.hypot(t.cosine, t.sine) >= .005 and
+            t.spread <= .3*math.hypot(t.cosine, t.sine)
+            for t in result if t.order == k)}
+        result = [t for t in result if t.order in valid]
+        if not result:
+            raise ValueError("前后半段未发现可重复的扰动阶次。")
     return result
 
 
 def compensation_candidate(terms):
     """Screen two plateaus and return a bounded, disabled RAM-map candidate."""
-    if len(terms) != 4:
+    if len(terms) not in (2, 4):
         raise ValueError("需要两档完整的阶次数据。")
     candidates = []
-    for left, right in zip(terms[:2], terms[2:]):
+    half = len(terms)//2
+    for left, right in zip(terms[:half], terms[half:]):
         if (left.order != right.order or (left.target, right.target) != (5, 10)
                 or not 1 <= left.order <= 64):
             raise ValueError("阶次或验证速度不匹配。")
@@ -194,6 +264,19 @@ def compensation_candidate(terms):
         candidates.append((left.order, (a+b)/2))
     if not candidates:
         raise ValueError("两档速度未发现相位和幅值可重复的分量。")
+    return _quantize(candidates)
+
+
+def band_candidate(terms):
+    """Two paired orders at 5 and 10 rad/s with independent current budgets."""
+    common = compensation_candidate(terms)
+    if len(common) != 2 or common[0][0] == common[1][0]:
+        raise ValueError("分档补偿需要两个可重复的不同阶次。")
+    return [slot for band in (terms[:2], terms[2:])
+            for slot in _quantize([(t.order, np.array([t.cosine, t.sine])) for t in band])]
+
+
+def _quantize(candidates):
     # Start at half amplitude at most. Bound the sum of amplitudes before
     # quantization to avoid flat-topping the firmware's ±200 mA lookup table.
     gain = min(.5, .198/sum(np.linalg.norm(pair) for _, pair in candidates))
@@ -207,11 +290,15 @@ def compensation_candidate(terms):
     return result
 
 
-def low_speed_report(frames, dt):
+def low_speed_report(frames, dt, *, direction=1, hold=None):
+    """Report speed along the commanded direction."""
+    if direction not in (-1, 1):
+        raise ValueError("无效方向。")
     v, _, _ = _record(frames, dt)
+    v = direction * v
     result = []
-    for start, target in ((.6, 5), (2.35, 10)):
-        segment = v[round(start/dt):round((start+1)/dt)]
+    for start, target, duration in _speed_windows(hold):
+        segment = v[round(start/dt):round((start+duration)/dt)]
         # Slide over every 100 ms interval so stalls cannot straddle two bins.
         n = round(.1/dt)
         blocks = np.convolve(segment, np.ones(n)/n, "valid")
@@ -219,10 +306,12 @@ def low_speed_report(frames, dt):
         ripple = float(segment.std())
         minimum = float(blocks.min())
         ok = abs(mean-target) <= .1*target and ripple <= .2*target and minimum > .5*target
-        # Each segment spans one second. Report the strongest non-DC component
+        # Report the strongest non-DC component
         # as an approximate order, not a diagnosis of its physical source.
         spectrum = np.abs(np.fft.rfft((segment - mean)*np.hanning(len(segment))))
         freq = int(1 + np.argmax(spectrum[1:])) if ripple > 1e-6 else 0
+        if hold is not None:
+            freq /= len(segment)*dt
         order = 2*math.pi*freq/mean if mean > .5 else 0.
         result.append((target, mean, ripple, minimum, freq, order, ok))
     return result

@@ -70,6 +70,11 @@ endif()
 option(XDR_MOTOR_LTO "Link-time optimization for Release motor algorithms" ON)
 if(XDR_MOTOR_LTO)
     set_property(TARGET motor_drive PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+    # Windows Arm GCC can fail to rename the temporary object in parallel LTO.
+    # Serialize just the final LTO step, leaving Ninja compilation parallel.
+    if(CMAKE_HOST_WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        target_link_options(motor_drive INTERFACE $<$<CONFIG:Release>:-flto=1>)
+    endif()
 endif()
 target_compile_definitions(motor_drive PRIVATE $<$<NOT:$<CONFIG:Debug>>:NDEBUG>)
 
@@ -89,6 +94,8 @@ add_library(motor_services STATIC
         abs/usb_com.c
         services/comm.c
         services/enc_manager.c
+        services/psif_service.c
+        services/enc_sincos_cal.c
         services/gate_drv.c
         services/obsdata.c
         services/parameters.c

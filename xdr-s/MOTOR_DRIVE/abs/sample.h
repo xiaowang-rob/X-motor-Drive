@@ -3,7 +3,7 @@
 
 #include "device_status.h"
 
-// Pair names refer to physical shunts. CDR low half is ADC1, high half ADC2.
+// Low/high halves are W/U, W/V or V/U. SinCos packs both from ADC1.
 typedef enum { PAIR_UW, PAIR_VW, PAIR_UV } tCurrentPair;
 typedef enum {
     FRAME_MISSING, FRAME_VALID, FRAME_ERROR, FRAME_LATE, FRAME_DMA,
@@ -34,7 +34,7 @@ typedef struct {
 typedef struct {
     const tSampleDevHandle *handle; // 驱动句柄，由 init 注入
     eDeviceStatus dstate;           // 设备状态
-    float zero[4]; // ADC1 W,V and ADC2 U,V in counts
+    float zero[4]; // First slot W,V and second slot U,V in counts
     uint8_t count[4], zero_mask;
     uint16_t low[4], high[4], noise[4], idle_ticks;
     uint32_t sum[4], errors;

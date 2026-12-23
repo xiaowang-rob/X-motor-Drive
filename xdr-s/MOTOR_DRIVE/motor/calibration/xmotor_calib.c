@@ -317,6 +317,11 @@ void xmc_sample_paired(xmc_t *cal, float ialpha, float ibeta, float va, float vb
 }
 
 /* ------------------------------------------------------------------ */
+// The measurement solvers run from motor_rl_poll, outside the TIM1 path.
+#if defined(__GNUC__) && !defined(__clang__) && defined(__arm__)
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+#endif
 static xmc_status_t eval_R(xmc_t *cal, xmc_debug_r_t *debug)
 {
     const xmc_cfg_t *c = cal->cfg;
@@ -518,6 +523,10 @@ static void finish_L(xmc_t *cal)
         cal->res.status = XMC_OK;
     }
 }
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(__arm__)
+#pragma GCC pop_options
+#endif
 
 void xmc_poll(xmc_t *cal)
 {

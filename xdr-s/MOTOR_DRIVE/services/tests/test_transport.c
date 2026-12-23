@@ -1,6 +1,7 @@
 // Host-only protocol loopback. No physical bus or USB device.
 #include "bus_com.h"
 #include "can_id.h"
+#include "../control_link.h"
 #include "uart_com.h"
 #include "crc.h"
 #include <assert.h>
@@ -137,7 +138,31 @@ static void concurrent_queue(void) {
 }
 #endif
 
+static void test_control_link(void) {
+    const uint32_t start = UINT32_MAX - 99U;
+    for (unsigned owner = PORT_UART; owner <= PORT_CAN; ++owner) {
+        tControlLink link = {.active = true, .port = owner, .last_ms = start};
+        for (unsigned other = PORT_UART; other <= PORT_CAN; ++other) {
+            assert(control_owns(&link, other) == (owner == other));
+            if (other != owner) control_heartbeat(&link, other, start + 100U);
+        }
+        assert(link.last_ms == start);
+        control_heartbeat(&link, owner, start + 200U);
+        uint32_t deadline = start + (owner == PORT_CAN ? 250U : 1200U);
+        assert(!control_expired(&link, false, deadline - 1U));
+        assert(control_expired(&link, false, deadline));
+        assert(!control_expired(&link, false, deadline + 1U));
+        control_heartbeat(&link, owner, deadline + 2U);
+        assert(!control_owns(&link, owner));
+        link.active = true;
+        assert(!control_expired(&link, true, deadline));
+        assert(!control_owns(&link, owner));
+    }
+    puts("Control ownership, heartbeat, idle and wraparound deadlines passed");
+}
+
 int main(void) {
+    test_control_link();
 #ifdef _WIN32
     concurrent_queue();
 #endif

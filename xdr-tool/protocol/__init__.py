@@ -79,9 +79,30 @@ class Pidx:
     PARAM_CURRENT_FEEDFORWARD = 76  # 电流环前馈
     PARAM_FW_ENABLE = 80  # 启用弱磁
     PARAM_MOTOR_MAX_CURRENT = 77  # 电机最大电流
+    PARAM_SINCOS_CROSS = 78  # SIN/COS正交校正系数
+    PARAM_SINCOS_RATIO = 79  # SIN/COS换相倍率
+    PARAM_MOTOR_RU = 81  # U相等效电阻(Ru)
+    PARAM_MOTOR_RV = 82  # V相等效电阻(Rv)
+    PARAM_MOTOR_RW = 83  # W相等效电阻(Rw)
+    PARAM_PHASE_R_ENABLE = 84  # 三相电阻补偿
+    PARAM_BOOST_RATIO = 85  # 增磁电流比例 (0～0.1)
+    PARAM_BOOST_FULL_SPEED = 86  # 全增磁速度
+    PARAM_BOOST_EXIT_SPEED = 87  # 增磁退出速度
+    PARAM_BOOST_ENABLE = 88  # 启动与低速增磁
+    PARAM_VSCHED_START = 89  # Kp调度起始速度
+    PARAM_VSCHED_END = 90  # Kp调度结束速度
+    PARAM_VSCHED_RATIO = 91  # 高速Kp比例（大于0且不超过1）
+    PARAM_VSCHED_ENABLE = 92  # 速度环Kp调度
+    PARAM_RIPPLE_ORDER1 = 93  # 补偿1阶次
+    PARAM_RIPPLE_COS1 = 94  # 补偿1余弦
+    PARAM_RIPPLE_SIN1 = 95  # 补偿1正弦
+    PARAM_RIPPLE_ORDER2 = 96  # 补偿2阶次
+    PARAM_RIPPLE_COS2 = 97  # 补偿2余弦
+    PARAM_RIPPLE_SIN2 = 98  # 补偿2正弦
+    PARAM_RIPPLE_ENABLE = 99  # 低速波动补偿
     PARAM_ALL = 255  # 全部参数；写入时仅发送此 ID 表示应用全部已写入参数，重置时表示全部重置，不携带 value
-    NUM_OF_PARAM = 81  # PARAM总数
-PARAM_NUM = 81
+    NUM_OF_PARAM = 100  # PARAM总数
+PARAM_NUM = 100
 
 class Didx:
     DATA_CURRENT_U = 1  # U相电流
@@ -140,8 +161,16 @@ class Didx:
     DATA_CAN_RX_LOST = 54  # CAN 硬件接收溢出事件
     DATA_CAN_RX_FULL = 55  # CAN 软件队列满丢帧数
     DATA_CAN_TIMEOUT = 56  # CAN 控制超时释放次数
-    NUM_OF_DATA = 57  # DATA总数
-DATA_NUM = 57
+    DATA_SIN_RAW = 57  # SIN 原码 (PA6)
+    DATA_COS_RAW = 58  # COS 原码 (PA7)
+    DATA_SIN_NORM = 59  # SIN 校正值
+    DATA_COS_NORM = 60  # COS 校正值
+    DATA_SINCOS_ANGLE = 61  # SinCos 信号角
+    DATA_DUTY_U = 62  # U相输出占空比
+    DATA_DUTY_V = 63  # V相输出占空比
+    DATA_DUTY_W = 64  # W相输出占空比
+    NUM_OF_DATA = 65  # DATA总数
+DATA_NUM = 65
 
 class CmdId:
     CMD_CONNECT = 240  # 设置连接状态并返回应用版本和支持的硬件版本范围
@@ -406,6 +435,27 @@ PARAMETERS = {
     76: ProtocolField(76, 'PARAM_CURRENT_FEEDFORWARD', 'current_feedforward', '电流环前馈', '', 'FLD_U8', 0, [('关闭', 0), ('电感解耦', 1), ('电感解耦和反电势', 2)]),
     80: ProtocolField(80, 'PARAM_FW_ENABLE', 'fw_enable', '启用弱磁', '', 'FLD_BOOL', False, None),
     77: ProtocolField(77, 'PARAM_MOTOR_MAX_CURRENT', 'motor_max_current', '电机最大电流', 'A', 'FLD_F32', 3.3, None),
+    78: ProtocolField(78, 'PARAM_SINCOS_CROSS', 'sincos_cross', 'SIN/COS正交校正系数', '', 'FLD_F32', 2.0, None),
+    79: ProtocolField(79, 'PARAM_SINCOS_RATIO', 'sincos_ratio', 'SIN/COS换相倍率', '', 'FLD_U8', 1, None),
+    81: ProtocolField(81, 'PARAM_MOTOR_RU', 'motor_ru', 'U相等效电阻(Ru)', 'Ω', 'FLD_F32', 0.0, None),
+    82: ProtocolField(82, 'PARAM_MOTOR_RV', 'motor_rv', 'V相等效电阻(Rv)', 'Ω', 'FLD_F32', 0.0, None),
+    83: ProtocolField(83, 'PARAM_MOTOR_RW', 'motor_rw', 'W相等效电阻(Rw)', 'Ω', 'FLD_F32', 0.0, None),
+    84: ProtocolField(84, 'PARAM_PHASE_R_ENABLE', 'phase_r_enable', '三相电阻补偿', '', 'FLD_BOOL', False, None),
+    85: ProtocolField(85, 'PARAM_BOOST_RATIO', 'boost_ratio', '增磁电流比例 (0～0.1)', '', 'FLD_F32', 0.1, None),
+    86: ProtocolField(86, 'PARAM_BOOST_FULL_SPEED', 'boost_full_speed', '全增磁速度', 'rad/s', 'FLD_F32', 10.0, None),
+    87: ProtocolField(87, 'PARAM_BOOST_EXIT_SPEED', 'boost_exit_speed', '增磁退出速度', 'rad/s', 'FLD_F32', 30.0, None),
+    88: ProtocolField(88, 'PARAM_BOOST_ENABLE', 'boost_enable', '启动与低速增磁', '', 'FLD_BOOL', False, None),
+    89: ProtocolField(89, 'PARAM_VSCHED_START', 'vsched_start', 'Kp调度起始速度', 'rad/s', 'FLD_F32', 5.0, None),
+    90: ProtocolField(90, 'PARAM_VSCHED_END', 'vsched_end', 'Kp调度结束速度', 'rad/s', 'FLD_F32', 10.0, None),
+    91: ProtocolField(91, 'PARAM_VSCHED_RATIO', 'vsched_ratio', '高速Kp比例（大于0且不超过1）', '', 'FLD_F32', 0.6666667, None),
+    92: ProtocolField(92, 'PARAM_VSCHED_ENABLE', 'vsched_enable', '速度环Kp调度', '', 'FLD_BOOL', False, None),
+    93: ProtocolField(93, 'PARAM_RIPPLE_ORDER1', 'ripple_order1', '补偿1阶次', '', 'FLD_U8', 0, None),
+    94: ProtocolField(94, 'PARAM_RIPPLE_COS1', 'ripple_cos1', '补偿1余弦', 'mA', 'FLD_I16', 0, None),
+    95: ProtocolField(95, 'PARAM_RIPPLE_SIN1', 'ripple_sin1', '补偿1正弦', 'mA', 'FLD_I16', 0, None),
+    96: ProtocolField(96, 'PARAM_RIPPLE_ORDER2', 'ripple_order2', '补偿2阶次', '', 'FLD_U8', 0, None),
+    97: ProtocolField(97, 'PARAM_RIPPLE_COS2', 'ripple_cos2', '补偿2余弦', 'mA', 'FLD_I16', 0, None),
+    98: ProtocolField(98, 'PARAM_RIPPLE_SIN2', 'ripple_sin2', '补偿2正弦', 'mA', 'FLD_I16', 0, None),
+    99: ProtocolField(99, 'PARAM_RIPPLE_ENABLE', 'ripple_enable', '低速波动补偿', '', 'FLD_BOOL', False, None),
 }
 PARAM_BY_NAME = {field.id_name: field for field in PARAMETERS.values()}
 
@@ -466,6 +516,14 @@ OBSDATA = {
     54: ProtocolField(54, 'DATA_CAN_RX_LOST', 'can_rx_lost', 'CAN 硬件接收溢出事件', '', 'FLD_F32', 0.0, None),
     55: ProtocolField(55, 'DATA_CAN_RX_FULL', 'can_rx_full', 'CAN 软件队列满丢帧数', '', 'FLD_F32', 0.0, None),
     56: ProtocolField(56, 'DATA_CAN_TIMEOUT', 'can_timeout', 'CAN 控制超时释放次数', '', 'FLD_F32', 0.0, None),
+    57: ProtocolField(57, 'DATA_SIN_RAW', 'sin_raw', 'SIN 原码 (PA6)', '码', 'FLD_F32', 0.0, None),
+    58: ProtocolField(58, 'DATA_COS_RAW', 'cos_raw', 'COS 原码 (PA7)', '码', 'FLD_F32', 0.0, None),
+    59: ProtocolField(59, 'DATA_SIN_NORM', 'sin_norm', 'SIN 校正值', '', 'FLD_F32', 0.0, None),
+    60: ProtocolField(60, 'DATA_COS_NORM', 'cos_norm', 'COS 校正值', '', 'FLD_F32', 0.0, None),
+    61: ProtocolField(61, 'DATA_SINCOS_ANGLE', 'sincos_angle', 'SinCos 信号角', 'rad', 'FLD_F32', 0.0, None),
+    62: ProtocolField(62, 'DATA_DUTY_U', 'duty_u', 'U相输出占空比', '%', 'FLD_F32', 0.0, None),
+    63: ProtocolField(63, 'DATA_DUTY_V', 'duty_v', 'V相输出占空比', '%', 'FLD_F32', 0.0, None),
+    64: ProtocolField(64, 'DATA_DUTY_W', 'duty_w', 'W相输出占空比', '%', 'FLD_F32', 0.0, None),
 }
 OBS_BY_NAME = {field.id_name: field for field in OBSDATA.values()}
 

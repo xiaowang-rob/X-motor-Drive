@@ -12,19 +12,7 @@ XDr-S 电机驱动器工程，包含 STM32G474 固件、Python 上位机、共�
 | 配套仿真 | `motor-sim/XMotor-Sim/README.md` | PMSM、逆变器与采样、参数辨识和编码器标定实验，独立于固件构建 |
 | 第三方库 | [TinyUSB](third_party/tinyusb/) | 固件 BSP 直接通过 CMake 引用 |
 
-构建、回归和实板步骤见[工程验证](#工程验证)。配套仿真目录 `motor-sim/` 需单独取得，当前工作副本未包含该目录。
-
-## Obsidian 项目知识
-
-Vault 项目目录为 `Engineering-Knowledge/03_Projects/FOC驱动器-XDr/`。按以下文件名在 Obsidian 中定位。
-
-| 页面 | 对照当前工程 |
-|---|---|
-| FOC驱动器项目主页.md | 提供项目目标、硬件选型与版本规划。页中的固件框架和上位机 MVP 待办早于当前仓库中的固件与上位机实现。SMO/HFI 源码目前保存在[参考目录](xdr-s/MOTOR_DRIVE/motor/sensor/observer/reference/README.md)，未加入现行构建 |
-| 通信协议设计.md | 提供 CAN、USART 和 USB 的设计背景。当前 USB 帧、端点和升级行为以[固件 USB 文档](xdr-s/BSP/usb/README.md)和两端实现为准 |
-| 上位机设计.md | 提供功能和交互设计。现行上位机使用 PyQt5，运行和测试入口见[上位机说明](xdr-tool/README.md) |
-| FOC驱动器-测试记录.md | 提供板卡测试记录和模板。仓库的主机及固件基线见下文，实板结果须以具体板卡和固件的实测记录确认 |
-
+构建、回归和实板步骤见[工程验证](#工程验证)。配套仿真目录 `motor-sim/` 需单独取得，默认不随 Git 分发。
 
 ## 当前进度
 

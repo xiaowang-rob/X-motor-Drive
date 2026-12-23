@@ -8,6 +8,11 @@
 
 typedef struct {
     eFault code;
+    const char *obs_cause;
+    uint32_t age_us;
+    uint16_t sin_raw, cos_raw;
+    float sc_delta;
+    uint32_t sc_dt_us;
     tFrameStatus reason;
     uint32_t raw;
     uint8_t pair;

@@ -37,7 +37,7 @@ volatile tPwmMaxima pwm_maxima;
 void pwm_timing_run(bool running) {
     if (running != pwm_maxima.running) {
         if (running)
-            pwm_maxima = (tPwmMaxima){.running = true};
+            pwm_maxima = (tPwmMaxima){.running = true, .commit_min = UINT32_MAX};
         else
             pwm_maxima.running = false;
     }
@@ -81,11 +81,11 @@ void bsp_pwm_irq(void) {
         uint32_t peak = pwm_timing.peak_delay + elapsed;
         record_max(&pwm_maxima.peak, peak);
 #if XDR_IQ_STEP
-        uint8_t phase = pwm_timing.phase;
         pwm_maxima.last_peak = peak;
+#endif
+        uint8_t phase = pwm_timing.phase;
         record_max(&pwm_maxima.phase_peak[phase], peak);
         ++pwm_maxima.phase_count[phase];
-#endif
     }
 }
 
@@ -118,7 +118,7 @@ static void gate_drv_power(void *dev, bool on) {
 }
 
 static void mcu_pwm_enable(void *dev, bool en) {
-#ifdef XDR_IDLE_TRACE
+#if defined(XDR_IDLE_TRACE) || defined(XDR_SC_USB_SETUP)
     en = false;
 #endif
     tMcuPwm *pwm = (tMcuPwm *)dev;

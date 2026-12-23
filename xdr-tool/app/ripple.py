@@ -1,7 +1,19 @@
 """Developer-only speed ripple calibration. Angles in rad, current in A."""
 import struct
 import numpy as np
-from protocol import Didx, FbId
+from protocol import Didx, FbId, Pidx
+
+COEFFICIENTS = (Pidx.PARAM_RIPPLE_ORDER1, Pidx.PARAM_RIPPLE_COS1, Pidx.PARAM_RIPPLE_SIN1,
+                Pidx.PARAM_RIPPLE_ORDER2, Pidx.PARAM_RIPPLE_COS2, Pidx.PARAM_RIPPLE_SIN2)
+MAP_FIELDS = (*COEFFICIENTS, Pidx.PARAM_RIPPLE_ENABLE)
+
+
+def map_values(terms):
+    if not 1 <= len(terms) <= 2 or sum(np.hypot(c,s) for _,c,s in terms) > 200:
+        raise ValueError("仅支持一至两阶，总幅值不能超过 200 mA")
+    pack(1, terms)
+    flat = [v for term in terms for v in term]
+    return dict(zip(MAP_FIELDS, flat + [0]*(6-len(flat)) + [False]))
 
 CHANNELS = (Didx.DATA_THETA_MECH, Didx.DATA_VELOCITY, Didx.DATA_CURRENT_Q_REF)
 
@@ -46,6 +58,23 @@ def harmonics(forward, reverse):
 
 
 def pack(action, terms=()):
+    if action == 11:
+        if len(terms)!=8:
+            raise ValueError("正反向各需四项系数")
+        data=bytearray([11])
+        for bank in (terms[:4],terms[4:]):
+            if len({k for k,_,_ in bank})!=4 or sum(np.hypot(a,b) for _,a,b in bank)>600:
+                raise ValueError("每方向需四个独立阶次，总幅值不超过 600 mA")
+            for k,a,b in bank:
+                if not all(type(x) is int for x in (k,a,b)) or not 1<=k<=192 or not 0<max(abs(a),abs(b))<=400:
+                    raise ValueError("双向补偿阶次或系数越界")
+                data.extend(struct.pack("<Bhh",k,a,b))
+        return bytes(data)
+    if action == 4:
+        if (len(terms) != 4 or [t[0] for t in terms[:2]] != [t[0] for t in terms[2:]]
+                or any(sum(np.hypot(a,b) for _,a,b in band) > 200 for band in (terms[:2], terms[2:]))):
+            raise ValueError("两档需同阶且每档合成幅值不超过 200 mA。")
+        return bytes([4]) + pack(1, terms[:2])[1:11] + pack(1, terms[2:])[1:11]
     if action not in range(4) or (action==1) != bool(terms) or len(terms)>4:
         raise ValueError("补偿操作或系数数量无效。")
     payload = bytearray(21)
@@ -60,12 +89,32 @@ def pack(action, terms=()):
 
 
 def unpack(payload):
-    if len(payload)!=22 or payload[0]!=FbId.FB_EXECUTE or payload[1]>2:
+    if len(payload) not in (22,42) or payload[0]!=FbId.FB_EXECUTE or payload[1]>2:
         raise ValueError("操作被拒绝，请确认固件支持、USB 已连接且电机已释放。")
     terms = [t for t in struct.iter_unpack("<Bhh", payload[2:]) if t[0]]
-    if bool(payload[1]) != bool(terms) or pack(int(bool(terms)),terms)[1:] != payload[2:]:
+    action = 11 if len(payload)==42 else 4 if len(terms)==4 and terms[0][0]==terms[2][0] else int(bool(terms))
+    if bool(payload[1]) != bool(terms) or pack(action,terms)[1:] != payload[2:]:
         raise ValueError("补偿回读格式异常。")
     return payload[1],terms
+
+def install_directional(request, profile, serial, config):
+    if (not serial or profile.get("format")!="XDr-directional-v1" or profile.get("serial")!=serial
+            or profile.get("parameters")!=config or config["rotor_enc"]!=3 or config["fw_enable"]
+            or config["ripple_enable"]):
+        raise ValueError("双向表与设备或参数不匹配，请核对编码器和速度环整定")
+    terms=[tuple(row) for row in profile["terms"]]
+    packet=pack(11,terms)
+    if unpack(request(pack(0)))[0]==2:
+        raise ValueError("请先关闭当前谐波补偿")
+    if unpack(request(packet))!=(1,terms):
+        raise ValueError("双向表装载回读不一致")
+    try:
+        if unpack(request(pack(2)))!=(2,terms):
+            raise ValueError("双向表启用回读不一致")
+    except Exception:
+        request(pack(3))
+        raise
+
 
 def dynamic_spectrum(angle, sample_hz, direction, bands):
     """Offline order spectra from equally spaced signed mechanical angle samples.

@@ -241,9 +241,9 @@ static void test_repeated_interruptions(void) {
         uint32_t seq = p.sequence;
         unsigned old = p.value.can_id;
         unsigned next = old % 15 + 1;
-        // Alternate burst lengths so the successful retry cannot always
-        // coincide with the same slot in a 15-record page.
-        for (unsigned j = 0; j < 1U + 2U * (i % 2U); ++j) {
+        // Vary burst lengths across page boundaries as record sizes change.
+        static const unsigned burst[] = {1, 3, 2, 1, 1, 4, 2, 3, 1, 2};
+        for (unsigned j = 0; j < burst[i % 10U]; ++j) {
             // A partial append consumes a slot. Let the mock detect actual erases.
             erase_limit = ((i * 337U + j * 173U) % 512U) * 8U;
             p.value.can_id = next;
@@ -325,14 +325,14 @@ static void test_field_offsets(void) {
     assert(param_field_type(id,&type) && type==kind);                         \
     n=field_value_type_size(type);                                            \
     assert(n==sizeof(a.value.name));                                          \
-    memset(&a.value,0,sizeof a.value);                                        \
+    a.pending=false;                                                          \
     memset(buf,1,sizeof buf);                                                 \
-    param_set(&a,id,buf);                                                     \
-    assert(!memcmp(&a.value.name,buf,n));                                     \
+    param_set(&a,1,id,buf);                                                   \
+    assert(!memcmp(&a.staged.name,buf,n));                                     \
     memset(buf,0,sizeof buf);                                                 \
-    param_get(&a,id,buf,&n);                                                  \
-    assert(n==sizeof(a.value.name) && !memcmp(&a.value.name,buf,n));          \
-    param_get(&b,id,buf,&n);                                                  \
+    param_get(&a,1,id,buf,&n);                                                  \
+    assert(n==sizeof(a.value.name) && !memcmp(&a.staged.name,buf,n));          \
+    param_get(&b,1,id,buf,&n);                                                  \
     assert(!memcmp(buf,(uint8_t[4]){0},n));                                   \
 } while(0);
     PARAM_FIELDS(CHECK_FIELD)
@@ -340,9 +340,56 @@ static void test_field_offsets(void) {
     for(unsigned i=0;i<=255;i++){
         if(i<PARAM_NUM && mapped[i]) continue;
         assert(!param_field_type(i,&type));
-        param_get(&a,i,buf,&n);
+        param_get(&a,1,i,buf,&n);
         assert(!n);
     }
+}
+
+static void test_staging(void) {
+    tParamService p = {0};
+    p.value.mit_kp = 2;
+    float kp = 10, readback = 0;
+    uint8_t n;
+    assert(param_set(&p, 1, PARAM_MIT_KP, (const uint8_t *)&kp));
+    assert(p.pending && p.value.mit_kp == 2 && !param_save(&p));
+    param_get(&p, 1, PARAM_MIT_KP, (uint8_t *)&readback, &n);
+    assert(n == sizeof(float) && readback == 10);
+    tParameter rejected;
+    assert(!param_set(&p, 0, PARAM_MIT_KPMAX, (const uint8_t *)&kp));
+    assert(!param_take_candidate(&p, 0, &rejected) && p.pending);
+    for (unsigned port = 0; port <= 2; port += 2) {
+        param_get(&p, port, PARAM_MIT_KP, (uint8_t *)&readback, &n);
+        assert(n == sizeof(float) && readback == 2);
+    }
+    assert(param_take_candidate(&p, 1, &rejected));
+    assert(rejected.mit_kp == 10 && !p.pending);
+    param_get(&p, 1, PARAM_MIT_KP, (uint8_t *)&readback, &n);
+    assert(readback == 2);
+    assert(param_set(&p, 0, PARAM_MIT_KPMAX, (const uint8_t *)&kp));
+    assert(param_take_candidate(&p, 0, &p.value));
+    assert(p.value.mit_kp == 2 && p.value.mit_kpmax == 10);
+}
+
+static void test_sc_migration(unsigned schema) {
+    tParamService p;
+    memset(flash,0xff,sizeof flash);
+    assert(param_init(&p));
+    p.value.rotor_enc = ENC_SINCOS;
+    p.value.motor_max_current = 4.5f;
+    if (schema == 7) p.value.sincos_cross = 0.05f;
+    uint32_t tag[] = {schema, 0x58445230U+schema};
+    const unsigned prefix = schema == 7 ? offsetof(tParameter,sincos_ratio) : offsetof(tParameter,sincos_cross);
+    memcpy(flash+16,&p.value,prefix);
+    memcpy(flash+16+prefix,tag,sizeof tag);
+    uint32_t header[] = {37,~37U,prefix+sizeof tag,crc32(flash+16,prefix+sizeof tag)};
+    memcpy(flash,header,sizeof header);
+    assert(param_init(&p) && !p.recovery_required && p.sequence==37);
+    assert(p.value.motor_max_current==4.5f && p.value.sincos_cross==(schema==7 ? .05f : 2));
+    assert(p.value.sincos_ratio==1);
+    p.value.sincos_ratio=3;
+    p.value.sincos_cross=-0.035f;
+    assert(param_save(&p) && param_init(&p) && p.sequence==38);
+    assert(p.value.sincos_ratio==3 && p.value.sincos_cross==-0.035f && p.value.rotor_enc==ENC_SINCOS);
 }
 
 static void test_weakening_storage(void) {
@@ -350,13 +397,79 @@ static void test_weakening_storage(void) {
     memset(flash,0xff,sizeof flash);
     assert(param_init(&p) && !p.value.fw_enable);
     uint8_t invalid=2;
-    param_set(&p,PARAM_FW_ENABLE,&invalid);
-    assert(!p.value.fw_enable);
+    assert(!param_set(&p,1,PARAM_FW_ENABLE,&invalid) && !p.pending);
+    assert(!param_set(&p,1,PARAM_PHASE_R_ENABLE,&invalid) && !p.pending);
+    assert(!p.value.boost_enable && p.value.boost_ratio==.1f);
+    assert(!param_set(&p,1,PARAM_BOOST_ENABLE,&invalid) && !p.pending);
+    assert(!p.value.vsched_enable && !param_set(&p,1,PARAM_VSCHED_ENABLE,&invalid));
+    assert(!p.value.ripple_enable && !param_set(&p,1,PARAM_RIPPLE_ENABLE,&invalid));
+    p.value.ripple_order1=24;
+    p.value.ripple_cos1=56;
+    p.value.ripple_sin1=-184;
+    p.value.ripple_order2=28;
+    p.value.ripple_cos2=3;
+    p.value.ripple_sin2=-5;
+    p.value.ripple_enable=true;
+    p.value.vsched_enable=true;
+    p.value.vsched_start=3;
+    p.value.vsched_end=17;
+    p.value.vsched_ratio=.75f;
+    p.value.boost_enable=true;
+    p.value.boost_ratio=.07f;
+    p.value.motor_ru=.101f;
+    p.value.motor_rv=.099f;
+    p.value.motor_rw=.100f;
+    p.value.phase_r_enable=true;
     p.value.fw_enable=true;
     assert(param_save(&p) && param_init(&p) && p.value.fw_enable);
     // Old images stored padding here. Even a nonzero byte must import as off.
-    unsigned n=sizeof(tParameter);
-    uint32_t legacy[] = {6,0x58445230U+6};
+    assert(p.value.phase_r_enable && p.value.motor_ru==.101f &&
+           p.value.motor_rv==.099f && p.value.motor_rw==.100f);
+    assert(p.value.boost_enable && p.value.boost_ratio==.07f);
+    assert(p.value.vsched_enable && p.value.vsched_start==3 &&
+           p.value.vsched_end==17 && p.value.vsched_ratio==.75f);
+    assert(p.value.ripple_enable && p.value.ripple_order1==24 && p.value.ripple_cos1==56 &&
+           p.value.ripple_sin1==-184 && p.value.ripple_order2==28 && p.value.ripple_cos2==3 &&
+           p.value.ripple_sin2==-5);
+    unsigned n12=offsetof(tParameter,vsched_enable)+4;
+    uint16_t size12=n12+8;
+    uint32_t s12[]={12,0x5844523cU};
+    memset(flash+16+n12-3,0xaa,3);
+    memcpy(flash+8,&size12,sizeof size12);
+    memcpy(flash+16+n12,s12,sizeof s12);
+    uint32_t crc12=crc32(flash+16,size12);
+    memcpy(flash+12,&crc12,sizeof crc12);
+    assert(param_init(&p) && p.value.vsched_enable && p.value.vsched_ratio==.75f);
+    assert(!p.value.ripple_enable && !p.value.ripple_order1 && !p.value.ripple_cos1);
+    unsigned n11=offsetof(tParameter,vsched_start);
+    uint16_t size11=n11+8;
+    uint32_t s11[]={11,0x5844523bU};
+    memcpy(flash+8,&size11,sizeof size11);
+    memcpy(flash+16+n11,s11,sizeof s11);
+    uint32_t crc11=crc32(flash+16,size11);
+    memcpy(flash+12,&crc11,sizeof crc11);
+    assert(param_init(&p) && p.value.boost_enable && p.value.boost_ratio==.07f);
+    assert(!p.value.vsched_enable && p.value.vsched_start==5 && p.value.vsched_end==10);
+    unsigned n10=offsetof(tParameter,boost_ratio);
+    uint16_t size10=n10+8;
+    uint32_t s10[]={10,0x5844523aU};
+    memcpy(flash+8,&size10,sizeof size10);
+    memcpy(flash+16+n10,s10,sizeof s10);
+    uint32_t crc10=crc32(flash+16,size10);
+    memcpy(flash+12,&crc10,sizeof crc10);
+    assert(param_init(&p) && p.value.phase_r_enable && p.value.motor_rw==.1f);
+    assert(!p.value.boost_enable && p.value.boost_ratio==.1f &&
+           p.value.boost_full_speed==10 && p.value.boost_exit_speed==30);
+    unsigned n=offsetof(tParameter,motor_ru);
+    uint16_t old_size=n+8;
+    memcpy(flash+8,&old_size,sizeof old_size);
+    uint32_t s9[]={9,0x58445239U};
+    memcpy(flash+16+n,s9,sizeof s9);
+    uint32_t old_crc=crc32(flash+16,old_size);
+    memcpy(flash+12,&old_crc,sizeof old_crc);
+    assert(param_init(&p) && p.value.fw_enable && !p.value.phase_r_enable);
+    assert(!p.value.motor_ru && !p.value.motor_rv && !p.value.motor_rw);
+    uint32_t legacy[] = {8,0x58445230U+8};
     memcpy(flash+16+n,legacy,sizeof legacy);
     flash[16+offsetof(tParameter,fw_enable)]=0xff;
     uint32_t crc=crc32(flash+16,n+sizeof legacy);
@@ -366,6 +479,15 @@ static void test_weakening_storage(void) {
 
 int main(void) {
     test_weakening_storage();
+    const uint8_t vector[] = "123456789";
+    assert(crc32(vector, 9) == 0xCBF43926U);
+    for (unsigned split = 0; split <= 9; ++split) {
+        uint32_t crc = crc32_update(UINT32_MAX, vector, split);
+        assert((crc32_update(crc, vector + split, 9 - split) ^ UINT32_MAX) == 0xCBF43926U);
+    }
+    test_sc_migration(6);
+    test_sc_migration(7);
+    test_staging();
     test_field_offsets();
     test_torn_write();
     test_page_rotation();

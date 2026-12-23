@@ -77,6 +77,29 @@ class ProtocolTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             codec.unpack_calibration_feedback(bytes([FbId.FB_FAILURE, 0]))
 
+    def test_encoder_poles(self):
+        from protocol import eEncList
+        ok = bytes([FbId.FB_EXECUTE, 0])
+        bad = bytes([FbId.FB_FAILURE, eCalibrationResult.CAL_ENCODER_POLE_PAIRS])
+        decode = codec.unpack_encoder_feedback
+        for reason, hint in ((eCalibrationResult.CAL_INVALID_DATA, "对齐电流"),
+                             (eCalibrationResult.CAL_NOT_READY, "电流环增益")):
+            reply = bytes([FbId.FB_FAILURE, reason, eEncList.ENC_SINCOS, 7, 0])
+            self.assertIn(hint, decode(reply)["failure"])
+        self.assertFalse(decode(ok)["detail"])
+        self.assertIn("匹配", decode(ok + bytes([eEncList.ENC_SPI, 3, 3]))["detail"])
+        self.assertIn("当前配置 14，正反扫拟合为 3", decode(bad + bytes([eEncList.ENC_INT, 14, 3]))["failure"])
+        self.assertIn("未得到可信", decode(bad + bytes([eEncList.ENC_SPI, 14, 0]))["failure"])
+        self.assertIn("无法独立核验", decode(ok + bytes([eEncList.ENC_SINCOS, 3, 0]))["detail"])
+        self.assertIn("每圈 1 个", decode(ok + bytes([eEncList.ENC_SINCOS, 7, 7]))["detail"])
+        self.assertIn("每圈 7 个", decode(ok + bytes([eEncList.ENC_SINCOS, 14, 2]))["detail"])
+        self.assertIn("不兼容", decode(bad + bytes([eEncList.ENC_SINCOS, 7, 2]))["failure"])
+        with self.assertRaises(ValueError):
+            decode(ok + bytes([eEncList.ENC_SINCOS, 7, 2]))
+        self.assertIn("无法推算", decode(bad + bytes([eEncList.ENC_SINCOS, 3, 0]))["failure"])
+        with self.assertRaises(ValueError):
+            decode(ok + bytes([eEncList.ENC_SPI, 14, 3]))
+
     def test_fixed_payload_bytes(self):
         self.assertEqual(codec.pack_connect(True), b"\x01")
         self.assertEqual(codec.pack_openloop_ctrl(0.5, 1.0).hex(), "80000000803f")
@@ -93,6 +116,11 @@ class ProtocolTest(unittest.TestCase):
                          ("1.2.3", "0.1.0", "2.0.7"))
         with self.assertRaises(ValueError):
             codec.unpack_connect_versions(payload[:8])
+
+    def test_invalid_version_codes(self):
+        for versions in [(0x1000000, 0, 1), (1, 2, 1), (1, 0, 0x1000000)]:
+            with self.subTest(versions=versions), self.assertRaises(ValueError):
+                codec.unpack_connect_versions(struct.pack("<III", *versions))
 
     def test_parameters_and_special_requests(self):
         meta = PARAMETERS[Pidx.PARAM_MOTOR_RS]
@@ -150,6 +178,17 @@ class ProtocolTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             codec.pack_mit_ctrl(0, velocity_exp=9)
 
+    def test_phase_reply(self):
+        for code in (0,eCalibrationResult.CAL_IMBALANCE):
+            packet = struct.pack("<BB3f", FbId.FB_FAILURE if code else FbId.FB_EXECUTE,
+                                 code,.071,.070,.072)
+            failure, phases = codec.unpack_rl_feedback(packet)
+            self.assertEqual(bool(failure),bool(code))
+            self.assertAlmostEqual(phases[1],.07)
+            with self.assertRaises(ValueError):
+                codec.unpack_rl_feedback(packet[:-1])
+        self.assertEqual(codec.unpack_rl_feedback(bytes([FbId.FB_EXECUTE,0])),(None,None))
+
     def test_rl_diagnostic_result_keeps_partial_measurement(self):
         packet = struct.pack("<BBBBBfffBff", FbId.FB_FAILURE, eCalibrationResult.CAL_INVALID_DATA,
                              6, 4, 7, 0.048, 120e-6, 0.42, 0, 1.25, 4.0)
@@ -181,6 +220,7 @@ class ProtocolTest(unittest.TestCase):
                                                {"tune_current": 1.0}).hex(), "0000803f")
         self.assertEqual(codec.pack_calibration(CmdId.CMD_PSIF_TUNNING,
                                                {"tune_vel": -2.0}).hex(), "000000c0")
+        self.assertEqual(codec.pack_calibration(CmdId.CMD_OBS_TUNNING, {"tune_current": 1.0}).hex(), "0000803f")
         with self.assertRaises(ValueError):
             codec.pack_calibration(CmdId.CMD_MECH_TUNNING, values)
         for kt in (0, -1, float("nan")):
@@ -190,7 +230,7 @@ class ProtocolTest(unittest.TestCase):
                 codec.pack_mechanical_sweep(1., kt)
         self.assertEqual(codec.pack_mechanical_sweep(1., 20.).hex(), "0000803f0000a04101")
         self.assertEqual(codec.pack_mechanical_sweep(1., 20., low_speed=True)[-1], 2)
-        for command in (CmdId.CMD_OBS_TUNNING, CmdId.CMD_MIT_TUNNING,):
+        for command in (CmdId.CMD_MIT_TUNNING,):
             self.assertEqual(codec.pack_calibration(command, values).hex(),
                              "0000803f000000c0")
 
@@ -216,6 +256,24 @@ class ProtocolTest(unittest.TestCase):
 
 
 class PresetStorageTests(unittest.TestCase):
+    def test_sincos_presets_do_not_inherit_another_motors_calibration(self):
+        from tempfile import TemporaryDirectory
+        from app.services.config_store import ConfigStore
+        with TemporaryDirectory() as directory:
+            store = ConfigStore(directory)
+            params = {"PARAM_ROTOR_ENC": 5}
+            store.save("s6", params)
+            self.assertEqual(store.load("s6"), dict(params, PARAM_SINCOS_CROSS=2,
+                                                     PARAM_SINCOS_RATIO=1))
+            params["PARAM_SINCOS_CROSS"] = -0.04
+            store.save("s7", params)
+            self.assertEqual(store.load("s7"), dict(params, PARAM_SINCOS_RATIO=1))
+            params["PARAM_SINCOS_RATIO"] = 3
+            store.save("s8", params)
+            self.assertEqual(store.load("s8"), params)
+            store.save("spi", {"PARAM_ROTOR_ENC": 3})
+            self.assertEqual(store.load("spi"), {"PARAM_ROTOR_ENC": 3})
+
     def test_legacy_weakening_defaults_off(self):
         import tempfile
         from pathlib import Path
@@ -236,7 +294,16 @@ class PresetStorageTests(unittest.TestCase):
             store.path("s5").write_text('{"params":{"PARAM_MOTOR_RATED_CURRENT":5,"PARAM_PRO_TOLERANCE":0.1,"PARAM_PRO_TOLERANCE_TIME_MS":2}}')
             self.assertEqual(store.load("s5"), {"PARAM_MOTOR_RATED_CURRENT":5, "PARAM_MOTOR_MAX_CURRENT":5.5})
             store.path("old").write_text('{"params":{"PARAM_DCLKP":0.12,"PARAM_MOTOR_RS":0.5}}')
-            self.assertEqual(store.load("old"), {"PARAM_DCLKP": 0.0, "PARAM_MOTOR_RS": 0.5})
+            self.assertEqual(store.load("old"), {"PARAM_DCLKP": 0.0, "PARAM_MOTOR_RS": 0.5,
+                "PARAM_MOTOR_RU": 0., "PARAM_MOTOR_RV": 0., "PARAM_MOTOR_RW": 0.,
+                "PARAM_PHASE_R_ENABLE": False,
+                "PARAM_BOOST_ENABLE": False, "PARAM_BOOST_RATIO": .1,
+                "PARAM_BOOST_FULL_SPEED": 10., "PARAM_BOOST_EXIT_SPEED": 30.,
+                "PARAM_VSCHED_START": 5., "PARAM_VSCHED_END": 10.,
+                "PARAM_VSCHED_ENABLE": False, "PARAM_VSCHED_RATIO": .6666667,
+                "PARAM_RIPPLE_ENABLE": False, "PARAM_RIPPLE_ORDER1": 0, "PARAM_RIPPLE_ORDER2": 0,
+                "PARAM_RIPPLE_COS1": 0, "PARAM_RIPPLE_COS2": 0,
+                "PARAM_RIPPLE_SIN1": 0, "PARAM_RIPPLE_SIN2": 0})
             store.save("new", {"PARAM_DCLKP": 0.12})
             self.assertEqual(store.load("new")["PARAM_DCLKP"], 0.12)
             store.save("实验", {"a": 1})

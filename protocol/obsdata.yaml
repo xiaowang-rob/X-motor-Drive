@@ -243,3 +243,11 @@ fields:
   - { field: can_rx_lost, name: CAN 硬件接收溢出事件, id_name: DATA_CAN_RX_LOST, unit: "", val_type: FLD_F32, default: 0.0 }
   - { field: can_rx_full, name: CAN 软件队列满丢帧数, id_name: DATA_CAN_RX_FULL, unit: "", val_type: FLD_F32, default: 0.0 }
   - { field: can_timeout, name: CAN 控制超时释放次数, id_name: DATA_CAN_TIMEOUT, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: sin_raw, name: "SIN 原码 (PA6)", id_name: DATA_SIN_RAW, unit: "码", val_type: FLD_F32, default: 0.0 }
+  - { field: cos_raw, name: "COS 原码 (PA7)", id_name: DATA_COS_RAW, unit: "码", val_type: FLD_F32, default: 0.0 }
+  - { field: sin_norm, name: "SIN 校正值", id_name: DATA_SIN_NORM, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: cos_norm, name: "COS 校正值", id_name: DATA_COS_NORM, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: sincos_angle, name: "SinCos 信号角", id_name: DATA_SINCOS_ANGLE, unit: "rad", val_type: FLD_F32, default: 0.0 }
+  - { field: duty_u, name: "U相输出占空比", id_name: DATA_DUTY_U, unit: "%", val_type: FLD_F32, default: 0.0 }
+  - { field: duty_v, name: "V相输出占空比", id_name: DATA_DUTY_V, unit: "%", val_type: FLD_F32, default: 0.0 }
+  - { field: duty_w, name: "W相输出占空比", id_name: DATA_DUTY_W, unit: "%", val_type: FLD_F32, default: 0.0 }

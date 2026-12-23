@@ -73,5 +73,6 @@ typedef struct {
 } tRsFit;
 extern volatile tRsFit rs_fit;
 bool rs_bench_fit(void);
+bool rs_common_fit(const tRsTrace trace[3], tPrecisionRl *p);
 
 #endif

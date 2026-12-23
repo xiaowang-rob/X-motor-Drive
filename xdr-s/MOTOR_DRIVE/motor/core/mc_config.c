@@ -7,7 +7,24 @@ tMotorTiming mc_timing_default(float dt) {
     return (tMotorTiming){.dt = dt, .modulation_limit = 1.0f, .medium_div = 10u};
 }
 
+bool mc_ripple_valid(const tParameter *p) {
+    if (p->ripple_order1 > 64 || p->ripple_order2 > 64 ||
+        (p->ripple_order2 && p->ripple_order1 == p->ripple_order2) ||
+        (!p->ripple_order1 && (p->ripple_order2 || p->ripple_enable)) ||
+        !!p->ripple_order1 != (p->ripple_cos1 || p->ripple_sin1) ||
+        !!p->ripple_order2 != (p->ripple_cos2 || p->ripple_sin2)) return false;
+    return hypotf(p->ripple_cos1,p->ripple_sin1) + hypotf(p->ripple_cos2,p->ripple_sin2) <= 200.f;
+}
+
 bool mc_config_valid(const tParameter *p, const tMotorTiming *t) {
+    if (!mc_ripple_valid(p)) return false;
+    if (!(p->vsched_start >= 0 && isfinite(p->vsched_end) &&
+          p->vsched_end > p->vsched_start && p->vsched_ratio > 0 && p->vsched_ratio <= 1))
+        return false;
+    if (!(p->boost_ratio >= 0 && p->boost_ratio <= .1f) ||
+        !(p->boost_full_speed >= 0 && isfinite(p->boost_exit_speed)) ||
+        (p->boost_enable && !(p->boost_exit_speed > p->boost_full_speed && p->boost_ratio > 0)))
+        return false;
     if (!(p->dclbw >= 0 && p->qclbw >= 0) || !isfinite(p->dclbw) || !isfinite(p->qclbw))
         return false;
     if (!(t->modulation_limit > 0 && t->modulation_limit <= 1) ||

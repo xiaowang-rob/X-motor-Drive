@@ -45,6 +45,7 @@ def parameter_text(meta, value):
 VAL_TYPE_TO_UI = {
     "FLD_U8": "uint8",
     "FLD_U16": "uint16",
+    "FLD_I16": "int16",
     "FLD_U32": "uint32",
     "FLD_F32": "float32",
     "FLD_BOOL": "bool",
@@ -84,6 +85,7 @@ class ParameterInput(QWidget):
         if data_type not in (
             "uint8",
             "uint16",
+            "int16",
             "uint32",
             "int32",
             "float32",
@@ -192,6 +194,7 @@ class ParameterInput(QWidget):
         low, high = {
             "uint8": (0, 255),
             "uint16": (0, 65535),
+            "int16": (-32768, 32767),
             "uint32": (0, 4294967295),
             "int32": (-2147483648, 2147483647),
         }[self.data_type]

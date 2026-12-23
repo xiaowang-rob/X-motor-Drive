@@ -71,6 +71,27 @@ typedef enum
     PARAM_CURRENT_FEEDFORWARD = 0x4C, /* 电流环前馈 */
     PARAM_FW_ENABLE = 0x50, /* 启用弱磁 */
     PARAM_MOTOR_MAX_CURRENT = 0x4D, /* 电机最大电流 */
+    PARAM_SINCOS_CROSS = 0x4E, /* SIN/COS正交校正系数 */
+    PARAM_SINCOS_RATIO = 0x4F, /* SIN/COS换相倍率 */
+    PARAM_MOTOR_RU = 0x51, /* U相等效电阻(Ru) */
+    PARAM_MOTOR_RV = 0x52, /* V相等效电阻(Rv) */
+    PARAM_MOTOR_RW = 0x53, /* W相等效电阻(Rw) */
+    PARAM_PHASE_R_ENABLE = 0x54, /* 三相电阻补偿 */
+    PARAM_BOOST_RATIO = 0x55, /* 增磁电流比例 (0～0.1) */
+    PARAM_BOOST_FULL_SPEED = 0x56, /* 全增磁速度 */
+    PARAM_BOOST_EXIT_SPEED = 0x57, /* 增磁退出速度 */
+    PARAM_BOOST_ENABLE = 0x58, /* 启动与低速增磁 */
+    PARAM_VSCHED_START = 0x59, /* Kp调度起始速度 */
+    PARAM_VSCHED_END = 0x5A, /* Kp调度结束速度 */
+    PARAM_VSCHED_RATIO = 0x5B, /* 高速Kp比例（大于0且不超过1） */
+    PARAM_VSCHED_ENABLE = 0x5C, /* 速度环Kp调度 */
+    PARAM_RIPPLE_ORDER1 = 0x5D, /* 补偿1阶次 */
+    PARAM_RIPPLE_COS1 = 0x5E, /* 补偿1余弦 */
+    PARAM_RIPPLE_SIN1 = 0x5F, /* 补偿1正弦 */
+    PARAM_RIPPLE_ORDER2 = 0x60, /* 补偿2阶次 */
+    PARAM_RIPPLE_COS2 = 0x61, /* 补偿2余弦 */
+    PARAM_RIPPLE_SIN2 = 0x62, /* 补偿2正弦 */
+    PARAM_RIPPLE_ENABLE = 0x63, /* 低速波动补偿 */
     PARAM_ALL = 0xFF, /* 全部参数；写入时仅发送此 ID 表示应用全部已写入参数，重置时表示全部重置，不携带 value */
 } eParameter;
 
@@ -209,9 +230,30 @@ typedef struct
     uint8_t current_feedforward;
     bool fw_enable;
     float motor_max_current;
+    float sincos_cross;
+    uint8_t sincos_ratio;
+    float motor_ru;
+    float motor_rv;
+    float motor_rw;
+    bool phase_r_enable;
+    float boost_ratio;
+    float boost_full_speed;
+    float boost_exit_speed;
+    bool boost_enable;
+    float vsched_start;
+    float vsched_end;
+    float vsched_ratio;
+    bool vsched_enable;
+    uint8_t ripple_order1;
+    int16_t ripple_cos1;
+    int16_t ripple_sin1;
+    uint8_t ripple_order2;
+    int16_t ripple_cos2;
+    int16_t ripple_sin2;
+    bool ripple_enable;
 } tParameter;
 
-#define PARAM_NUM 0x51
+#define PARAM_NUM 0x64
 
 #define PARAM_FIELDS(X) \
     X(PARAM_MOTOR_TYPE, motor_type, FLD_U8, 0u) \
@@ -278,5 +320,26 @@ typedef struct
     X(PARAM_FW_CURRENT_RATIO, fw_current_ratio, FLD_F32, 1.0f) \
     X(PARAM_CURRENT_FEEDFORWARD, current_feedforward, FLD_U8, 0u) \
     X(PARAM_FW_ENABLE, fw_enable, FLD_BOOL, false) \
-    X(PARAM_MOTOR_MAX_CURRENT, motor_max_current, FLD_F32, 3.3f)
+    X(PARAM_MOTOR_MAX_CURRENT, motor_max_current, FLD_F32, 3.3f) \
+    X(PARAM_SINCOS_CROSS, sincos_cross, FLD_F32, 2.0f) \
+    X(PARAM_SINCOS_RATIO, sincos_ratio, FLD_U8, 1u) \
+    X(PARAM_MOTOR_RU, motor_ru, FLD_F32, 0.0f) \
+    X(PARAM_MOTOR_RV, motor_rv, FLD_F32, 0.0f) \
+    X(PARAM_MOTOR_RW, motor_rw, FLD_F32, 0.0f) \
+    X(PARAM_PHASE_R_ENABLE, phase_r_enable, FLD_BOOL, false) \
+    X(PARAM_BOOST_RATIO, boost_ratio, FLD_F32, 0.1f) \
+    X(PARAM_BOOST_FULL_SPEED, boost_full_speed, FLD_F32, 10.0f) \
+    X(PARAM_BOOST_EXIT_SPEED, boost_exit_speed, FLD_F32, 30.0f) \
+    X(PARAM_BOOST_ENABLE, boost_enable, FLD_BOOL, false) \
+    X(PARAM_VSCHED_START, vsched_start, FLD_F32, 5.0f) \
+    X(PARAM_VSCHED_END, vsched_end, FLD_F32, 10.0f) \
+    X(PARAM_VSCHED_RATIO, vsched_ratio, FLD_F32, 0.6666667f) \
+    X(PARAM_VSCHED_ENABLE, vsched_enable, FLD_BOOL, false) \
+    X(PARAM_RIPPLE_ORDER1, ripple_order1, FLD_U8, 0u) \
+    X(PARAM_RIPPLE_COS1, ripple_cos1, FLD_I16, 0) \
+    X(PARAM_RIPPLE_SIN1, ripple_sin1, FLD_I16, 0) \
+    X(PARAM_RIPPLE_ORDER2, ripple_order2, FLD_U8, 0u) \
+    X(PARAM_RIPPLE_COS2, ripple_cos2, FLD_I16, 0) \
+    X(PARAM_RIPPLE_SIN2, ripple_sin2, FLD_I16, 0) \
+    X(PARAM_RIPPLE_ENABLE, ripple_enable, FLD_BOOL, false)
 #endif
