@@ -3,7 +3,7 @@
   "project_id": "x-motor-drive",
   "standard": "Xshared V1.0",
   "updated": "2026-12-23",
-  "stage": "V16",
+  "stage": "V16.3",
   "hardware": {
     "board": "XDr-S",
     "mcu": "STM32G474CBT6",
@@ -24,7 +24,7 @@
     "dir": "software",
     "entry": "software/start.py",
     "headless_cli": "software/debug_cli.py",
-    "unit_tests_passed": 166
+    "unit_tests_passed": 171
   },
   "protocol": {
     "dir": "protocol",

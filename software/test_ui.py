@@ -493,6 +493,37 @@ class UITest(unittest.TestCase):
             dialog.job=None
         dialog.deleteLater()
 
+    def test_directional_calibrate_button_and_cancel(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from app.anticog_dialog import AnticogDialog
+        from qfluentwidgets import PushButton
+        from unittest.mock import Mock
+        s = self.window.device_service
+        dialog = AnticogDialog(s, "5")
+        btn = next(b for b in dialog.findChildren(PushButton) if b.text() == "自动校准双向表…")
+        with TemporaryDirectory() as tmp:
+            target = str(Path(tmp) / "dir_test.json")
+            with patch("app.anticog_dialog.QFileDialog.getSaveFileName", return_value=(target, "JSON (*.json)")), \
+                 patch("app.anticog_dialog.MessageBox.exec_", return_value=1), \
+                 patch.object(s, "check_anticog_ready"), \
+                 patch.object(s.serial, "begin_calibration"), \
+                 patch("app.anticog_dialog.ProfileJob.start") as started:
+                btn.click()
+                started.assert_called_once()
+                self.assertEqual(dialog.job.action, "calibrate_pair")
+                self.assertEqual(dialog.stop.text(), "中止并释放")
+                self.assertTrue(dialog.stop.isEnabled())
+            with patch.object(s.serial, "send") as send:
+                dialog.job = Mock(action="calibrate_pair")
+                dialog.job.link.cancelled.is_set.return_value = False
+                dialog.reject()
+                dialog.job.link.cancel.assert_called_once()
+                send.assert_called_once_with(CmdId.CMD_DISABLE)
+                self.assertFalse(dialog.stop.isEnabled())
+                dialog.job = None
+        dialog.deleteLater()
+
     def test_three_ripple_sweeps(self):
         import numpy as np
         s = self.window.device_service

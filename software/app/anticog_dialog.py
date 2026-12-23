@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, QVB
 from qfluentwidgets import (BodyLabel, CaptionLabel, LineEdit, MessageBox, PlainTextEdit,
                             PrimaryPushButton, PushButton, SubtitleLabel, isDarkTheme)
 
-from app import anticog, anticog_runner, ripple
+from app import anticog, anticog_runner, directional_runner, ripple
 from app.services.calibration_link import CalibrationLink
 from protocol import CmdId
 
@@ -38,6 +38,13 @@ class ProfileJob(QThread):
                 with self.path.open("x", encoding="utf8") as f:
                     json.dump(profile, f, indent=2, allow_nan=False)
                 self.progress.emit("两档连续复验通过，已保存配置。需要使用时请加载。")
+            elif self.action == "calibrate_pair":
+                profile = directional_runner.calibrate(link, serial, self.current, Path(str(self.path) + ".runs"))
+                if link.failed:
+                    raise RuntimeError("校准已中止")
+                with self.path.open("x", encoding="utf8") as f:
+                    json.dump(profile, f, indent=2, allow_nan=False)
+                self.progress.emit("正反向四阶复验通过，已保存双向表。需要使用时请点击加载。")
             elif self.action == "install":
                 profile = json.loads(self.path.read_text(encoding="utf8"))
                 anticog.install(request, profile, serial, anticog_runner.read_config(link))
@@ -116,7 +123,7 @@ class AnticogDialog(QDialog):
         layout.addLayout(actions)
         pair = QHBoxLayout()
         pair.addWidget(CaptionLabel("双向四阶 · 4～5 rad/s · 替换 RAM 谐波表"))
-        for text, action in (("加载并启用双向表…","directional"), ("关闭双向表","off_pair")):
+        for text, action in (("自动校准双向表…", "calibrate_pair"), ("加载并启用双向表…", "directional"), ("关闭双向表", "off_pair")):
             button = PushButton(text)
             button.clicked.connect(lambda _, key=action: self.begin(key))
             pair.addWidget(button)
@@ -136,22 +143,26 @@ class AnticogDialog(QDialog):
             return
         path, current = None, None
         try:
-            if action == "calibrate":
+            if action in ("calibrate", "calibrate_pair"):
                 try:
                     current = float(self.current.text())
                 except ValueError:
                     current = 0
                 if not math.isfinite(current) or not 0 < current <= 5:
                     raise ValueError("请输入大于 0 且不超过 5 A 的校准电流，不能超过额定电流")
-                name, _ = QFileDialog.getSaveFileName(self, "选择新的补偿文件", "anticog.json", "JSON (*.json)")
+                is_pair = action == "calibrate_pair"
+                default_name = "directional.json" if is_pair else "anticog.json"
+                name, _ = QFileDialog.getSaveFileName(self, "选择新的补偿文件", default_name, "JSON (*.json)")
                 if not name:
                     return
                 path = Path(name)
                 if path.exists() or Path(str(path)+".runs").exists():
                     raise ValueError("文件或采集目录已存在，请换一个新文件名")
-                confirm = MessageBox("启动整圈校准？",
-                                     f"电流上限 {current:g} A。将自动正转 1、2 rad/s，最多 24 轮。"
-                                     "请确认电机固定、轴端空载净空且可随时断电。", self)
+                title = "启动双向四阶校准？" if is_pair else "启动整圈校准？"
+                detail = (f"电流上限 {current:g} A。将自动正反转 4、5 rad/s 共 12 轮，每轮约 4.25 秒。"
+                          if is_pair else
+                          f"电流上限 {current:g} A。将自动正转 1、2 rad/s，最多 24 轮。")
+                confirm = MessageBox(title, detail + "请确认电机固定、轴端空载净空且可随时断电。", self)
                 confirm.yesButton.setText("启动校准")
                 if not confirm.exec_():
                     return
@@ -169,16 +180,17 @@ class AnticogDialog(QDialog):
             self.log.appendPlainText(str(exc))
             return
         self.job = job
-        self.state.setText({"calibrate":"正在校准","install":"正在校验并加载","clear":"正在清除","status":"正在查询","directional":"正在核对双向表","off_pair":"正在关闭双向表"}[action])
+        self.state.setText({"calibrate":"正在校准","calibrate_pair":"正在校准双向表","install":"正在校验并加载","clear":"正在清除","status":"正在查询","directional":"正在核对双向表","off_pair":"正在关闭双向表"}[action])
         if path:
             self.log.appendPlainText(str(path))
         for w in self.buttons+[self.current]:
             w.setEnabled(False)
-        self.stop.setText("中止并释放" if action=="calibrate" else "请稍候")
-        self.stop.setEnabled(action=="calibrate")
+        is_cal = action in ("calibrate", "calibrate_pair")
+        self.stop.setText("中止并释放" if is_cal else "请稍候")
+        self.stop.setEnabled(is_cal)
         job.progress.connect(self.log.appendPlainText)
         job.finished.connect(self.complete)
-        if action=="calibrate":
+        if is_cal:
             self.service.serial.release_on_close = True
         job.start()
 
@@ -186,7 +198,7 @@ class AnticogDialog(QDialog):
         job = self.job
         self.service.serial.end_calibration(job.link)
         self.state.setText(job.result)
-        if job.action == "calibrate" and not job.error:
+        if job.action in ("calibrate", "calibrate_pair") and not job.error:
             self.service.serial.release_on_close = False
         if job.error:
             self.log.appendPlainText(job.error)
@@ -200,7 +212,7 @@ class AnticogDialog(QDialog):
     def reject(self):
         if not self.job:
             super().reject()
-        elif self.job.action=="calibrate" and not self.job.link.cancelled.is_set():
+        elif self.job.action in ("calibrate", "calibrate_pair") and not self.job.link.cancelled.is_set():
             self.job.link.cancel()
             self.service.serial.send(CmdId.CMD_DISABLE)
             self.stop.setEnabled(False)
