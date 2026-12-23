@@ -27,7 +27,7 @@ def find_usb_devices(core, **criteria):
 def scan_usb_devices():
     """返回界面列表条目；不打开设备、不认领接口或读取字符串描述符。"""
     if usb_core is None:
-        raise RuntimeError("未安装 PyUSB，请安装 xdr-tool/requirements.txt 中的依赖")
+        raise RuntimeError("未安装 PyUSB，请安装 software/requirements.txt 中的依赖")
     entries = []
     for device in find_usb_devices(usb_core,
         find_all=True,

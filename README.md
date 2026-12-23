@@ -6,13 +6,14 @@ XDr-S 电机驱动器工程，包含 STM32G474 固件、Python 上位机、共�
 
 | 模块 | 入口 | 说明 |
 |---|---|---|
-| 固件 | [固件协作与构建规则](xdr-s/AGENTS.md) · [CubeMX 工程](xdr-s/XDr-S.ioc) | CMake 将板级支持、电机控制、服务和应用链接为 `XDr-S.elf` |
-| 上位机 | [上位机说明](xdr-tool/README.md) | 从仓库根目录运行 `python xdr-tool/start.py` |
-| 协议 | [YAML 与生成器](protocol/) · [USB Vendor Bulk 和 DFU](xdr-s/BSP/usb/README.md) | 共享元数据由生成器维护，payload 编解码在两端维护 |
+| 固件 | [固件协作与构建规则](firmware/AGENTS.md) · [CubeMX 工程](firmware/XDr-S.ioc) | CMake 将板级支持、电机控制、服务和应用链接为 `XDr-S.elf` |
+| 上位机 | [上位机说明](software/README.md) | 从仓库根目录运行 `python software/start.py` |
+| 协议 | [YAML 与生成器](protocol/) · [USB Vendor Bulk 和 DFU](firmware/BSP/usb/README.md) | 共享元数据由生成器维护，payload 编解码在两端维护 |
+| 第三方库 | [TinyUSB](firmware/third_party/tinyusb/) | 固件 BSP 直接通过 CMake 引用，上游只读隔离 |
 | 配套仿真 | `motor-sim/XMotor-Sim/README.md` | PMSM、逆变器与采样、参数辨识和编码器标定实验，独立于固件构建 |
-| 第三方库 | [TinyUSB](third_party/tinyusb/) | 固件 BSP 直接通过 CMake 引用 |
+| 版本基线 | [versions.json](versions.json) | 记录当前实测基线固件哈希、资源占用与验证入口 |
 
-构建、回归和实板步骤见[工程验证](#工程验证)。配套仿真目录 `motor-sim/` 需单独取得，默认不随 Git 分发。
+构建、回归和实板步骤见[工程验证](#工程验证)。配套仿真目录 `motor-sim/` 与验证归档 `docs/` 默认不随 Git 分发。
 
 ## 当前进度
 
@@ -20,29 +21,28 @@ XDr-S 电机驱动器工程，包含 STM32G474 固件、Python 上位机、共�
 
 ## 工程验证
 
-现行固件构建目录为 `xdr-s/`，上位机目录为 `xdr-tool/`。以下历史结果记录于 2026-12-01。
+现行固件构建目录为 `firmware/`，上位机目录为 `software/`。
 
 ### 固件构建
 
 需要 CMake 3.22+、Ninja 和 Arm GNU 工具链。在仓库根目录运行：
 
 ```bash
-(cd xdr-s && cmake --preset Debug && cmake --build --preset Debug)
-(cd xdr-s && cmake --preset Release && cmake --build --preset Release)
+(cd firmware && cmake --preset Production && cmake --build --preset Production)
+(cd firmware && cmake --preset Release && cmake --build --preset Release)
+(cd firmware && cmake --preset Debug && cmake --build --preset Debug)
 ```
 
-产物位于 `xdr-s/build/Debug/XDr-S.elf` 和 `xdr-s/build/Release/XDr-S.elf`。
+产物位于 `firmware/build/<Preset>/XDr-S.elf`。
 
 ### 主机回归
 
-需要 Python 3、PyYAML 和主机 GCC。由仓库根目录依次运行：
+需要 Python 3、PyYAML（宿主 C 宏测试需主机 GCC）。由仓库根目录依次运行：
 
 ```bash
-python3 -B protocol/gen_protocol.py --check
-python3 -B -m unittest discover -s protocol -p 'test_*.py'
-python3 -B -m unittest discover -s xdr-s/MOTOR_DRIVE/services/tests
-PYTHONPATH=xdr-tool python3 -B -m unittest discover -s xdr-tool -p test_protocol.py
-PYTHONPATH=xdr-tool python3 -B -m unittest discover -s xdr-tool -p test_usb_transport.py
+python -B protocol/gen_protocol.py --check
+python -B -m unittest discover -s protocol -p 'test_*.py'
+(cd software && python -B -m unittest discover -s . -p 'test_*.py')
 ```
 
 USB 服务测试启用了 AddressSanitizer 和 UBSan。若运行环境限制 LeakSanitizer，

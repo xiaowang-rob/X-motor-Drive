@@ -1,6 +1,6 @@
 """debug_cli 无头调试闭环回归：仿真固件应答，无需 Qt 或实际 USB 设备。
 
-运行：PYTHONPATH=xdr-tool python3 -B -m unittest discover -s xdr-tool -p test_debug_cli.py
+运行：PYTHONPATH=software python3 -B -m unittest discover -s software -p test_debug_cli.py
 """
 import csv
 import json

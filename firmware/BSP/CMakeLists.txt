@@ -1,5 +1,5 @@
-# Keep this dependency outside the CubeMX project tree.
-set(TINYUSB_SRC "${CMAKE_CURRENT_LIST_DIR}/../../third_party/tinyusb/src")
+# Keep this dependency outside the CubeMX generated directories.
+set(TINYUSB_SRC "${CMAKE_CURRENT_LIST_DIR}/../third_party/tinyusb/src")
 
 set(TINYUSB_SOURCES
         "${TINYUSB_SRC}/tusb.c"

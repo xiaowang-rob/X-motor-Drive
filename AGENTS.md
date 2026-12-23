@@ -1,8 +1,10 @@
-# X-motor-Drive 推进期
+# X-motor-Drive (XDr-S) 工程技术红线
 
-- 以当前需求和工作树为准。验真主线是 xdr-s、xdr-tool 和 protocol。Studio 暂停，docs 和 xdr-studio 不提交，motor-sim 按需参考。
-- 先看相关改动，保留已有工作。目标明确就直接做，只在关键歧义或权限边界处询问。
-- 按改动范围验证，简报结果和未验证项。日常不写计划、交接、台账或重复归档。用户要求时再整理。
-- 重要阶段报告、必要过程记录和可复算证据归入 docs/验证记录，按阶段更新索引。build 只放构建与临时产物，历史试验附件见 docs/验证记录/README.md。
-- 暂缓问题统一归入 PROGRESS.md 分类表，沿用已有编号，记录证据、影响和复验条件。同类问题集中处理，关闭时附验证结果。
-- 提交、推送、破坏性操作及实机上电/电机启动须逐次人工确认。
+- **目录布局（Xshared V1.0）**：`firmware/`（STM32G474 固件 + `firmware/third_party/` TinyUSB）、`software/`（Python 上位机 XDr-Tool 与无头 CLI）、`protocol/`（YAML 协议单一真相源）。`docs/`、`motor-sim/`、`.local/`（含暂停的 `xdr-studio`、旧构建缓存与实验运行产物）保持 gitignore，不入 Git。
+- **公私严格隔离**：严禁向本仓库写入任何私有知识库路径、个人凭据或工作站内部交接文档。
+- **验证命令**：
+  - 协议同步：`python protocol/gen_protocol.py --check`
+  - 上位机全量回归：`(cd software && ../.venv/Scripts/python.exe -m unittest discover -s . -p "test_*.py")`
+  - 固件构建：`(cd firmware && cmake --preset Production && cmake --build --preset Production)`（另有 `Debug` / `Release`）
+- **协作约定**：先看相关改动，保留已有工作；按改动范围验证，区分已验证与未验证项；重要阶段报告与可复算证据归入 `docs/验证记录/`，暂缓问题统一归入 `PROGRESS.md` 分类表。
+- **权限边界**：提交、推送、破坏性操作及实机上电/电机启动须逐次人工确认。

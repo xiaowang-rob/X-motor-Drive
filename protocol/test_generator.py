@@ -17,7 +17,7 @@ def _write_protocol_headers(root, headers):
     for name, content in headers.items():
         (root / name).write_text(content, encoding="utf-8")
     (root / "payload.h").write_text(
-        (SOURCE.parent / "xdr-s" / "MOTOR_DRIVE" / "app" / "payload.h").read_text(encoding="utf-8"),
+        (SOURCE.parent / "firmware" / "MOTOR_DRIVE" / "app" / "payload.h").read_text(encoding="utf-8"),
         encoding="utf-8")
 
 

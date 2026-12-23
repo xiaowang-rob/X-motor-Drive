@@ -2,8 +2,8 @@
 """从 protocol/*.yaml 生成命令枚举、参数/观测元数据和设备常量。
 
 payload 描述仅供查阅，不参与生成或校验。
-固件 payload 宏手工维护于 xdr-s/MOTOR_DRIVE/app/payload.h，
-上位机编解码手工维护于 xdr-tool/app/services/payload_codec.py。
+固件 payload 宏手工维护于 firmware/MOTOR_DRIVE/app/payload.h，
+上位机编解码手工维护于 software/app/services/payload_codec.py。
 使用 --check 检查生成文件是否与 YAML 元数据一致。
 """
 import argparse
@@ -13,8 +13,8 @@ from schema import load_yaml, normalize
 
 SRC_DIR = Path(__file__).resolve().parent
 ROOT = SRC_DIR.parent
-PY_OUT = ROOT / "xdr-tool" / "protocol"
-C_OUT = ROOT / "xdr-s"/ "MOTOR_DRIVE" / "protocol"
+PY_OUT = ROOT / "software" / "protocol"
+C_OUT = ROOT / "firmware" / "MOTOR_DRIVE" / "protocol"
 NOTE = "# 此文件由 protocol/gen_protocol.py 自动生成，请勿手动修改"
 
 

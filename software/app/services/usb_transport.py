@@ -77,7 +77,7 @@ class UsbTransport:
 
     def open(self, entry):
         if usb_core is None or usb_util is None:
-            raise RuntimeError("未安装 PyUSB，请安装 xdr-tool/requirements.txt 中的依赖")
+            raise RuntimeError("未安装 PyUSB，请安装 software/requirements.txt 中的依赖")
         if (entry.get("vid"), entry.get("pid")) not in USB_DEVICES:
             raise ValueError("不是支持的 XDr USB 设备")
         if self._device is not None:

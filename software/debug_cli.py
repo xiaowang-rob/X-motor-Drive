@@ -10,14 +10,14 @@
 与 GUI 上位机互斥：同一时刻只能有一个进程 claim 接口 0，使用前先断开 GUI。
 
 用法（仓库根目录，.venv 解释器）：
-  .venv/bin/python xdr-tool/debug_cli.py scan
-  .venv/bin/python xdr-tool/debug_cli.py status            # 自动拉起守护进程
-  .venv/bin/python xdr-tool/debug_cli.py param get motor_rs
-  .venv/bin/python xdr-tool/debug_cli.py param set qclkp 0.5 --apply
-  .venv/bin/python xdr-tool/debug_cli.py ask vbus
-  .venv/bin/python xdr-tool/debug_cli.py stream current_q current_d_ref duty \
+  .venv/bin/python software/debug_cli.py scan
+  .venv/bin/python software/debug_cli.py status            # 自动拉起守护进程
+  .venv/bin/python software/debug_cli.py param get motor_rs
+  .venv/bin/python software/debug_cli.py param set qclkp 0.5 --apply
+  .venv/bin/python software/debug_cli.py ask vbus
+  .venv/bin/python software/debug_cli.py stream current_q current_d_ref duty \
       --seconds 2 --csv /tmp/wave.csv
-  .venv/bin/python xdr-tool/debug_cli.py stop
+  .venv/bin/python software/debug_cli.py stop
 
 安全：连接与观测类命令不改变电机输出；ctrl / target / calib 会实际驱动
 电机，仅在台架确认安全后使用。控制类命令固件成功时静默、失败才回包。
