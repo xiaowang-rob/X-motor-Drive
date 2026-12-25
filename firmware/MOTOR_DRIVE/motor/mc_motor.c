@@ -5,30 +5,9 @@
 
 bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample);
 
-#if defined(XDR_POSITION_ACCEPTANCE) && XDR_POSITION_ACCEPTANCE == 2
-// One direct position capture after reset. iref and iq precede the new qref.
-typedef struct {
-    float position, reference, integral, derivative_a, qref, iref, iq;
-} tPositionTraceRow;
-static volatile struct {
-    uint32_t count;
-    tPositionTraceRow samples[2600];
-} position_trace;
-#elif (defined(XDR_POSITION_ACCEPTANCE) && XDR_POSITION_ACCEPTANCE == 3) || (defined(XDR_LOCKED_SWEEP) && XDR_LOCKED_SWEEP != 6)
-// Last 204.8 ms before release, one sample per current loop after PWM commit.
-typedef struct {
-#if defined(XDR_LOCKED_SWEEP) && XDR_LOCKED_SWEEP == 5
-    float theta_e, id, iq;
-    int16_t d_ref, q_ref; // 10 uA/count, limited to 0.24 A in this build
-#else
-    float position, iref, iq, uq;
-#endif
-} tCurrentTraceRow;
-static volatile struct {
-    uint32_t count;
-    tCurrentTraceRow samples[4096];
-} current_trace;
-#endif
+/* ============================================================================
+ * 1. Low-Level Helpers & Trajectory Step
+ * ========================================================================== */
 
 static void pwm_off(tMotorCtrl *m) {
     m->port.set_enable(false);
@@ -141,19 +120,6 @@ static void run_medium_slot(tMotorCtrl *m, uint16_t slot, eMotorState mode, floa
     case MC_SLOT_POSITION:
         if (mode == MOTOR_POSITION_MODE || mode == MOTOR_MIT_MODE)
             ctrl_position_step(&m->ctrl, motion_reference(&m->motion), &m->sensor.rotor);
-#if defined(XDR_POSITION_ACCEPTANCE) && XDR_POSITION_ACCEPTANCE == 2
-        if (mode == MOTOR_POSITION_MODE && !m->ctrl.cascade_position) {
-            uint32_t i = position_trace.count;
-            if (i < sizeof(position_trace.samples) / sizeof(tPositionTraceRow)) {
-                position_trace.samples[i] = (tPositionTraceRow){
-                    m->sensor.rotor.pos, m->motion.ref.pos, m->ctrl.pos.integral,
-                    m->ctrl.pos.kd_over_dt * m->ctrl.pos.derivative,
-                    m->ctrl.qref, m->ctrl.iref.q, m->sensor.i_dq.q
-                };
-                position_trace.count = i + 1u;
-            }
-        }
-#endif
         break;
     case MC_SLOT_VELOCITY:
         if (mode == MOTOR_SPEED_MODE && m->anticog.enabled && (!m->sweep.active || m->sweep.crawl==3)) {
@@ -816,24 +782,6 @@ void motor_tick(tMotorCtrl *m) {
     m->medium_slot = slot + 1u == m->timing.medium_div ? 0u : slot + 1u;
     bsp_critical_exit(token);
 
-#if (defined(XDR_POSITION_ACCEPTANCE) && XDR_POSITION_ACCEPTANCE == 3) || (defined(XDR_LOCKED_SWEEP) && XDR_LOCKED_SWEEP != 6)
-#ifdef XDR_LOCKED_SWEEP
-    if (mode == MOTOR_CURRENT_MODE) {
-#else
-    if (mode == MOTOR_POSITION_MODE && !m->ctrl.cascade_position) {
-#endif
-        uint32_t i = current_trace.count;
-        current_trace.samples[i & 4095u] = (tCurrentTraceRow){
-#if defined(XDR_LOCKED_SWEEP) && XDR_LOCKED_SWEEP == 5
-            m->sensor.rotor.theta_e, m->sensor.i_dq.d, m->sensor.i_dq.q,
-            (int16_t)(m->ctrl.iref.d * 100000.f), (int16_t)(m->ctrl.iref.q * 100000.f)
-#else
-            m->sensor.rotor.pos, m->ctrl.iref.q, m->sensor.i_dq.q, m->ctrl.voltage.q
-#endif
-        };
-        current_trace.count = i + 1u;
-    }
-#endif
     if (slot <= MC_SLOT_VELOCITY)
         run_medium_slot(m, slot, mode, sample.driver_temp);
     if (sl_active) {
