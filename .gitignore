@@ -4,9 +4,6 @@
 # 自动生成的配置文件
 firmware_out/
 
-# 旧固件仓库（独立管理）
-Firmware/
-
 # Python
 .venv/
 __pycache__/

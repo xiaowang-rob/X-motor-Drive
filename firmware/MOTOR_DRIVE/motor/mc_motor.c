@@ -195,6 +195,7 @@ static void run_medium_slot(tMotorCtrl *m, uint16_t slot, eMotorState mode, floa
 static void reset_control(tMotorCtrl *m) {
     m->ctrl = (tCtrl){0};
     m->motion = (tMcMotion){0};
+    sl_reset(&m->sl);
     m->value_pending = false;
 }
 
@@ -621,6 +622,22 @@ void motor_tick(tMotorCtrl *m) {
     m->vbus = sample.vbus;
 
     bool active = mc_mode_is_active(mode);
+    bool sl_active = active && !sample.startup_hold &&
+        m->param.sensorless == SENSORLESS_HFISMO &&
+        (mode == MOTOR_SPEED_MODE || mode == MOTOR_CURRENT_MODE);
+    bool sl_hold_zero = false;
+    tAb sl_inj = {0.0f, 0.0f};
+    if (sl_active) {
+        float sl_th = 0.0f, sl_we = 0.0f;
+        sl_inj = sl_pre(&m->sl, &m->param, m->vbus, &sl_hold_zero, &sl_th, &sl_we);
+        if (!sl_hold_zero) {
+            m->sensor.rotor.theta_e = sl_th;
+            m->sensor.rotor.vel_e = sl_we;
+            m->sensor.rotor.vel = sl_we / (float)m->param.motor_polepairs;
+        }
+    } else if (!active && m->sl.stage != 0u) {
+        sl_reset(&m->sl);
+    }
     if (active && sample.startup_hold) {
         // The gate already checked the live samples. Do not seed filters,
         // integrate PI, or advance motion/calibration during neutral PWM.
@@ -681,6 +698,17 @@ void motor_tick(tMotorCtrl *m) {
                 m->ctrl.voltage = (tDq){motion_reference(&m->motion)->openloop_duty * base, 0};
             }
             voltage = mc_inv_park(m->ctrl.voltage, m->sensor.sin, m->sensor.cos);
+            if (sl_active) {
+                if (sl_hold_zero) {
+                    voltage = (tAb){0.0f, 0.0f};
+                    m->ctrl.id.integral = 0.0f;
+                    m->ctrl.iq.integral = 0.0f;
+                    m->ctrl.vel.integral = 0.0f;
+                }
+                m->sl.last_vfund = voltage;
+                voltage.alpha += sl_inj.alpha;
+                voltage.beta += sl_inj.beta;
+            }
         }
         output = (tPwm){.voltage = voltage, .vbus = m->vbus, .enabled = true};
         tPwm modulation = output;
@@ -744,4 +772,11 @@ void motor_tick(tMotorCtrl *m) {
 #endif
     if (slot <= MC_SLOT_VELOCITY)
         run_medium_slot(m, slot, mode, sample.driver_temp);
+    if (sl_active) {
+        float ia = sample.current[0];
+        float ib = (sample.current[0] + 2.0f * sample.current[1]) * 0.577350269f;
+        if (sl_post(&m->sl, &m->param, ia, ib)) {
+            motor_stop(m);
+        }
+    }
 }

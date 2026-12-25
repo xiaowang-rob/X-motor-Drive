@@ -2,8 +2,8 @@
   "project": "X-motor-Drive",
   "project_id": "x-motor-drive",
   "standard": "Xshared V1.0",
-  "updated": "2026-12-23",
-  "stage": "V16.3",
+  "updated": "2026-12-25",
+  "stage": "V18",
   "hardware": {
     "board": "XDr-S",
     "mcu": "STM32G474CBT6",
@@ -15,10 +15,10 @@
     "preset": "Production",
     "toolchain": "arm-none-eabi-gcc 14.3.1 (STM32CubeCLT 1.23.0)",
     "elf": "firmware/build/Production/XDr-S.elf",
-    "elf_sha256": "0CAE36FE1CB89ACBB083EFA24C5938D488373B4A54D6D0DE068668167ED2A9DA",
-    "bin_sha256": "2F3D5851201260C9ABF592A2BDF5401D2A9DFD9A25B9675DE34CD5A199C189D8",
-    "flash_used_bytes": 111420,
-    "ram_used_bytes": 53456
+    "elf_sha256": "55DE09594E70EB7B5554D48D6EF57997A210AA54DBE638A073B4024E3181A164",
+    "bin_sha256": "726E124E8A792D10A62DDB9808B9F9E4D98F4800DA1B64AD19044F6680CDD8B4",
+    "flash_used_bytes": 114548,
+    "ram_used_bytes": 53608
   },
   "software": {
     "dir": "software",

@@ -48,6 +48,7 @@ add_library(motor_drive STATIC
         motor/core/mc_config.c
         motor/sensor/mc_sensor.c
         motor/sensor/observer/mc_active_flux.c
+        motor/sensor/observer/mc_sensorless.c
         utils/crc.c
         utils/filter.c
         utils/tune_common.c

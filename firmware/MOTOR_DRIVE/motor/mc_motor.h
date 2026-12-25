@@ -8,6 +8,7 @@
 #include "control/mc_controller.h"
 #include "control/mc_pwm.h"
 #include "sensor/mc_sensor.h"
+#include "sensor/observer/mc_sensorless.h"
 
 enum {
     MC_SLOT_MOTION,
@@ -61,6 +62,7 @@ typedef struct {
     uint8_t ripple_slots[40]; // second bank present only for direction-specific maps
     tCtrl ctrl;
     tMcSensor sensor;
+    tSensorless sl;
     tMotorRl rl;
     struct {
         float target, ramp_step;

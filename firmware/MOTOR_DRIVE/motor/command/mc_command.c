@@ -21,8 +21,16 @@ bool cmd_config_valid(const tCmdCfg *cmd, const tParameter *p) {
         return true;
     if (!(p->dclkp > 0 || p->dclki > 0 || p->qclkp > 0 || p->qclki > 0))
         return false;
-    if (p->sensorless != SENSORLESS_NONE || p->rotor_enc == ENC_NONE)
+    if (p->sensorless == SENSORLESS_HFISMO) {
+        if (cmd->mode != MOTOR_SPEED_MODE && cmd->mode != MOTOR_CURRENT_MODE)
+            return false;
+        if (!(p->motor_rs > 0.0f && p->motor_ld > 0.0f && p->motor_lq > 0.0f && p->motor_psif > 0.0f))
+            return false;
+        if (fabsf(p->motor_lq - p->motor_ld) < 0.05f * (p->motor_lq + p->motor_ld))
+            return false;
+    } else if (p->sensorless != SENSORLESS_NONE || p->rotor_enc == ENC_NONE) {
         return false;
+    }
     if (cmd->mode == MOTOR_SPEED_MODE || cmd->mode == MOTOR_POSITION_MODE) {
         if (!(p->dclkp > 0 || p->dclki > 0) || !(p->qclkp > 0 || p->qclki > 0))
             return false;
