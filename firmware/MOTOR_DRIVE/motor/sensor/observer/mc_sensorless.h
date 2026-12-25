@@ -28,7 +28,7 @@ typedef struct {
     tAb last_vfund;
     tAb smo_i, smo_v, smo_err, smo_emf;
     float smo_phase, smo_speed;
-    uint16_t smo_good;
+    uint16_t smo_good, smo_bad;
     bool smo_primed;
 } tSensorless;
 

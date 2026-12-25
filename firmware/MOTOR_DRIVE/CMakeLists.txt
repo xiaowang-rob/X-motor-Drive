@@ -7,9 +7,8 @@ if(NOT XDR_HOT_OPT MATCHES "^(Os|O2|O3)$")
     message(FATAL_ERROR "XDR_HOT_OPT must be Os, O2 or O3")
 endif()
 set_source_files_properties(
-        motor/calibration/mc_rl.c motor/calibration/xmotor_calib.c
         motor/mc_motor.c motor/control/mc_controller.c motor/control/mc_motion.c
-        motor/control/mc_pwm.c motor/sensor/mc_sensor.c services/gate_drv.c abs/sample.c
+        motor/control/mc_pwm.c motor/sensor/mc_sensor.c abs/sample.c
         PROPERTIES COMPILE_OPTIONS "-$<IF:$<CONFIG:Release>,${XDR_HOT_OPT},O2>")
 
 # ---------------------------------------------------------------------------

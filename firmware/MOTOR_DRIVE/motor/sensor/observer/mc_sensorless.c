@@ -53,6 +53,7 @@ bool sl_post(tSensorless *s, const tParameter *p, float ia, float ib) {
         float min_amp = 45.0f * psif;
         if (amp2 < min_amp * min_amp || !isfinite(amp2)) {
             s->smo_good = 0u;
+            s->smo_bad = 40u;
             s->smo_speed = 0.0f;
         } else {
             float err = sl_wrap_pi(MATH_ATAN2(s->smo_emf.beta, s->smo_emf.alpha) - s->smo_phase);
@@ -62,9 +63,16 @@ bool sl_post(tSensorless *s, const tParameter *p, float ia, float ib) {
             float w = fabsf(s->smo_speed);
             float tw = 0.000975f * s->smo_speed;
             float ratio2 = amp2 * (1.0f + tw * tw) / (psif * psif);
-            if (w >= 140.0f && w <= 1800.0f && fabsf(err) < 0.15f &&
-                ratio2 > 0.5625f * w * w && ratio2 < 1.69f * w * w) {
+            float err_lim = s->smo_ok ? 0.35f : 0.15f;
+            float r_lo = s->smo_ok ? 0.36f : 0.5625f;
+            float r_hi = s->smo_ok ? 2.25f : 1.69f;
+            if (w >= 140.0f && w <= 1800.0f && fabsf(err) < err_lim &&
+                ratio2 > r_lo * w * w && ratio2 < r_hi * w * w) {
                 if (s->smo_good < 400u) ++s->smo_good;
+                s->smo_bad = 0u;
+            } else if (s->smo_ok) {
+                if (++s->smo_bad >= 40u)
+                    s->smo_good = 0u;
             } else {
                 s->smo_good = 0u;
             }

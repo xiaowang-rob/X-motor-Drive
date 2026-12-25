@@ -3,7 +3,7 @@
 #include "bsp_led.h"
 #include "led.h"
 #include <math.h>
-#include <stdio.h>
+#include <stdint.h>
 
 static tLed led;
 static tFaultEvent latest;
@@ -31,38 +31,107 @@ static int milli(float value) {
     return isfinite(value) && fabsf(value) < 10000.0f ? (int)(value * 1000.0f) : INT32_MIN;
 }
 
+typedef struct {
+    char *dst;
+    size_t len;
+    size_t cap;
+    bool ovf;
+} tFmtBuf;
+
+static void fmt_ch(tFmtBuf *b, char c) {
+    if (b->len + 1u < b->cap) {
+        b->dst[b->len++] = c;
+    } else {
+        b->ovf = true;
+    }
+}
+
+static void fmt_str(tFmtBuf *b, const char *s) {
+    while (*s)
+        fmt_ch(b, *s++);
+}
+
+static void fmt_u32(tFmtBuf *b, uint32_t v) {
+    char tmp[10];
+    size_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v);
+    while (n)
+        fmt_ch(b, tmp[--n]);
+}
+
+static void fmt_i32(tFmtBuf *b, int32_t v) {
+    uint32_t u = (uint32_t)v;
+    if (v < 0) {
+        fmt_ch(b, '-');
+        u = 0u - u;
+    }
+    fmt_u32(b, u);
+}
+
+static void fmt_kv_u32(tFmtBuf *b, const char *k, uint32_t v) {
+    fmt_str(b, k);
+    fmt_u32(b, v);
+}
+
+static void fmt_kv_i32(tFmtBuf *b, const char *k, int32_t v) {
+    fmt_str(b, k);
+    fmt_i32(b, v);
+}
+
+static void fmt_kv_str(tFmtBuf *b, const char *k, const char *v) {
+    fmt_str(b, k);
+    fmt_str(b, v);
+}
+
+static void fmt_kv_hex8(tFmtBuf *b, const char *k, uint32_t v) {
+    static const char hex[] = "0123456789ABCDEF";
+    fmt_str(b, k);
+    for (int shift = 28; shift >= 0; shift -= 4)
+        fmt_ch(b, hex[(v >> shift) & 0xFu]);
+}
+
 size_t fault_log_text(char *buf, size_t capacity) {
-    if (sent == published)
+    if (sent == published || !buf || capacity == 0u)
         return 0;
     uint32_t key = bsp_critical_enter();
     tFaultEvent e = latest;
     sending = published;
     bsp_critical_exit(key);
+
+    tFmtBuf b = {buf, 0u, capacity, false};
+    fmt_kv_u32(&b, "FAULT=", (uint32_t)e.code);
+    fmt_kv_u32(&b, " t_ms=", e.tick);
+    fmt_kv_u32(&b, " mode=", (uint32_t)e.mode);
+
     if (e.code == FAULT_OBS_RUN) {
         if (e.sc_dt_us && e.obs_cause) {
-            int n = snprintf(buf, capacity,
-                "FAULT=18 t_ms=%lu mode=%u cause=%s dt_us=%lu d_mrad=%d age_us=%lu sin=%u cos=%u",
-                (unsigned long)e.tick, (unsigned)e.mode, e.obs_cause, (unsigned long)e.sc_dt_us,
-                milli(e.sc_delta), (unsigned long)e.age_us, (unsigned)e.sin_raw, (unsigned)e.cos_raw);
-            return n > 0 && (size_t)n < capacity ? (size_t)n : 0;
+            fmt_kv_str(&b, " cause=", e.obs_cause);
+            fmt_kv_u32(&b, " dt_us=", e.sc_dt_us);
+            fmt_kv_i32(&b, " d_mrad=", milli(e.sc_delta));
+            fmt_kv_u32(&b, " age_us=", e.age_us);
+            fmt_kv_u32(&b, " sin=", (uint32_t)e.sin_raw);
+            fmt_kv_u32(&b, " cos=", (uint32_t)e.cos_raw);
+        } else {
+            fmt_kv_str(&b, " cause=", e.obs_cause ? e.obs_cause : "PWM_INVALID");
+            fmt_kv_u32(&b, " age_us=", e.age_us);
+            fmt_kv_u32(&b, " sin=", (uint32_t)e.sin_raw);
+            fmt_kv_u32(&b, " cos=", (uint32_t)e.cos_raw);
+            fmt_kv_i32(&b, " Vbus_mV=", milli(e.bus));
+            fmt_kv_i32(&b, " I_mA=", milli(e.current));
         }
-        int n = snprintf(buf, capacity,
-            "FAULT=18 t_ms=%lu mode=%u cause=%s age_us=%lu sin=%u cos=%u Vbus_mV=%d I_mA=%d",
-            (unsigned long)e.tick, (unsigned)e.mode, e.obs_cause ? e.obs_cause : "PWM_INVALID",
-            (unsigned long)e.age_us, (unsigned)e.sin_raw, (unsigned)e.cos_raw, milli(e.bus), milli(e.current));
-        return n > 0 && (size_t)n < capacity ? (size_t)n : 0;
-    }
-    if (e.code == FAULT_CURRENT_SAMPLE && (e.reason == FRAME_LATE || e.reason == FRAME_PWM_LATE)) {
-        int n = snprintf(buf, capacity,
-            "FAULT=19 t_ms=%lu mode=%u cause=%s at=%s peak=%u ctrl=%lu valley=%u cnt=%u sw=%u down=%u",
-            (unsigned long)e.tick, (unsigned)e.mode,
-            e.reason == FRAME_PWM_LATE ? "PWM_LATE" : "LATE",
-            e.at_peak ? "PEAK" : "ARM", (unsigned)e.peak_delay,
-            (unsigned long)e.control_cycles, (unsigned)e.valley_delay, (unsigned)e.check_count,
-            (unsigned)e.switching, (unsigned)e.down);
-        return n > 0 && (size_t)n < capacity ? (size_t)n : 0;
-    }
-    if (e.code == FAULT_CURRENT_SAMPLE) {
+    } else if (e.code == FAULT_CURRENT_SAMPLE && (e.reason == FRAME_LATE || e.reason == FRAME_PWM_LATE)) {
+        fmt_kv_str(&b, " cause=", e.reason == FRAME_PWM_LATE ? "PWM_LATE" : "LATE");
+        fmt_kv_str(&b, " at=", e.at_peak ? "PEAK" : "ARM");
+        fmt_kv_u32(&b, " peak=", (uint32_t)e.peak_delay);
+        fmt_kv_u32(&b, " ctrl=", e.control_cycles);
+        fmt_kv_u32(&b, " valley=", (uint32_t)e.valley_delay);
+        fmt_kv_u32(&b, " cnt=", (uint32_t)e.check_count);
+        fmt_kv_u32(&b, " sw=", (uint32_t)e.switching);
+        fmt_kv_u32(&b, " down=", (uint32_t)e.down);
+    } else if (e.code == FAULT_CURRENT_SAMPLE) {
         static const char *const reasons[] = {
             [FRAME_MISSING]="MISS", [FRAME_VALID]="OK", [FRAME_ERROR]="ERROR",
             [FRAME_LATE]="LATE", [FRAME_DMA]="DMA", [FRAME_OVR1]="OVR1",
@@ -71,18 +140,20 @@ size_t fault_log_text(char *buf, size_t capacity) {
             [FRAME_ZERO]="ZERO"
         };
         const char *reason = (unsigned)e.reason <= FRAME_ZERO ? reasons[e.reason] : "UNKNOWN";
-        int n = snprintf(buf, capacity,
-            "FAULT=19 t_ms=%lu mode=%u Vbus_mV=%d I_mA=%d cause=%s last=%s raw=%08lX",
-            (unsigned long)e.tick, (unsigned)e.mode, milli(e.bus), milli(e.current),
-            reason, e.pair == PAIR_UV ? "UV" : e.pair == PAIR_VW ? "VW" : "UW",
-            (unsigned long)e.raw);
-        return n > 0 && (size_t)n < capacity ? (size_t)n : 0;
+        fmt_kv_i32(&b, " Vbus_mV=", milli(e.bus));
+        fmt_kv_i32(&b, " I_mA=", milli(e.current));
+        fmt_kv_str(&b, " cause=", reason);
+        fmt_kv_str(&b, " last=", e.pair == PAIR_UV ? "UV" : e.pair == PAIR_VW ? "VW" : "UW");
+        fmt_kv_hex8(&b, " raw=", e.raw);
+    } else {
+        fmt_kv_i32(&b, " Vbus_mV=", milli(e.bus));
+        fmt_kv_i32(&b, " I_mA=", milli(e.current));
+        fmt_kv_i32(&b, " limit_mA=", milli(e.limit));
+        fmt_kv_i32(&b, " T_mC=", milli(e.temperature));
     }
-    int n = snprintf(buf, capacity,
-        "FAULT=%u t_ms=%lu mode=%u Vbus_mV=%d I_mA=%d limit_mA=%d T_mC=%d",
-        (unsigned)e.code, (unsigned long)e.tick, (unsigned)e.mode,
-        milli(e.bus), milli(e.current), milli(e.limit), milli(e.temperature));
-    return n > 0 && (size_t)n < capacity ? (size_t)n : 0;
+
+    b.dst[b.len] = '\0';
+    return b.ovf ? 0u : b.len;
 }
 
 void fault_log_sent(void) {
