@@ -104,14 +104,16 @@ eCalibrationResult psif_begin(bool dry_run, int direction, bool sweep, bool appl
                DWT->CYCCNT - bus_tick <= SystemCoreClock / 160U &&
                (dry_run || (direction == -1 || direction == 1))) {
         const tParameter *p = &drive->param;
+        bool sl_only = (p->rotor_enc == ENC_NONE && p->sensorless == SENSORLESS_HFISMO);
+        bool feedback_ok = sl_only
+            ? (fabsf(p->motor_lq - p->motor_ld) >= 0.05f * fmaxf(p->motor_ld, p->motor_lq))
+            : (em_feedback_ready(encoder) && encoder->raw_sample.referenced && drive->sensor.seeded);
         bool motor_ok = (!apply || (!sweep && direction == 1)) &&
                         gd_can_enable(gate) && psif_motor_valid(p, apply) &&
                         fabsf(drive->sensor.rotor.vel_e) < 5.f;
-        if (em_feedback_ready(encoder) && encoder->raw_sample.referenced &&
-            drive->sensor.seeded &&
-            (dry_run || motor_ok)) {
+        if (feedback_ok && (dry_run || motor_ok)) {
             memset(&session, 0, sizeof(session));
-            session.start_angle = encoder->raw_sample.angle_rad;
+            session.start_angle = sl_only ? 0.0f : encoder->raw_sample.angle_rad;
             session.last_host_ms = bsp_time_ms();
             if (dry_run) {
                 session.mode = PSIF_DRY;
@@ -120,6 +122,8 @@ eCalibrationResult psif_begin(bool dry_run, int direction, bool sweep, bool appl
                 tPsifLiveConfig cfg = psif_live_config(p, SystemCoreClock, direction,
                     gate->min_voltage, gate->max_voltage, gate->max_current);
                 cfg.speed_sweep = sweep;
+                if (sl_only)
+                    cfg.overspeed_e *= 1.4f;
                 const float scale = sweep ? 1.f : psif_speed_scale(cfg.pole_pairs);
                 tCmdCfg control = {.mode=MOTOR_SPEED_MODE, .speed_current_cap=cfg.iq_cap, .flux_calibration=apply,
                                    .bypass_ripple=true, .acceleration_cap=180.f * scale / cfg.pole_pairs,
@@ -131,6 +135,8 @@ eCalibrationResult psif_begin(bool dry_run, int direction, bool sweep, bool appl
                     speed_trace.count = 0;
 #endif
                     drive->sensor.flux_calibration = apply;
+                    if (sl_only)
+                        drive->sl.cal_force = 1u;
                     session.mode = PSIF_POWERED;
                     result = CAL_OK;
                 }
@@ -154,6 +160,20 @@ static void psif_snapshot(void) {
         s->ccr[i] = gate->applied.compare[i];
     if (!bsp_adc_psif_vdc(&s->vdc, &s->vdc_dwt))
         s->paired_frame = 0;
+    if (drive->param.rotor_enc == ENC_NONE && drive->param.sensorless == SENSORLESS_HFISMO) {
+        s->angle_dwt = s->current_dwt;
+        if (drive->sl.stage >= 3u) {
+            session.start_angle = MATH_ANGLE_2PI(session.start_angle + drive->sensor.rotor.vel * 0.00005f);
+            s->mechanical_angle = session.start_angle;
+            s->electrical_speed = drive->sensor.rotor.vel_e;
+            s->electrical_angle = drive->sensor.rotor.theta_e;
+        } else {
+            s->mechanical_angle = 0.0f;
+            s->electrical_speed = 0.0f;
+            s->electrical_angle = 0.0f;
+        }
+        return;
+    }
     const tEncSample enc = encoder->raw_sample;
     s->angle_dwt = enc.ts_us * (SystemCoreClock / 1000000U);
     const uint32_t age = s->current_dwt - s->angle_dwt;
@@ -212,8 +232,11 @@ static bool psif_consume(void) {
 #endif
     if (session.reason)
         return false;
-    if (session.mode == PSIF_DRY || gate->startup_pending)
+    if (session.mode == PSIF_DRY || gate->startup_pending ||
+        (drive->param.rotor_enc == ENC_NONE && (drive->sl.stage < 3u || drive->sl.tick < 310u))) {
+        session.peak = 0.0f;
         return true;
+    }
 
     float sn, cs;
     MATH_SIN_COS(s->electrical_angle, &sn, &cs);
@@ -238,7 +261,9 @@ static bool psif_consume(void) {
     if (psif_live_update(&session.fit, s, true, session.peak) != PSIF_LIVE_RUNNING)
         return false;
     session.peak = 0;
-    if (session.frames != 20U && stage == session.fit.stage)
+    if (session.frames != 20U &&
+        !(drive->param.rotor_enc == ENC_NONE && session.frames <= 340U) &&
+        stage == session.fit.stage)
         return true;
     const tCmdValue command = {.mode=MOTOR_SPEED_MODE,
         .value.vel=psif_target_e(&session.fit) / drive->param.motor_polepairs};

@@ -55,7 +55,7 @@ bool sl_post(tSensorless *s, const tParameter *p, float ia, float ib) {
         s->smo_primed = true;
         s->smo_i = cur;
         s->smo_v = vf;
-    } else {
+    } else if (psif > 1e-6f && !s->cal_force) {
         float ldt = lq * 20000.0f;
         float w_est = fabsf(s->smo_speed);
         float gain = fmaxf(2400.0f, 1.5f * w_est) * psif * smo_gain_scale;
@@ -114,9 +114,16 @@ bool sl_post(tSensorless *s, const tParameter *p, float ia, float ib) {
         if (alpha > 1.0f) alpha = 1.0f;
     }
     if (s->stage == 3u && prev_smo_ok && !s->smo_ok && !s->hfi_on) {
-        s->fault_code = 5u;
-        s->obs_fault = 5.0f;
-        return true;
+        /* Sudden stall in SMO zone: re-catch rotor via HFI+polarity instead of dropping motor. */
+        s->stage = 1u;
+        s->tick = 0u;
+        s->hfi_on = 1u;
+        s->hfi_good = 0u;
+        s->hfi_bad = 0u;
+        s->div_bad = 0u;
+        s->blend_alpha = 0.0f;
+        s->obs_stage = 1.0f;
+        return false;
     }
     s->blend_alpha = alpha;
 
@@ -140,7 +147,7 @@ bool sl_post(tSensorless *s, const tParameter *p, float ia, float ib) {
         }
         if (s->pol_idx >= 128u) {
             s->pol_delta = (s->pol_pos_sum - s->pol_neg_sum) * (1.0f / 14.0f);
-            if (!isfinite(s->pol_delta) || fabsf(s->pol_delta) < 0.05f) {
+            if (!isfinite(s->pol_delta) || fabsf(s->pol_delta) < 0.03f) {
                 s->fault_code = 2u;
                 s->obs_fault = 2.0f;
                 return true;
@@ -185,7 +192,7 @@ bool sl_post(tSensorless *s, const tParameter *p, float ia, float ib) {
                         s->theta_hfi = sl_wrap_pi(s->theta_hfi + 0.0004f * s->omega_hfi);
                     }
                 } else {
-                    if (++s->hfi_bad >= 25u && s->stage == 3u && alpha < 0.8f) {
+                    if (++s->hfi_bad >= 60u && s->stage == 3u && alpha < 0.8f) {
                         s->fault_code = 3u;
                         s->obs_fault = 3.0f;
                         return true;
@@ -226,6 +233,19 @@ bool sl_post(tSensorless *s, const tParameter *p, float ia, float ib) {
         float diff = sl_wrap_pi(s->theta_smo - s->theta_hfi);
         if (fabsf(diff) > 0.7854f) {
             if (++s->div_bad >= 50u) {
+                if (s->hfi_bad == 0u) {
+                    /* HFI healthy while SMO diverged (e.g. sudden stall in blend zone): drop SMO and hold HFI. */
+                    s->smo_good = 0u;
+                    s->smo_ok = 0u;
+                    s->div_bad = 0u;
+                    s->blend_alpha = 0.0f;
+                    s->theta_blend = s->theta_hfi;
+                    s->omega_blend = s->omega_hfi;
+                    s->obs_omega_mech = pp > 0.0f ? (s->omega_blend / pp) : 0.0f;
+                    s->obs_stage = (float)s->stage;
+                    s->obs_fault = (float)s->fault_code;
+                    return false;
+                }
                 s->fault_code = 4u;
                 s->obs_fault = 4.0f;
                 return true;

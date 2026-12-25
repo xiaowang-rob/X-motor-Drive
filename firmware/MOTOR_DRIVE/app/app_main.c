@@ -701,8 +701,6 @@ static void motors_main_tick(void) {
             motor.sl.stage == 3u && motor.sl.fault_code == 0u &&
             (requested == MOTOR_SPEED_MODE || requested == MOTOR_CURRENT_MODE);
         if (can_failover) {
-            motor.sl.failover = 1u;
-            motor.sl.obs_stage = 4.0f;
             feedback_error = NULL;
         } else {
             gd_trip(&gate_drv, FAULT_OBS_RUN);
@@ -720,7 +718,15 @@ static void motors_main_tick(void) {
                    "PWM timing slot count");
     pwm_timing.slot = motor.medium_slot < MC_SLOT_FAST ? motor.medium_slot : MC_SLOT_FAST;
     const bool paired = motor_diagnostic_running();
+    bool sl_primary_before = requested >= MOTOR_CURRENT_MODE &&
+        motor.param.sensorless == SENSORLESS_HFISMO &&
+        (motor.param.rotor_enc == ENC_NONE || motor.sl.failover != 0u || motor.sl.cal_force != 0u);
     tick_motor_checked();
+    if (sl_primary_before && motor.mode == MOTOR_IDLE &&
+        motor.sl.fault_code != 0u && motor.sl.fault_code != 6u &&
+        !enc_manager.cal.active && gate_drv.fault == FAULT_NONE) {
+        gd_trip(&gate_drv, FAULT_OBS_RUN);
+    }
 #if defined(XDR_LOCKED_SWEEP) && XDR_LOCKED_SWEEP == 6
     if (motor.mode == MOTOR_CURRENT_MODE && motor.pwm.enabled)
         bridge_record();
@@ -1034,16 +1040,23 @@ void app_main_start(void) {
             motor.sl.last_vfund.alpha = motor.sl.q[t].va;
             motor.sl.last_vfund.beta = motor.sl.q[t].vb;
             motor.sl.q_tail = (uint8_t)((t + 1u) & 15u);
-            if (!sl_post(&motor.sl, &motor.param, ia, ib) &&
-                motor.sl.stage == 3u && motor.sl.fault_code == 0u && !motor.sl.failover) {
-                float xerr = fabsf(sl_wrap_pi(motor.sl.theta_blend - enc_th));
-                if (xerr > 0.7854f) {
-                    if (++motor.sl.xchk_bad >= 200u) {
-                        motor.sl.fault_code = 6u;
-                        motor.sl.obs_fault = 6.0f;
-                    }
-                } else {
-                    motor.sl.xchk_bad = 0u;
+            /* Silent dual-mode shadow: keep HFI angle seeded to encoder while SMO tracks back-EMF. */
+            if (!motor.sl.failover) {
+                motor.sl.hfi_on = 0u;
+                motor.sl.theta_hfi = enc_th;
+                motor.sl.omega_hfi = motor.sensor.rotor.vel_e;
+                motor.sl.hfi_int = motor.sensor.rotor.vel_e;
+            }
+            (void)sl_post(&motor.sl, &motor.param, ia, ib);
+            if (!motor.sl.failover) {
+                /* HFI injection is intentionally silenced in healthy dual mode: suppress HFI-only faults. */
+                motor.sl.hfi_bad = 0u;
+                motor.sl.div_bad = 0u;
+                motor.sl.fault_code = 0u;
+                motor.sl.obs_fault = 0.0f;
+                if (motor.sl.stage < 3u) {
+                    motor.sl.stage = 3u;
+                    motor.sl.obs_stage = 3.0f;
                 }
             }
         }

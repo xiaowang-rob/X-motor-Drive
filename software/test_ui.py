@@ -457,10 +457,10 @@ class UITest(unittest.TestCase):
         from PyQt5.QtCore import QTimer
         from qfluentwidgets import CheckBox, MessageBoxBase
         card = self.window.config_page.motor_calibration
-        for expected in (None, 1, 2, 3, 4, 5):
+        for expected in (None, 2, 3, 4, 5):
             def choose():
                 dialog = next(d for d in self.window.findChildren(MessageBoxBase) if d.isVisible())
-                if expected in (2, 3, 4, 5):
+                if expected in (3, 4, 5):
                     dialog.findChildren(CheckBox)[expected-2].setChecked(True)
                 (dialog.cancelButton if expected is None else dialog.yesButton).click()
             QTimer.singleShot(50, choose)

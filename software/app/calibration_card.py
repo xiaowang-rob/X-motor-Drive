@@ -62,7 +62,7 @@ class CalibrationCard(PlainCard):
         for command, text in spec.actions:
             button = preview_button(text)
             if command == "controller":
-                button.setToolTip("可整定电流环和速度环，或管理整圈补偿。设备参数只更新 RAM")
+                button.setToolTip("可辨识 J、B 并整定速度环，或执行低速验证与补偿。设备参数只更新 RAM")
             if command == "psif_start":
                 self.psif_button = button
             if command == "rl_precision":
@@ -84,9 +84,10 @@ class CalibrationCard(PlainCard):
         dialog = MessageBoxBase(self.window())
         dialog.viewLayout.addWidget(SubtitleLabel("控制器校准"))
         dialog.viewLayout.addWidget(BodyLabel(
-            "请停机并确认已应用最新参数。默认仅整定电流环，不转动电机。\n"
+            "请停机并确认已应用最新参数（电流环已在 RL 校准中自动整定）。\n"
             "结果应用到 RAM，核对后可手动保存。"))
-        speed = CheckBox("同时辨识 J、B 并整定速度环（电机会转动）")
+        speed = CheckBox("辨识 J、B 并整定速度环（电机会转动）")
+        speed.setChecked(True)
         dialog.viewLayout.addWidget(speed)
         verify = CheckBox("仅验证低速稳定性（电机会转动，不改参数）")
         dialog.viewLayout.addWidget(verify)
@@ -102,22 +103,24 @@ class CalibrationCard(PlainCard):
             "加减速度最高 80 rad/s²，可用“释放电机”中止。\n"
             "切换速度调度后请重新整定速度环。补偿辨识前请回读整定参数并关闭补偿。\n"
             "基线、试补偿、复验之间会自动再启动，通过后写入系数并关闭补偿，不写 Flash。"))
-        dialog.yesButton.setText("整定电流环")
+        dialog.yesButton.setText("启动电机并校准")
         choices = (speed, verify, trial, whole)
         def select(choice, enabled):
             if enabled:
                 for widget in choices:
                     if widget is not choice:
                         widget.setChecked(False)
+            elif not any(widget.isChecked() for widget in choices):
+                choice.setChecked(True)
+                return
             dialog.yesButton.setText("打开整圈补偿" if whole.isChecked() else "启动三轮补偿辨识" if trial.isChecked() else
-                                     "启动低速验证" if verify.isChecked() else
-                                     "启动电机并校准" if speed.isChecked() else "整定电流环")
+                                     "启动低速验证" if verify.isChecked() else "启动电机并校准")
         for widget in choices:
             widget.toggled.connect(lambda on, choice=widget: select(choice, on))
         dialog.cancelButton.setText("取消")
         if not dialog.exec_():
             return None
-        return 5 if whole.isChecked() else 4 if trial.isChecked() else 3 if verify.isChecked() else 2 if speed.isChecked() else 1
+        return 5 if whole.isChecked() else 4 if trial.isChecked() else 3 if verify.isChecked() else 2
 
     def _emit_action(self, button):
         command = button.property("calibrationCommand")

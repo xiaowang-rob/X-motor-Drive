@@ -28,6 +28,7 @@ typedef struct {
     tEncSample latest;
     volatile bool latest_valid;
     volatile uint32_t error_count;
+    uint8_t zero_run;
 } tMt6816Dev;
 
 static bool mt6816_init(void *dev);
@@ -95,6 +96,19 @@ static void mt6816_callback(tBspEncSpiResult result, void *context) {
     uint8_t low = (uint8_t)(inst->rx & 0xFFU);
     const uint16_t frame = ((uint16_t)inst->high << 8) | low;
     // Bit 1 reports insufficient magnetic field. Bit 0 completes even parity.
+    // All-zero frames pass even parity on an unplugged/pulled-low MISO line; reject sustained zeros.
+    if (frame == 0U) {
+        if (inst->zero_run < 16U)
+            ++inst->zero_run;
+        if (inst->zero_run >= 16U) {
+            inst->error_count++;
+            inst->latest_valid = false;
+            inst->phase = MT6816_PHASE_IDLE;
+            return;
+        }
+    } else {
+        inst->zero_run = 0U;
+    }
     if ((low & 0x02U) != 0U || __builtin_parity((unsigned)frame) != 0) {
         inst->error_count++;
         inst->latest_valid = false;
@@ -133,6 +147,7 @@ static bool mt6816_init(void *dev) {
     inst->phase = MT6816_PHASE_IDLE;
     inst->latest_valid = false;
     inst->error_count = 0;
+    inst->zero_run = 0;
 
     return true;
 }

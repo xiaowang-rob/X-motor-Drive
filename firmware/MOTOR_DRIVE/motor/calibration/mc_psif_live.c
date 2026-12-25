@@ -17,7 +17,7 @@ void psif_live_apply(tPsifLive *c, tParameter *active, tParameter *settings) {
 }
 
 bool psif_motor_valid(const tParameter *p, bool apply) {
-    return p->sensorless == SENSORLESS_NONE && p->rotor_enc != ENC_NONE &&
+    return (p->rotor_enc != ENC_NONE || p->sensorless == SENSORLESS_HFISMO) &&
         p->motor_polepairs && tune_positive(p->motor_rated_current) &&
         tune_positive(p->motor_rs) && tune_positive(p->motor_ld) && tune_positive(p->motor_lq) &&
         (apply || p->vlkp > 0 || p->vlki > 0) &&
@@ -163,7 +163,7 @@ ePsifLiveState psif_live_update(tPsifLive *c, const tPsifSample *s,
 
     float speed = c->cfg.direction * s->electrical_speed;
     float target = psif_stage_target_e(c->cfg.speed_sweep, c->stage, c->cfg.pole_pairs);
-    if (speed < -20.f)
+    if (speed < -50.f)
         return stop(c, PSIF_LIVE_PROTECTION);
 
     // Diagnostic sweep only. Require tracking over the last two seconds

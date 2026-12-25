@@ -25,7 +25,8 @@ bool cmd_config_valid(const tCmdCfg *cmd, const tParameter *p) {
         if (p->rotor_enc == ENC_NONE &&
             cmd->mode != MOTOR_SPEED_MODE && cmd->mode != MOTOR_CURRENT_MODE)
             return false;
-        if (!(p->motor_rs > 0.0f && p->motor_ld > 0.0f && p->motor_lq > 0.0f && p->motor_psif > 0.0f))
+        if (!(p->motor_rs > 0.0f && p->motor_ld > 0.0f && p->motor_lq > 0.0f &&
+              (cmd->flux_calibration || p->motor_psif > 0.0f)))
             return false;
         if (fabsf(p->motor_lq - p->motor_ld) < 0.05f * (p->motor_lq + p->motor_ld))
             return false;

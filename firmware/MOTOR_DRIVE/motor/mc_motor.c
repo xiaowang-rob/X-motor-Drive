@@ -621,7 +621,6 @@ void motor_tick(tMotorCtrl *m) {
     tMcSample sample;
     mc_clear(&sample, sizeof sample);
     m->port.read_sample(&sample);
-    sensor_feedback(&m->sensor, &sample);
     m->vbus = sample.vbus;
 
     bool active = mc_mode_is_active(mode);
@@ -630,6 +629,43 @@ void motor_tick(tMotorCtrl *m) {
     bool sl_active = active && !sample.startup_hold &&
         m->param.sensorless == SENSORLESS_HFISMO &&
         (sl_dual ? (mode >= MOTOR_CURRENT_MODE) : (mode == MOTOR_SPEED_MODE || mode == MOTOR_CURRENT_MODE));
+    /* Zero-tick dual-mode encoder guard: catch unplug/glitch BEFORE sensor_feedback() can corrupt theta_e. */
+    if (sl_dual && sl_active && !m->sl.failover && m->sl.stage == 3u && m->sl.fault_code == 0u &&
+        (mode == MOTOR_SPEED_MODE || mode == MOTOR_CURRENT_MODE)) {
+        bool bad_enc = !sample.angle_valid ||
+            (sample.angle_timed && m->param.rotor_enc != ENC_SINCOS && sample.angle_age_us > 2500u) ||
+            (m->sensor.seeded && fabsf(MATH_ANGLE_PI(sample.angle - m->sensor.angle_raw)) > 0.15f);
+        if (!bad_enc && m->sl.smo_ok) {
+            float cand_e = sensor_electrical_angle(&m->sensor, sample.angle,
+                                                   sample.angle_timed ? sample.angle_age_us * 1e-6f : 0.0f);
+            if (fabsf(sl_wrap_pi(cand_e - m->sl.theta_smo)) > 0.7854f) {
+                if (++m->sl.xchk_bad >= 2u) {
+                    bad_enc = true;
+                    m->sl.obs_fault = 6.0f;
+                }
+            } else {
+                m->sl.xchk_bad = 0u;
+            }
+        }
+        if (bad_enc) {
+            m->sl.failover = 1u;
+            m->sl.obs_stage = 4.0f;
+            m->sl.q_tail = m->sl.q_head;
+            if (m->sl.smo_ok) {
+                m->sl.theta_hfi = m->sl.theta_blend = m->sl.theta_smo;
+                m->sl.omega_hfi = m->sl.omega_blend = m->sl.hfi_int = m->sl.omega_smo;
+            } else {
+                m->sl.theta_hfi = m->sl.theta_blend = m->sensor.rotor.theta_e;
+                m->sl.omega_hfi = m->sl.omega_blend = m->sl.hfi_int = m->sensor.rotor.vel_e;
+                m->sl.hfi_on = 1u;
+                m->sl.hfi_bad = 0u;
+                if (m->sl.tick < 16u)
+                    m->sl.tick = 16u;
+            }
+        }
+    }
+    if (!m->sl.failover)
+        sensor_feedback(&m->sensor, &sample);
     bool sl_use_primary = sl_pure || m->sl.failover != 0u;
     bool sl_hold_zero = false;
     tAb sl_inj = {0.0f, 0.0f};
@@ -731,8 +767,11 @@ void motor_tick(tMotorCtrl *m) {
                     m->ctrl.vel.integral = 0.0f;
                 }
                 m->sl.last_vfund = voltage;
-                voltage.alpha += sl_inj.alpha;
-                voltage.beta += sl_inj.beta;
+                /* In dual mode with healthy encoder, keep silent (no HFI injection); inject only on failover or ABI boot. */
+                if (!sl_dual || m->sl.failover || (m->param.rotor_enc == ENC_ABI && !m->sl.abi_seeded)) {
+                    voltage.alpha += sl_inj.alpha;
+                    voltage.beta += sl_inj.beta;
+                }
             }
         }
         output = (tPwm){.voltage = voltage, .vbus = m->vbus, .enabled = true};
@@ -798,6 +837,8 @@ void motor_tick(tMotorCtrl *m) {
     if (slot <= MC_SLOT_VELOCITY)
         run_medium_slot(m, slot, mode, sample.driver_temp);
     if (sl_active) {
+        if (m->sensor.flux_calibration && sl_pure)
+            m->sl.cal_force = 1u;
         float ia = sample.current[0];
         float ib = (sample.current[0] + 2.0f * sample.current[1]) * 0.577350269f;
         if (sl_dual && !m->sl.failover && m->param.rotor_enc != ENC_ABI) {

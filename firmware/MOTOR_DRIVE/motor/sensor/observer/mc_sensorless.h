@@ -53,7 +53,11 @@ static inline float sl_wrap_half_pi(float a) {
 }
 
 static inline void sl_reset(tSensorless *s) {
+    float last_flt = s->obs_fault;
+    float last_pol = s->pol_delta;
     *s = (tSensorless){0};
+    s->obs_fault = last_flt;
+    s->pol_delta = last_pol;
 }
 
 static inline float sl_hfi_amp(const tParameter *p, float vbus) {
