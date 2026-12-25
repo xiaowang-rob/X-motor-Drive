@@ -377,7 +377,9 @@ class UITest(unittest.TestCase):
             self.assertFalse(s._reads)
             s._on_frame(CmdId.CMD_OBS_TUNNING, bytes([FbId.FB_EXECUTE, 0]))
             from app.ripple import MAP_FIELDS
-            for pid in (Pidx.PARAM_ROTOR_ENC, Pidx.PARAM_THETA_OFFSET, Pidx.PARAM_POSITIVE_DIR, *MAP_FIELDS,
+            for pid in (Pidx.PARAM_ROTOR_ENC, Pidx.PARAM_THETA_OFFSET, Pidx.PARAM_POSITIVE_DIR,
+                        Pidx.PARAM_HFI_SMO_THRESHOLD, Pidx.PARAM_SL_HFI_VOLT, Pidx.PARAM_SL_POL_VOLT,
+                        *MAP_FIELDS,
                         Pidx.PARAM_SIN_AMP, Pidx.PARAM_COS_AMP, Pidx.PARAM_SIN_OFFSET,
                         Pidx.PARAM_COS_OFFSET, Pidx.PARAM_SINCOS_CROSS, Pidx.PARAM_SINCOS_RATIO,
                         Pidx.PARAM_SINCOS_FL):
@@ -710,7 +712,7 @@ class UITest(unittest.TestCase):
         self.assertIsInstance(page.observer_nav.nav, SegmentedWidget)
         self.assertIsInstance(page.controller_nav.nav, SegmentedWidget)
         self.assertIsInstance(page.protection_scroll, ScrollCard)
-        self.assertEqual(page.observer_nav.stack.count(), 5)
+        self.assertEqual(page.observer_nav.stack.count(), 4)
         self.assertEqual(page.controller_nav.stack.count(), 3)
         self.assertTrue(page.controller_nav.stack.widget(2).isAncestorOf(page.parameters[Pidx.PARAM_RIPPLE_ENABLE]))
         for key in (Pidx.PARAM_ACCELERATION_LIMIT, Pidx.PARAM_DECELERATION_LIMIT):
@@ -732,8 +734,8 @@ class UITest(unittest.TestCase):
         self.assertIs(card.parentWidget(), page)
         buttons = card.findChildren(PushButton)
         self.assertEqual([b.text() for b in buttons],
-                         ["RL校准", "观测器校准", "精确RL校准", "PSIF校准", "控制器校准"])
-        self.assertEqual(buttons[4].property("calibrationCommand"), "controller")
+                         ["RL校准", "观测器校准", "PSIF校准", "控制器校准"])
+        self.assertEqual(buttons[3].property("calibrationCommand"), "controller")
         self.assertIn("10 rad/s", card.spec.help_text)
         unsupported = {CmdId.CMD_MECH_TUNNING, CmdId.CMD_PID_TUNNING, CmdId.CMD_MIT_TUNNING}
         for card in page.findChildren(CalibrationCard):
@@ -814,19 +816,6 @@ class UITest(unittest.TestCase):
             self.assertEqual(payload["scope"], "校准")
             self.assertEqual(payload["command"], CmdId.CMD_RL_TUNNING)
             self.assertEqual(payload["values"], {"tune_current": 4.0})
-            precision = next(b for b in buttons if b.text() == "精确RL校准")
-            self.assertIn("自由转动", precision.toolTip())
-            precision.click()
-            self.assertEqual(requests[-1][0], "calibration_invalid")
-            for value in ("2", "20"):
-                current.setText(value)
-                precision.click()
-                self.assertEqual(requests[-1][1]["command"], "rl_precision")
-                self.assertEqual(requests[-1][1]["values"]["tune_current"], float(value))
-            current.setText("4")
-            next(b for b in buttons if b.text() == "精确RL校准").click()
-            self.assertEqual(requests[-1][1]["command"], "rl_precision")
-            self.assertEqual(requests[-1][1]["values"], {"tune_current": 4.0})
             current.setText("0")
             for text in ("PSIF校准", "停止PSIF"):
                 page.motor_calibration.set_psif_running(text == "停止PSIF")
@@ -1439,10 +1428,10 @@ class UITest(unittest.TestCase):
             (eMotorState.MOTOR_OPENLOOP, page.openloop_control,
              lambda: page.openloop_kind.setCurrentIndex(1),
              CmdId.CMD_OPENLOOP_CTRL, lambda: codec.pack_openloop_ctrl(50, 100)),
-            (eMotorState.MOTOR_CURRENT_MODE, page.current_torque_control, None,
+            (eMotorState.MOTOR_CURRENT_MODE, page.current_control, None,
              CmdId.CMD_CUR_TAU_CTRL, lambda: codec.pack_current_torque(5)),
-            (eMotorState.MOTOR_CURRENT_MODE, page.current_torque_control,
-             lambda: page.current_torque_kind.setCurrentIndex(1),
+            (eMotorState.MOTOR_CURRENT_MODE, page.torque_control,
+             lambda: page.mode_combo.setCurrentIndex(2),
              CmdId.CMD_CUR_TAU_CTRL, lambda: codec.pack_current_torque(2.5)),
             (eMotorState.MOTOR_SPEED_MODE, page.speed_control, None,
              CmdId.CMD_PID_VEL_CTRL, lambda: codec.pack_single(50)),
@@ -1509,7 +1498,7 @@ class UITest(unittest.TestCase):
         mode_control = {
             eMotorState.MOTOR_OPENLOOP: lambda: page.openloop_kind.setCurrentIndex(1),
             eMotorState.MOTOR_CURRENT_MODE:
-                lambda: page.current_torque_kind.setCurrentIndex(1),
+                lambda: page.mode_combo.setCurrentIndex(2),
             eMotorState.MOTOR_SPEED_MODE: lambda: None,
             eMotorState.MOTOR_POSITION_MODE: lambda: None,
             eMotorState.MOTOR_MIT_MODE: lambda: None,
@@ -1551,7 +1540,6 @@ class UITest(unittest.TestCase):
                 send.assert_called_once_with(CmdId.CMD_CORE_NRST, b"")
         finally:
             page.openloop_kind.setCurrentIndex(0)
-            page.current_torque_kind.setCurrentIndex(0)
             page.set_mode(eMotorState.MOTOR_OPENLOOP)
 
     def test_status_bar_reset_buttons_emit_actions(self):
@@ -1619,20 +1607,22 @@ class UITest(unittest.TestCase):
 
         page.set_mode(eMotorState.MOTOR_CURRENT_MODE)
         self.assertEqual(page.mode_stack.currentIndex(), 1)
-        self.assertEqual(page.current_torque_kind.count(), 2)
-        self.assertEqual(page.current_torque_control.name, "电流")
-        self.assertEqual(page.current_torque_control.label.text(), "电流(A)")
-        page.current_torque_kind.setCurrentIndex(1)
-        self.assertEqual(page.current_torque_control.name, "力矩")
-        self.assertEqual(page.current_torque_control.label.text(), "力矩(N·m)")
+        self.assertFalse(hasattr(page, "current_torque_kind"))
+        self.assertEqual(page.current_control.name, "电流")
+        self.assertEqual(page.current_control.label.text(), "电流(A)")
+        page.mode_combo.setCurrentIndex(2)
+        self.assertEqual(page.mode_stack.currentIndex(), 2)
+        self.assertTrue(page.is_torque_mode())
+        self.assertEqual(page.torque_control.name, "力矩")
+        self.assertEqual(page.torque_control.label.text(), "力矩(N·m)")
 
         page.set_mode(eMotorState.MOTOR_SPEED_MODE)
-        self.assertEqual(page.mode_stack.currentIndex(), 2)
-        page.set_mode(eMotorState.MOTOR_POSITION_MODE)
         self.assertEqual(page.mode_stack.currentIndex(), 3)
+        page.set_mode(eMotorState.MOTOR_POSITION_MODE)
+        self.assertEqual(page.mode_stack.currentIndex(), 4)
 
         page.set_mode(eMotorState.MOTOR_MIT_MODE)
-        self.assertEqual(page.mode_stack.currentIndex(), 4)
+        self.assertEqual(page.mode_stack.currentIndex(), 5)
         self.assertFalse(hasattr(page, "mit_csv_path"))
         self.assertTrue(page.mit_position.isVisibleTo(page.mode_stack))
         self.assertTrue(page.enable_button.isEnabled())
@@ -1666,7 +1656,6 @@ class UITest(unittest.TestCase):
             page.action_requested.disconnect(record_action)
             page.set_device_enabled(True)
             page.openloop_kind.setCurrentIndex(0)
-            page.current_torque_kind.setCurrentIndex(0)
             page.set_mode(eMotorState.MOTOR_OPENLOOP)
 
     def test_parameter_defaults_from_preset(self):
@@ -1983,6 +1972,41 @@ class UITest(unittest.TestCase):
             self.assertLess(config.stack.mapTo(w, config.stack.rect().topRight()).x(),
                             config.action_panel.mapTo(w, config.action_panel.rect().topLeft()).x())
         w.resize(1440, 960)
+
+    def test_sensorless_toggle_and_mode_guard(self):
+        w = self.window
+        page = w.control_page
+        service = w.device_service
+        cfg = w.config_page
+        self.assertFalse(hasattr(page, "sensorless_toggle"))
+
+        # Pure sensorless blocks POSITION/MIT, while encoder+sensorless dual mode allows them
+        sent = []
+        with patch.object(service, "_send_payload", side_effect=lambda *a, **k: sent.append(a) or True):
+            cfg.set_protocol_parameter(Pidx.PARAM_SENSORLESS, 1)
+            cfg.set_protocol_parameter(Pidx.PARAM_ROTOR_ENC, eEncList.ENC_NONE)
+            page.set_mode(eMotorState.MOTOR_POSITION_MODE)
+            service._send_enable_control()
+            self.assertEqual(sent, [])
+            cfg.set_protocol_parameter(Pidx.PARAM_ROTOR_ENC, eEncList.ENC_MT6816)
+            service._send_enable_control()
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][0], CmdId.CMD_CTRL_CONFIG)
+            cfg.set_protocol_parameter(Pidx.PARAM_SENSORLESS, 0)
+
+        # Developer mode exposes all 7 sensorless observables, SPI tab removed, Sin/Cos renamed
+        from protocol import OBSDATA
+        for did in (
+            Didx.DATA_SL_THETA_HFI, Didx.DATA_SL_THETA_SMO, Didx.DATA_SL_OMEGA,
+            Didx.DATA_SL_ALPHA, Didx.DATA_SL_STAGE, Didx.DATA_SL_FAULT, Didx.DATA_SL_POL_DELTA,
+        ):
+            self.assertIn(did, OBSDATA)
+        from app.config_page import OBSERVER_PAGES
+        tab_names = [name for name, _ in OBSERVER_PAGES]
+        self.assertNotIn("SPI 编码器", tab_names)
+        self.assertIn("正交 Sin/Cos 信号", tab_names)
+        sl_fields = dict(OBSERVER_PAGES)["无感观测器"]
+        self.assertEqual(len(sl_fields), 6)
 
 
 if __name__ == "__main__":

@@ -252,11 +252,15 @@ bool motor_set_ripple(tMotorCtrl *m, const tRippleMap *map) {
     return idle;
 }
 
+static inline bool mc_enc_is_spi(uint8_t enc) {
+    return enc == ENC_MT6816 || enc == ENC_MT6835 || enc == ENC_AS5047;
+}
+
 // Serialized USB command handler. Build in foreground, publish only while idle.
 bool motor_ripple_request(tMotorCtrl *m, const uint8_t *data, unsigned len) {
     bool pair = len==41 && data[0]==11;
     if (!pair && (len != 21 || data[0] > 4)) return false;
-    if (pair && (m->param.rotor_enc!=ENC_SPI || m->param.fw_enable)) return false;
+    if (pair && (!mc_enc_is_spi(m->param.rotor_enc) || m->param.fw_enable)) return false;
     bool bands = data[0] == 4;
     bool load = pair || bands || data[0] == 1;
     if (!load) {
@@ -314,8 +318,7 @@ void motor_apply_idle_config(tMotorCtrl *m, const tParameter *p) {
     restore_ripple(m,p);
     // Gain/limit edits must not change the mechanical coordinate or PLL history.
     const tParameter *old = &m->param;
-    if (old->rotor_enc != p->rotor_enc || old->enc_chip != p->enc_chip ||
-        old->sensorless != p->sensorless) {
+    if (old->rotor_enc != p->rotor_enc || old->sensorless != p->sensorless) {
         sensor_init(&m->sensor, p, m->timing.dt);
     } else {
         m->sensor.current_alpha = p->cfalpha;
@@ -400,7 +403,7 @@ bool motor_sweep_start(tMotorCtrl *m, float kt, float current, int profile) {
 bool motor_map_block(tMotorCtrl *m, const uint8_t *data, unsigned len) {
     _Static_assert(RIPPLE_SIZE==512,"USB trial table size");
     if (m->anticog.enabled || !data || len!=34 || data[0]!=5 || m->mode!=MOTOR_IDLE || m->pwm.enabled ||
-        m->sweep.active || m->ripple_enabled || m->param.rotor_enc!=ENC_SPI) return false;
+        m->sweep.active || m->ripple_enabled || !mc_enc_is_spi(m->param.rotor_enc)) return false;
     unsigned block=data[1];
     if (!block) {
         m->sweep.map_hash=2166136261u;
@@ -439,7 +442,7 @@ bool motor_anticog_request(tMotorCtrl *m,const uint8_t *data,unsigned len) {
         return true;
     }
     if (m->anticog.enabled || m->ripple_enabled || m->param.fw_enable ||
-        m->param.rotor_enc!=ENC_SPI || m->param.ripple_enable) return false;
+        !mc_enc_is_spi(m->param.rotor_enc) || m->param.ripple_enable) return false;
     if (action==8) {
         if (len!=9 || m->anticog.count!=2 || m->sweep.map_blocks ||
             memcmp(data+1,m->anticog.hash,8)) return false;
@@ -492,7 +495,7 @@ bool motor_crawl_start(tMotorCtrl *m, float kt, float current, int speed, const 
     unsigned blocks=m->sweep.map_blocks;
     m->sweep.map_blocks=0;
     if (m->anticog.enabled || !slots || (len!=20 && len!=4) || !speed || speed < -5 || speed>5 || m->mode!=MOTOR_IDLE || m->pwm.enabled ||
-        m->sweep.active || m->ripple_enabled || m->param.rotor_enc!=ENC_SPI ||
+        m->sweep.active || m->ripple_enabled || !mc_enc_is_spi(m->param.rotor_enc) ||
         !(current>0 && current<=m->param.motor_rated_current && current<=m->param.motor_max_current))
         return false;
     if (len==4) {
@@ -622,15 +625,37 @@ void motor_tick(tMotorCtrl *m) {
     m->vbus = sample.vbus;
 
     bool active = mc_mode_is_active(mode);
+    bool sl_dual = m->param.sensorless == SENSORLESS_HFISMO && m->param.rotor_enc != ENC_NONE && !m->sl.cal_force;
+    bool sl_pure = m->param.sensorless == SENSORLESS_HFISMO && (m->param.rotor_enc == ENC_NONE || m->sl.cal_force);
     bool sl_active = active && !sample.startup_hold &&
         m->param.sensorless == SENSORLESS_HFISMO &&
-        (mode == MOTOR_SPEED_MODE || mode == MOTOR_CURRENT_MODE);
+        (sl_dual ? (mode >= MOTOR_CURRENT_MODE) : (mode == MOTOR_SPEED_MODE || mode == MOTOR_CURRENT_MODE));
+    bool sl_use_primary = sl_pure || m->sl.failover != 0u;
     bool sl_hold_zero = false;
     tAb sl_inj = {0.0f, 0.0f};
     if (sl_active) {
+        if (sl_dual && !m->sl.failover && m->param.rotor_enc != ENC_ABI && m->sl.stage == 0u) {
+            m->sl.stage = 3u;
+            m->sl.hfi_on = 1u;
+            m->sl.theta_hfi = m->sl.theta_blend = m->sensor.rotor.theta_e;
+            m->sl.omega_hfi = m->sl.omega_blend = m->sensor.rotor.vel_e;
+            m->sl.hfi_int = m->sensor.rotor.vel_e;
+            m->sl.obs_stage = 3.0f;
+        }
         float sl_th = 0.0f, sl_we = 0.0f;
         sl_inj = sl_pre(&m->sl, &m->param, m->vbus, &sl_hold_zero, &sl_th, &sl_we);
-        if (!sl_hold_zero) {
+        if (sl_dual && !m->sl.failover) {
+            /* Encoder is primary; hold zero only during ABI cold-start absolute seeding. */
+            if (m->param.rotor_enc == ENC_ABI && !m->sl.abi_seeded) {
+                if (!sl_hold_zero) {
+                    m->sensor.commutation_offset = sl_wrap_pi(sl_th - m->sensor.rotor.theta_e + m->sensor.commutation_offset);
+                    m->sensor.rotor.theta_e = sl_th;
+                    m->sl.abi_seeded = 1u;
+                }
+            } else {
+                sl_hold_zero = false;
+            }
+        } else if (sl_use_primary && !sl_hold_zero) {
             m->sensor.rotor.theta_e = sl_th;
             m->sensor.rotor.vel_e = sl_we;
             m->sensor.rotor.vel = sl_we / (float)m->param.motor_polepairs;
@@ -775,8 +800,24 @@ void motor_tick(tMotorCtrl *m) {
     if (sl_active) {
         float ia = sample.current[0];
         float ib = (sample.current[0] + 2.0f * sample.current[1]) * 0.577350269f;
-        if (sl_post(&m->sl, &m->param, ia, ib)) {
-            motor_stop(m);
+        if (sl_dual && !m->sl.failover && m->param.rotor_enc != ENC_ABI) {
+            uint8_t h = m->sl.q_head;
+            uint8_t next = (uint8_t)((h + 1u) & 15u);
+            if (next != m->sl.q_tail) {
+                m->sl.q[h].ia = ia;
+                m->sl.q[h].ib = ib;
+                m->sl.q[h].va = m->sl.last_vfund.alpha;
+                m->sl.q[h].vb = m->sl.last_vfund.beta;
+                m->sl.q[h].enc_th = m->sensor.rotor.theta_e;
+                m->sl.q_head = next;
+            }
+        } else {
+            if (sl_post(&m->sl, &m->param, ia, ib)) {
+                if (sl_use_primary)
+                    motor_stop(m);
+            }
+            if (m->sl.failover)
+                m->sl.obs_stage = 4.0f;
         }
     }
 }

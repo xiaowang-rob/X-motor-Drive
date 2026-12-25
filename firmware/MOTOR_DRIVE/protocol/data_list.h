@@ -70,6 +70,13 @@ typedef enum
     DATA_DUTY_U = 0x3E, /* U相输出占空比 */
     DATA_DUTY_V = 0x3F, /* V相输出占空比 */
     DATA_DUTY_W = 0x40, /* W相输出占空比 */
+    DATA_SL_THETA_HFI = 0x41, /* 无感 HFI 电角度 */
+    DATA_SL_THETA_SMO = 0x42, /* 无感 SMO 电角度 */
+    DATA_SL_OMEGA = 0x43, /* 无感估计速度 */
+    DATA_SL_ALPHA = 0x44, /* 无感融合权重 */
+    DATA_SL_STAGE = 0x45, /* 无感运行阶段 */
+    DATA_SL_FAULT = 0x46, /* 无感自诊断码 */
+    DATA_SL_POL_DELTA = 0x47, /* 无感极性响应差 */
 } eObsData;
 
 typedef enum
@@ -166,9 +173,16 @@ typedef struct
     float *duty_u;
     float *duty_v;
     float *duty_w;
+    float *sl_theta_hfi;
+    float *sl_theta_smo;
+    float *sl_omega;
+    float *sl_alpha;
+    float *sl_stage;
+    float *sl_fault;
+    float *sl_pol_delta;
 } tObsData;
 
-#define DATA_NUM 0x41
+#define DATA_NUM 0x48
 
 #define DATA_FIELDS(X) \
     X(DATA_CURRENT_U, current_u, FLD_F32) \
@@ -234,5 +248,12 @@ typedef struct
     X(DATA_SINCOS_ANGLE, sincos_angle, FLD_F32) \
     X(DATA_DUTY_U, duty_u, FLD_F32) \
     X(DATA_DUTY_V, duty_v, FLD_F32) \
-    X(DATA_DUTY_W, duty_w, FLD_F32)
+    X(DATA_DUTY_W, duty_w, FLD_F32) \
+    X(DATA_SL_THETA_HFI, sl_theta_hfi, FLD_F32) \
+    X(DATA_SL_THETA_SMO, sl_theta_smo, FLD_F32) \
+    X(DATA_SL_OMEGA, sl_omega, FLD_F32) \
+    X(DATA_SL_ALPHA, sl_alpha, FLD_F32) \
+    X(DATA_SL_STAGE, sl_stage, FLD_F32) \
+    X(DATA_SL_FAULT, sl_fault, FLD_F32) \
+    X(DATA_SL_POL_DELTA, sl_pol_delta, FLD_F32)
 #endif

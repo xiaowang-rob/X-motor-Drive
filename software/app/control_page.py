@@ -46,7 +46,8 @@ WAVE_CHANNEL_COUNT = CHANNEL_COUNT
 
 MODE_PAGE_MODES = (
     ("开环模式", eMotorState.MOTOR_OPENLOOP),
-    ("电流/力矩模式", eMotorState.MOTOR_CURRENT_MODE),
+    ("电流模式", eMotorState.MOTOR_CURRENT_MODE),
+    ("力矩模式", eMotorState.MOTOR_CURRENT_MODE),
     ("速度模式", eMotorState.MOTOR_SPEED_MODE),
     ("位置模式", eMotorState.MOTOR_POSITION_MODE),
     ("MIT", eMotorState.MOTOR_MIT_MODE),
@@ -346,7 +347,8 @@ class ControlPage(ContentPage):
         self.mode_stack.setFixedHeight(MODE_STACK_HEIGHT)
         builders = (
             self._build_openloop_page,
-            self._build_current_torque_page,
+            self._build_current_page,
+            self._build_torque_page,
             self._build_pid_speed_page,
             self._build_pid_position_page,
             self._build_mit_page,
@@ -435,24 +437,16 @@ class ControlPage(ContentPage):
         else:
             self.openloop_control.set_spec("开环速度", "rad/s", 200)
 
-    def _build_current_torque_page(self):
-        self.current_torque_kind = ComboBox()
-        self.current_torque_kind.setFixedHeight(32)
-        self.current_torque_kind.addItem("电流", userData=0)
-        self.current_torque_kind.addItem("力矩", userData=1)
-        self.current_torque_kind.setAccessibleName("控制量")
-        self.current_torque_control = self._make_target("电流", "A", 10)
-        self.current_control = self.current_torque_control
-        self.current_torque_kind.currentIndexChanged.connect(
-            self._on_current_torque_kind_changed
-        )
-        return self._mode_page(self.current_torque_kind, self.current_torque_control)
+    def _build_current_page(self):
+        self.current_control = self._make_target("电流", "A", 10)
+        return self._mode_page(None, self.current_control)
 
-    def _on_current_torque_kind_changed(self, index):
-        if index == 0:
-            self.current_torque_control.set_spec("电流", "A", 10)
-        else:
-            self.current_torque_control.set_spec("力矩", "N·m", 5)
+    def _build_torque_page(self):
+        self.torque_control = self._make_target("力矩", "N·m", 5)
+        return self._mode_page(None, self.torque_control)
+
+    def is_torque_mode(self):
+        return self.mode_combo.currentText() == "力矩模式"
 
     def _build_pid_speed_page(self):
         self.speed_control = self._make_target("速度", "rad/s", 100)

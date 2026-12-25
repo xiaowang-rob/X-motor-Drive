@@ -356,7 +356,9 @@ def unpack_encoder_feedback(payload):
     encoder, configured, fitted = payload[2:]
     detail = ""
     if failure is None:
-        if encoder == eEncList.ENC_SINCOS and fitted:
+        if encoder == eEncList.ENC_NONE:
+            detail = "无感 HFI+极性静止自检通过"
+        elif encoder == eEncList.ENC_SINCOS and fitted:
             if not configured or configured % fitted:
                 raise ValueError("换相倍率与配置极对数不兼容")
             detail = f"换相倍率 {fitted}，按配置 {configured} 极对换算为转子每圈 {configured // fitted} 个信号周期"
@@ -367,7 +369,9 @@ def unpack_encoder_feedback(payload):
         else:
             raise ValueError("编码器校准成功回包中的极对数不一致")
     elif payload[1] == eCalibrationResult.CAL_INVALID_DATA:
-        failure = "对齐电流未满足校准要求，请检查电流反馈、母线电压和电流环增益"
+        failure = ("无感 HFI 或极性裕度不足，请检查凸极比与电机参数"
+                   if encoder == eEncList.ENC_NONE else
+                   "对齐电流未满足校准要求，请检查电流反馈、母线电压和电流环增益")
     elif payload[1] == eCalibrationResult.CAL_NOT_READY:
         failure = "校准条件未满足，请检查编码器配置、采样零点和电流环增益"
     elif payload[1] == eCalibrationResult.CAL_ENCODER_POLE_PAIRS:

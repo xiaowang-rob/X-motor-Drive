@@ -87,9 +87,10 @@ class ProtocolTest(unittest.TestCase):
             reply = bytes([FbId.FB_FAILURE, reason, eEncList.ENC_SINCOS, 7, 0])
             self.assertIn(hint, decode(reply)["failure"])
         self.assertFalse(decode(ok)["detail"])
-        self.assertIn("匹配", decode(ok + bytes([eEncList.ENC_SPI, 3, 3]))["detail"])
+        self.assertIn("匹配", decode(ok + bytes([eEncList.ENC_MT6816, 3, 3]))["detail"])
+        self.assertIn("无感", decode(ok + bytes([eEncList.ENC_NONE, 14, 0]))["detail"])
         self.assertIn("当前配置 14，正反扫拟合为 3", decode(bad + bytes([eEncList.ENC_INT, 14, 3]))["failure"])
-        self.assertIn("未得到可信", decode(bad + bytes([eEncList.ENC_SPI, 14, 0]))["failure"])
+        self.assertIn("未得到可信", decode(bad + bytes([eEncList.ENC_MT6816, 14, 0]))["failure"])
         self.assertIn("无法独立核验", decode(ok + bytes([eEncList.ENC_SINCOS, 3, 0]))["detail"])
         self.assertIn("每圈 1 个", decode(ok + bytes([eEncList.ENC_SINCOS, 7, 7]))["detail"])
         self.assertIn("每圈 7 个", decode(ok + bytes([eEncList.ENC_SINCOS, 14, 2]))["detail"])
@@ -98,7 +99,7 @@ class ProtocolTest(unittest.TestCase):
             decode(ok + bytes([eEncList.ENC_SINCOS, 7, 2]))
         self.assertIn("无法推算", decode(bad + bytes([eEncList.ENC_SINCOS, 3, 0]))["failure"])
         with self.assertRaises(ValueError):
-            decode(ok + bytes([eEncList.ENC_SPI, 14, 3]))
+            decode(ok + bytes([eEncList.ENC_MT6816, 14, 3]))
 
     def test_fixed_payload_bytes(self):
         self.assertEqual(codec.pack_connect(True), b"\x01")

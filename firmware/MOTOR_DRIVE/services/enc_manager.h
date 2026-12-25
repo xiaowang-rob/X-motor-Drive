@@ -77,11 +77,14 @@ eTuneOneState em_sc_step(tScSweep *s, uint16_t a, uint16_t b, float id,
                          bool startup, bool healthy);
 eTuneOneState em_sc_finish(tScSweep *s, bool outputs_off);
 
+static inline bool em_enc_is_spi(uint8_t enc) {
+    return enc == ENC_MT6816 || enc == ENC_MT6835 || enc == ENC_AS5047;
+}
+
 typedef struct {
     tEncoder enc;
     bool enc_active; // 编码器激活
     eEncList active_type;
-    eSpiEncList active_spi_chip;
     tEncSample raw_sample; // 已发布的 SPI 原始角，供 PWM 节拍使用
     tEncCal_ctx calibration;
 
@@ -106,6 +109,13 @@ typedef struct {
         float raw_prev, position;
         uint32_t last_sample_us, last_command_us;
         unsigned tick_div;
+        /* Stationary HFI+polarity sensorless calibration (0:off 1:sl_only 2:enc_then_sl) */
+        uint8_t sl_mode;
+        bool sl_running, sl_ok, enc_done;
+        uint8_t sl_cand;
+        uint16_t sl_ticks;
+        float sl_saved_hfi_v, sl_saved_pol_v;
+        float sl_hfi_v, sl_pol_v, sl_thresh;
     } cal;
     float theta_r; // 转子角度
 } tEncManager;

@@ -696,9 +696,19 @@ static void motors_main_tick(void) {
         return;
     eMotorState requested = motor.mode == MOTOR_STARTING ? motor.pending_config.mode : motor.mode;
     if (requested >= MOTOR_CURRENT_MODE && (feedback_error = em_feedback_error(&enc_manager))) {
-        gd_trip(&gate_drv, FAULT_OBS_RUN);
-        feedback_error = NULL;
-        return;
+        bool can_failover = motor.param.sensorless == SENSORLESS_HFISMO &&
+            motor.param.rotor_enc != ENC_NONE &&
+            motor.sl.stage == 3u && motor.sl.fault_code == 0u &&
+            (requested == MOTOR_SPEED_MODE || requested == MOTOR_CURRENT_MODE);
+        if (can_failover) {
+            motor.sl.failover = 1u;
+            motor.sl.obs_stage = 4.0f;
+            feedback_error = NULL;
+        } else {
+            gd_trip(&gate_drv, FAULT_OBS_RUN);
+            feedback_error = NULL;
+            return;
+        }
     }
 #if XDR_PSIF_LIVE
     if (psif_busy()) {
@@ -756,6 +766,13 @@ const static tObsData obs_data = {
     .sin_norm = &sc_snapshot.sin_norm,
     .cos_norm = &sc_snapshot.cos_norm,
     .sincos_angle = &sc_snapshot.angle,
+    .sl_theta_hfi = &motor.sl.theta_hfi,
+    .sl_theta_smo = &motor.sl.theta_smo,
+    .sl_omega = &motor.sl.obs_omega_mech,
+    .sl_alpha = &motor.sl.blend_alpha,
+    .sl_stage = &motor.sl.obs_stage,
+    .sl_fault = &motor.sl.obs_fault,
+    .sl_pol_delta = &motor.sl.pol_delta,
     .zero_w1 = &gate_drv.sp.zero[0],
     .zero_v1 = &gate_drv.sp.zero[1],
     .zero_u2 = &gate_drv.sp.zero[2],
@@ -851,7 +868,7 @@ bool app_main_init(void) {
         return false;
 #ifndef XDR_SC_USB_SETUP
     if (!param.recovery_required &&
-        (param.value.rotor_enc == ENC_SPI || param.value.rotor_enc == ENC_INT))
+        (em_enc_is_spi(param.value.rotor_enc) || param.value.rotor_enc == ENC_INT))
         encoder_spi_start();
 #endif
     // Clamp old records to the immutable board limits before validating.
@@ -931,7 +948,7 @@ eApplyResult app_main_config(uint8_t port) {
         candidate.dclbw != old->dclbw || candidate.qclbw != old->qclbw;
     bool plant = candidate.motor_rs != old->motor_rs ||
         candidate.motor_ld != old->motor_ld || candidate.motor_lq != old->motor_lq;
-    bool coordinates = candidate.rotor_enc != old->rotor_enc || candidate.enc_chip != old->enc_chip ||
+    bool coordinates = candidate.rotor_enc != old->rotor_enc ||
         candidate.motor_polepairs != old->motor_polepairs || candidate.theta_offset != old->theta_offset ||
         candidate.positive_dir != old->positive_dir || candidate.sensorless != old->sensorless ||
         candidate.sincos_ratio != old->sincos_ratio;
@@ -1010,6 +1027,26 @@ void app_main_start(void) {
         }
         app_cmd_loop_task(&cmd_services);
         em_loop_task(&enc_manager);
+        while (motor.sl.q_tail != motor.sl.q_head) {
+            uint8_t t = motor.sl.q_tail;
+            float ia = motor.sl.q[t].ia, ib = motor.sl.q[t].ib;
+            float enc_th = motor.sl.q[t].enc_th;
+            motor.sl.last_vfund.alpha = motor.sl.q[t].va;
+            motor.sl.last_vfund.beta = motor.sl.q[t].vb;
+            motor.sl.q_tail = (uint8_t)((t + 1u) & 15u);
+            if (!sl_post(&motor.sl, &motor.param, ia, ib) &&
+                motor.sl.stage == 3u && motor.sl.fault_code == 0u && !motor.sl.failover) {
+                float xerr = fabsf(sl_wrap_pi(motor.sl.theta_blend - enc_th));
+                if (xerr > 0.7854f) {
+                    if (++motor.sl.xchk_bad >= 200u) {
+                        motor.sl.fault_code = 6u;
+                        motor.sl.obs_fault = 6.0f;
+                    }
+                } else {
+                    motor.sl.xchk_bad = 0u;
+                }
+            }
+        }
 #if XDR_AF_MONITOR
         af_monitor_poll();
 #endif

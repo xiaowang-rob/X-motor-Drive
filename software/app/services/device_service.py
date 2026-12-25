@@ -1,6 +1,7 @@
 """设备业务层：把 UI 信号接到串口、配置和命令 ID。"""
 
 from pathlib import Path
+import math
 import struct
 from time import monotonic
 
@@ -128,6 +129,8 @@ class DeviceService(QObject):
         self._read_timer.timeout.connect(lambda: self._cancel_reads("参数读取超时"))
         self._write_steps = []
         self._pending_params = set()
+        self._cal_done = set()
+        self._cal_queue = []
         self._write_timer = QTimer(self)
         self._write_timer.setSingleShot(True)
         self._write_timer.timeout.connect(lambda: self._abort_write("响应超时"))
@@ -275,6 +278,8 @@ class DeviceService(QObject):
         self._write_timer.stop()
         self._write_steps.clear()
         self._pending_params.clear()
+        self._cal_done.clear()
+        self._cal_queue.clear()
         self.config_page.set_write_busy(False)
         self._set_psif_running(False)
         self._connected = False
@@ -467,6 +472,7 @@ class DeviceService(QObject):
                 else:
                     failure = codec.unpack_calibration_feedback(payload)
                 if failure is not None:
+                    self._cal_queue.clear()
                     self._event(f"{name} 失败：{failure}")
                 elif cmd_id == CmdId.CMD_PID_TUNNING:
                     self._event("控制器校准完成，已应用到 RAM，正在回读增益和滤波系数")
@@ -482,6 +488,7 @@ class DeviceService(QObject):
                         self._read_parameter(Pidx.PARAM_MOTOR_J)
                         self._read_parameter(Pidx.PARAM_MOTOR_B)
                 elif cmd_id == CmdId.CMD_RL_TUNNING:
+                    self._cal_done.add("rl")
                     self._event("RL 校准完成，Rs、电感和电流环增益已应用，可核对后保存")
                     for parameter in (
                         Pidx.PARAM_MOTOR_RS, Pidx.PARAM_MOTOR_LD, Pidx.PARAM_MOTOR_LQ,
@@ -493,14 +500,21 @@ class DeviceService(QObject):
                     ):
                         self._read_parameter(parameter)
                 elif cmd_id == CmdId.CMD_OBS_TUNNING:
+                    self._cal_done.add("obs")
                     detail = report["detail"]
-                    self._event("编码器校准通过，" + (detail + "，" if detail else "") +
+                    self._event("观测器校准通过，" + (detail + "，" if detail else "") +
                                 "结果已应用到 RAM，请核对后保存")
                     if self._sc_calibration:
                         self._refresh_encoder = True
                         self._read_parameter(Pidx.PARAM_ROTOR_ENC)
                     self._read_parameter(Pidx.PARAM_THETA_OFFSET)
                     self._read_parameter(Pidx.PARAM_POSITIVE_DIR)
+                    for key in (
+                        Pidx.PARAM_HFI_SMO_THRESHOLD,
+                        Pidx.PARAM_SL_HFI_VOLT,
+                        Pidx.PARAM_SL_POL_VOLT,
+                    ):
+                        self._read_parameter(key)
                     for key in MAP_FIELDS:
                         self._read_parameter(key)
                 else:
@@ -764,6 +778,9 @@ class DeviceService(QObject):
         # Keep one request outstanding, including refreshes after calibration.
         self._read_timer.stop()
         if not self._reads:
+            if self._cal_queue and self._connected:
+                step, cur = self._cal_queue.pop(0)
+                QTimer.singleShot(150, lambda s=step, c=cur: self._run_cal_step(s, c))
             return
         meta = next(iter(self._reads.values()))
         if self._send_payload(CmdId.CMD_PARAM_READ, codec.pack_param_read(meta), f"读取参数 {meta.name}"):
@@ -1188,6 +1205,22 @@ class DeviceService(QObject):
         elif action == "calibrate":
             command = payload.get("command")
             if command in ("psif_start", "psif_status", "psif_stop"):
+                if command == "psif_stop":
+                    self._cal_queue.clear()
+                    self._psif_action(command)
+                    return
+                if command == "psif_start" and self._connected and self.serial.is_usb:
+                    missing = [s for s in ("rl", "obs") if s not in self._cal_done]
+                    if missing:
+                        cur = self._cal_card_current()
+                        if not (cur > 0.0):
+                            self._event("本次尚未完成前置校准（RL / 观测器），请先填写校准电流（A）")
+                            return
+                        self._cal_queue = [(s, cur) for s in missing[1:]] + [("psif", cur)]
+                        names = " → ".join({"rl": "RL", "obs": "观测器"}[s] for s in missing)
+                        self._event(f"自动按依赖推进校准：{names} → PSIF")
+                        self._run_cal_step(missing[0], cur)
+                        return
                 self._psif_action(command)
                 return
             try:
@@ -1203,6 +1236,17 @@ class DeviceService(QObject):
                 if command == CmdId.CMD_PID_TUNNING and payload.get("values", {}).get("scope") == 2:
                     self._start_sweep(payload["values"]["tune_current"])
                     return
+                if command == CmdId.CMD_OBS_TUNNING and self._connected and "rl" not in self._cal_done:
+                    cur = float((payload.get("values") or {}).get("tune_current", 0.0))
+                    if not (math.isfinite(cur) and cur > 0.0):
+                        self._event("本次尚未完成 RL 校准，请先填写校准电流（A）")
+                        return
+                    self._cal_queue = [("obs", cur)]
+                    self._event("本次尚未完成 RL 校准，自动先执行 RL → 观测器校准")
+                    self._run_cal_step("rl", cur)
+                    return
+                if command == CmdId.CMD_RL_TUNNING:
+                    self._cal_queue.clear()
                 precise = command == "rl_precision"
                 if precise:
                     if not self._connected or not self.serial.is_usb:
@@ -1231,6 +1275,31 @@ class DeviceService(QObject):
         else:
             self._psif_timer.stop()
         self.config_page.motor_calibration.set_psif_running(running)
+
+    def _cal_card_current(self):
+        editor = self.config_page.motor_calibration.inputs.get("tune_current")
+        if editor is None:
+            return 0.0
+        try:
+            cur = float(editor.text().strip())
+            return cur if math.isfinite(cur) and cur > 0.0 else 0.0
+        except (ValueError, TypeError, AttributeError):
+            return 0.0
+
+    def _run_cal_step(self, step, current):
+        if not self._connected:
+            self._cal_queue.clear()
+            return
+        if step == "rl":
+            data = codec.pack_calibration(CmdId.CMD_RL_TUNNING, {"tune_current": current})
+            self._send_payload(CmdId.CMD_RL_TUNNING, data, "自动前置校准 / RL校准")
+        elif step == "obs":
+            data = codec.pack_calibration(CmdId.CMD_OBS_TUNNING, {"tune_current": current})
+            if not self._fixed_scan:
+                data += struct.pack("<f", 1.0)
+            self._send_payload(CmdId.CMD_OBS_TUNNING, data, "自动接续校准 / 观测器校准")
+        elif step == "psif":
+            self._psif_action("psif_start")
 
     def _psif_action(self, action):
         if not self._connected or not self.serial.is_usb:
@@ -1284,6 +1353,7 @@ class DeviceService(QObject):
             if self._psif_trip_snapshot:
                 detail += f"，触发时电角速度 {speed:.1f} rad/s，Iq 指令 {request:.2f} A，反馈 {iq_fb:.2f} A"
         if state == 9:
+            self._cal_done.add("psif")
             detail = f"{psi * 1000:.4f} mWb（已应用到 RAM，核对后可保存）"
             self._read_parameter(Pidx.PARAM_MOTOR_PSIF)
             self._read_parameter(Pidx.PARAM_MOTOR_KE)
@@ -1327,6 +1397,7 @@ class DeviceService(QObject):
             self._wave_map = {}
             self._set_subscription()
         elif action == "disable":
+            self._cal_queue.clear()
             self._send_empty(CmdId.CMD_DISABLE, "释放电机")
         elif action == "enable":
             self._send_enable_control()
@@ -1364,7 +1435,7 @@ class DeviceService(QObject):
             )
         if mode == eMotorState.MOTOR_CURRENT_MODE:
             return codec.pack_ctrl_config(
-                mode, self.control_page.current_torque_kind.currentData()
+                mode, 1 if self.control_page.is_torque_mode() else 0
             )
         if mode == eMotorState.MOTOR_SPEED_MODE:
             return codec.pack_ctrl_config(mode, 0)
@@ -1381,6 +1452,19 @@ class DeviceService(QObject):
     def _send_enable_control(self):
         """使能：只发一次 CMD_CTRL_CONFIG 配置模式，不再补发目标值。"""
         mode = self.control_page.get_mode()
+        try:
+            pure_sensorless = (
+                int(self.config_page.get_parameter(Pidx.PARAM_SENSORLESS)) != 0
+                and int(self.config_page.get_parameter(Pidx.PARAM_ROTOR_ENC)) == eEncList.ENC_NONE
+            )
+        except (KeyError, ValueError, TypeError):
+            pure_sensorless = False
+        if pure_sensorless and mode in (
+            eMotorState.MOTOR_POSITION_MODE,
+            eMotorState.MOTOR_MIT_MODE,
+        ):
+            self._event("纯无感 HFI+SMO 模式仅支持速度模式或电流/力矩模式，请先切换控制模式")
+            return
         try:
             payload = self._ctrl_config_payload(mode)
         except (KeyError, ValueError, TypeError, OverflowError, struct.error) as error:

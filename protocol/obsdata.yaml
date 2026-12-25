@@ -251,3 +251,10 @@ fields:
   - { field: duty_u, name: "U相输出占空比", id_name: DATA_DUTY_U, unit: "%", val_type: FLD_F32, default: 0.0 }
   - { field: duty_v, name: "V相输出占空比", id_name: DATA_DUTY_V, unit: "%", val_type: FLD_F32, default: 0.0 }
   - { field: duty_w, name: "W相输出占空比", id_name: DATA_DUTY_W, unit: "%", val_type: FLD_F32, default: 0.0 }
+  - { field: sl_theta_hfi, name: "无感 HFI 电角度", id_name: DATA_SL_THETA_HFI, unit: "rad", val_type: FLD_F32, default: 0.0 }
+  - { field: sl_theta_smo, name: "无感 SMO 电角度", id_name: DATA_SL_THETA_SMO, unit: "rad", val_type: FLD_F32, default: 0.0 }
+  - { field: sl_omega, name: "无感估计速度", id_name: DATA_SL_OMEGA, unit: "rad/s", val_type: FLD_F32, default: 0.0 }
+  - { field: sl_alpha, name: "无感融合权重", id_name: DATA_SL_ALPHA, unit: "0~1", val_type: FLD_F32, default: 0.0 }
+  - { field: sl_stage, name: "无感运行阶段", id_name: DATA_SL_STAGE, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: sl_fault, name: "无感自诊断码", id_name: DATA_SL_FAULT, unit: "", val_type: FLD_F32, default: 0.0 }
+  - { field: sl_pol_delta, name: "无感极性响应差", id_name: DATA_SL_POL_DELTA, unit: "A", val_type: FLD_F32, default: 0.0 }

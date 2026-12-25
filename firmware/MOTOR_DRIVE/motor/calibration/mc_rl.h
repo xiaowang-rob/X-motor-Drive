@@ -44,6 +44,11 @@ typedef struct {
     xmc_cfg_t spectral_cfg;
     xmc_t spectral;
     tPrecisionRl precision;
+    bool hfi_probe, hfi_noenc;
+    uint16_t hfi_ticks, hfi_cnt;
+    float hfi_last_ia, hfi_last_ib;
+    float hfi_da, hfi_ba, hfi_ab, hfi_bb;
+    float hfi_aa_s, hfi_ba_s, hfi_ab_s, hfi_bb_s;
 } tMotorRl;
 
 typedef struct { float target, u, i, ripple, drift; } tRsPoint;

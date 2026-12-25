@@ -198,9 +198,11 @@ fields:
       items:
         - { id_name: ENC_NONE, id: 0, comment: 禁用 }
         - { id_name: ENC_INT, id: 1, comment: 内置编码器 }
-        - { id_name: ENC_SPI, id: 3, comment: SPI编码器 }
+        - { id_name: ENC_MT6816, id: 3, comment: MT6816 (SPI) }
         - { id_name: ENC_ABI, id: 4, comment: ABI编码器 }
-        - { id_name: ENC_SINCOS, id: 5, comment: SIN/COS编码器 }
+        - { id_name: ENC_SINCOS, id: 5, comment: 正交 Sin/Cos 信号 }
+        - { id_name: ENC_MT6835, id: 6, comment: MT6835 (SPI) }
+        - { id_name: ENC_AS5047, id: 7, comment: AS5047 (SPI) }
   - field: abs_pos_enc
     name: 绝对位置编码器
     id_name: PARAM_ABS_POS_ENC
@@ -214,9 +216,11 @@ fields:
       items:
         - { id_name: ENC_NONE, id: 0, comment: 禁用 }
         - { id_name: ENC_INT, id: 1, comment: 内置编码器 }
-        - { id_name: ENC_SPI, id: 3, comment: SPI编码器 }
+        - { id_name: ENC_MT6816, id: 3, comment: MT6816 (SPI) }
         - { id_name: ENC_ABI, id: 4, comment: ABI编码器 }
-        - { id_name: ENC_SINCOS, id: 5, comment: SIN/COS编码器 }
+        - { id_name: ENC_SINCOS, id: 5, comment: 正交 Sin/Cos 信号 }
+        - { id_name: ENC_MT6835, id: 6, comment: MT6835 (SPI) }
+        - { id_name: ENC_AS5047, id: 7, comment: AS5047 (SPI) }
   - field: theta_offset
     name: 角度偏移
     id_name: PARAM_THETA_OFFSET
@@ -232,12 +236,12 @@ fields:
     val_type: FLD_BOOL
     default: false
   - field: hfi_smo_threshold
-    name: HFI/SMO切换阈值
+    name: HFI/SMO切换下限
     id_name: PARAM_HFI_SMO_THRESHOLD
     id: 0x19
     unit: rad/s
     val_type: FLD_F32
-    default: 0.0
+    default: 20.0
   - field: abi_count
     name: ABI编码器线数
     id_name: PARAM_ABI_COUNT
@@ -302,26 +306,12 @@ fields:
       default: 1.2,
     }
   - field: sincos_fl
-    name: SINCOS滤波系数
+    name: 正交信号滤波系数
     id_name: PARAM_SINCOS_FL
     id: 0x29
     unit: 0~1
     val_type: FLD_F32
     default: 0.5
-  - field: enc_chip
-    name: 编码器芯片
-    id_name: PARAM_ENC_CHIP
-    id: 0x2A
-    unit: ""
-    val_type: FLD_U8
-    default: 0
-    options:
-      enum_name: eSpiEncList
-      comment: spi编码器芯片
-      items:
-        - { id_name: ENC_MT6816, comment: MT6816 }
-        - { id_name: ENC_MT6835, comment: MT6835 }
-        - { id_name: ENC_AS5047, comment: AS5047 }
   - {
       field: vlkp,
       name: 速度环Kp,
@@ -596,14 +586,14 @@ fields:
     val_type: FLD_F32
     default: 3.3
   - field: sincos_cross
-    name: SIN/COS正交校正系数
+    name: 正交校正系数
     id_name: PARAM_SINCOS_CROSS
     id: 0x4E
     unit: ""
     val_type: FLD_F32
     default: 2.0
   - field: sincos_ratio
-    name: SIN/COS换相倍率
+    name: 正交信号换相倍率
     id_name: PARAM_SINCOS_RATIO
     id: 0x4F
     unit: ""
@@ -630,3 +620,8 @@ fields:
   - { field: ripple_cos2, name: 补偿2余弦, id_name: PARAM_RIPPLE_COS2, id: 0x61, unit: "mA", val_type: FLD_I16, default: 0 }
   - { field: ripple_sin2, name: 补偿2正弦, id_name: PARAM_RIPPLE_SIN2, id: 0x62, unit: "mA", val_type: FLD_I16, default: 0 }
   - { field: ripple_enable, name: 低速波动补偿, id_name: PARAM_RIPPLE_ENABLE, id: 0x63, unit: "", val_type: FLD_BOOL, default: false }
+  - { field: sl_hfi_volt, name: HFI注入电压, id_name: PARAM_SL_HFI_VOLT, id: 0x64, unit: "V", val_type: FLD_F32, default: 0.8 }
+  - { field: sl_pol_volt, name: 极性脉冲电压, id_name: PARAM_SL_POL_VOLT, id: 0x65, unit: "V", val_type: FLD_F32, default: 1.1 }
+  - { field: sl_blend_ratio, name: 过渡带上限倍率, id_name: PARAM_SL_BLEND_RATIO, id: 0x66, unit: "", val_type: FLD_F32, default: 1.75 }
+  - { field: sl_hfi_bw, name: HFI跟踪增益倍率, id_name: PARAM_SL_HFI_BW, id: 0x67, unit: "", val_type: FLD_F32, default: 1.0 }
+  - { field: sl_smo_gain, name: SMO滑模增益倍率, id_name: PARAM_SL_SMO_GAIN, id: 0x68, unit: "", val_type: FLD_F32, default: 1.0 }

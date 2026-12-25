@@ -13,10 +13,15 @@ typedef struct {
     float theta_blend, omega_blend;
     float blend_alpha;
     float pol_delta;
-    uint8_t stage;       /* 0:idle 1:hfi_lock 2:polarity 3:run */
+    float obs_omega_mech, obs_stage, obs_fault;
+    uint8_t stage;       /* 0:idle 1:hfi_lock 2:polarity 3:run 4:failover */
     uint8_t hfi_on;
     uint8_t smo_ok;
-    uint8_t fault_code;  /* 0:ok 1:weak_hfi 2:weak_pol 3:hfi_lost 4:overlap_div 5:smo_lost */
+    uint8_t fault_code;  /* 0:ok 1:weak_hfi 2:weak_pol 3:hfi_lost 4:overlap_div 5:smo_lost 6:enc_xchk */
+    uint8_t failover;
+    uint8_t abi_seeded;
+    uint8_t cal_force;
+    uint16_t xchk_bad;
     uint32_t tick;
     float last_ia, last_ib;
     float da_p, ba_p, ab_p, bb_p;
@@ -24,12 +29,15 @@ typedef struct {
     float hfi_int;
     uint16_t hfi_good, hfi_bad, div_bad;
     uint16_t pol_idx;
-    float pol_pos_sum, pol_neg_sum, pol_axis;
+    float pol_pos_sum, pol_neg_sum, pol_axis, pol_sin, pol_cos;
     tAb last_vfund;
     tAb smo_i, smo_v, smo_err, smo_emf;
     float smo_phase, smo_speed;
     uint16_t smo_good, smo_bad;
     bool smo_primed;
+    /* Lock-free 16-entry ring for dual-mode shadow post-processing in main loop. */
+    volatile uint8_t q_head, q_tail;
+    struct { float ia, ib, va, vb, enc_th; } q[16];
 } tSensorless;
 
 static inline float sl_wrap_pi(float a) {
@@ -49,11 +57,15 @@ static inline void sl_reset(tSensorless *s) {
 }
 
 static inline float sl_hfi_amp(const tParameter *p, float vbus) {
-    float cap = fminf(1.00f, 0.08f * vbus);
-    float target = 0.80f;
-    if (p->motor_rated_current < 3.0f)
-        target *= p->motor_rated_current / 3.0f;
-    return fminf(fmaxf(target, 0.25f), cap);
+    float cap = fminf(1.20f, 0.09f * vbus);
+    float target = (p->sl_hfi_volt > 0.05f && isfinite(p->sl_hfi_volt)) ? p->sl_hfi_volt : 0.80f;
+    return fminf(fmaxf(target, 0.20f), cap);
+}
+
+static inline float sl_pol_amp(const tParameter *p, float vbus) {
+    float cap = fminf(1.80f, 0.12f * vbus);
+    float target = (p->sl_pol_volt > 0.05f && isfinite(p->sl_pol_volt)) ? p->sl_pol_volt : 1.10f;
+    return fminf(fmaxf(target, 0.30f), cap);
 }
 
 /* Pre-PWM (<0.2 us): supply HFI/polarity injection and previous tick's sensorless angle. */
@@ -63,13 +75,11 @@ static inline tAb sl_pre(const tSensorless *s, const tParameter *p, float vbus,
     tAb inj = {0.0f, 0.0f};
     float hfi_v = sl_hfi_amp(p, vbus);
     if (s->stage == 2u) {
-        float pol_v = fminf(1.10f, 0.10f * vbus);
+        float pol_v = sl_pol_amp(p, vbus);
         static const int8_t pat[16] = {1,0,0,0, -1,0,0,0, -1,0,0,0, 1,0,0,0};
         float u = pol_v * (float)pat[s->pol_idx & 15u];
-        float sn = 0.0f, cs = 1.0f;
-        MATH_SIN_COS(s->pol_axis, &sn, &cs);
-        inj.alpha = u * cs;
-        inj.beta = u * sn;
+        inj.alpha = u * s->pol_cos;
+        inj.beta = u * s->pol_sin;
         return inj;
     }
     if (s->stage == 0u || s->hfi_on) {

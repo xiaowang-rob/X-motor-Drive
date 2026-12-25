@@ -149,7 +149,10 @@ class CalibrationCard(PlainCard):
                     raise ValueError(
                         f"{editor.accessibleName()}超出 float32 有限数范围"
                     )
-                if value <= 0:
+                if command == CmdId.CMD_OBS_TUNNING:
+                    if value < 0:
+                        raise ValueError(f"{editor.accessibleName()}不能为负数")
+                elif value <= 0:
                     raise ValueError(f"{editor.accessibleName()}必须大于 0")
                 values[key] = value
         except (TypeError, ValueError) as error:

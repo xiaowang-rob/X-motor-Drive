@@ -18,7 +18,7 @@ void sensor_init(tMcSensor *s, const tParameter *p, float dt) {
     s->dt = dt;
     s->current_alpha = p->cfalpha;
     s->cos = 1.0f;
-    s->encoder_enabled = p->rotor_enc != ENC_NONE && p->sensorless == SENSORLESS_NONE;
+    s->encoder_enabled = p->rotor_enc != ENC_NONE;
     s->polepairs = p->motor_polepairs;
     sensor_apply_encoder(s, p, false);
 }

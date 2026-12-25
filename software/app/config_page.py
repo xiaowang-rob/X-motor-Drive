@@ -75,14 +75,24 @@ OBSERVER_PAGES = (
             Pidx.PARAM_POSITIVE_DIR,
         ),
     ),
-    ("无感观测器", (Pidx.PARAM_HFI_SMO_THRESHOLD,)),
+    (
+        "无感观测器",
+        (
+            Pidx.PARAM_HFI_SMO_THRESHOLD,
+            Pidx.PARAM_SL_BLEND_RATIO,
+            Pidx.PARAM_SL_HFI_VOLT,
+            Pidx.PARAM_SL_POL_VOLT,
+            Pidx.PARAM_SL_HFI_BW,
+            Pidx.PARAM_SL_SMO_GAIN,
+        ),
+    ),
     ("ABI 编码器", 
      (Pidx.PARAM_ABI_COUNT,
                  Pidx.PARAM_ABI_FILTER,
                  Pidx.PARAM_ABI_INDEX,)
     ),
     (
-        "SIN/COS 编码器",
+        "正交 Sin/Cos 信号",
         (
             Pidx.PARAM_SIN_AMP,
             Pidx.PARAM_COS_AMP,
@@ -93,7 +103,6 @@ OBSERVER_PAGES = (
             Pidx.PARAM_SINCOS_FL,
         ),
     ),
-    ("SPI 编码器", (Pidx.PARAM_ENC_CHIP,)),
 )
 
 CONTROLLER_PAGES = (
@@ -161,14 +170,13 @@ CALIBRATIONS = {
     "motor": CalibrationSpec(
         scope="电机校准",
         with_inputs=True,
-        actions=(
-            (CmdId.CMD_RL_TUNNING, "RL校准"),
-            ("rl_precision", "精确RL校准"),
-        ),
+        actions=((CmdId.CMD_RL_TUNNING, "RL校准"),),
         help_text=(
             "-------RL 校准-------\n"
-            "测量 Rs 和 L0，两项均合格后应用电机参数和电流环增益。\n20 kHz、3～5 A 且预估激励电压足够时采用阶梯测阻，其余情况采用频域测阻。\n校准电流限制激励输出，不能超过电机额定电流。过流保护按电机最大电流与驱动器上限中的较小值执行。\n"
-            "基础 RL 测量时请先固定转子。完成后核对读回的参数，再保存到设备。"
+            "无需编码器：依次沿 U/V/W 三相平滑对准并做直流阶梯测阻（输出 Rs 与三相电阻 Ru/Rv/Rw 及不平衡度判定，>10% 拒绝应用），"
+            "再测等效电感 L0 并附加 8 ms 静止高频凸极探测分离 Ld/Lq，合格后自动更新电机参数与电流环增益。\n"
+            "校准电流不能超过电机额定电流。测量完成后固件记录本次 RL 已校准，后续点击观测器或 PSIF 校准不会重复触发 RL。\n"
+            "完成后核对读回的参数，再保存到设备。"
         ),
     ),
     "observer": CalibrationSpec(
@@ -176,11 +184,11 @@ CALIBRATIONS = {
         with_inputs=True,
         actions=((CmdId.CMD_OBS_TUNNING, "观测器校准"),),
         help_text=(
-            "请确保空载且转轴可自由旋转。SPI 校准正反各转约一圈。\n"
-            "SIN/COS 校准先开环旋转拟合波形，再正反扫描方向和零偏。请先核对转子极对数。\n"
-            "固件 0.3.27 起使用已配置的 d/q 轴电流环，请先完成 RL 校准或配置电流环增益。\n校准电流（A）为 d 轴励磁目标，不能超过额定电流。过流保护与正常运行一致。\n"
-            "0.3.9 起由固件以 10 rad/s 电角速度扫描，只需填写校准电流。\n"
-            "其他观测器暂不支持校准。"
+            "校准行为由「通用」中启用的观测器自动决定：\n"
+            "• 仅开启无感观测：静止自动扫描 HFI 注入电压与极性脉冲裕度（不转动电机），回填推荐无感参数。\n"
+            "• 仅开启编码器：SPI 编码器正反各转约一圈；正交 Sin/Cos 信号（适用于任意输出两路正交正弦/余弦模拟信号的传感器，如磁编、旋变解调、光栅等）先开环拟合波形再正反扫描方向和零偏。\n"
+            "• 编码器与无感同时开启：依次完成编码器校准与静止无感自检，结果均应用到 RAM。\n"
+            "使用编码器校准前请确保空载可自由旋转、已核对极对数并完成 RL/电流环配置；由固件以 10 rad/s 电角速度扫描，校准电流（A）为 d 轴励磁目标，不能超过额定电流。"
         ),
     ),
 }
@@ -434,18 +442,13 @@ class ConfigPage(ContentPage):
         motor, observer = CALIBRATIONS["motor"], CALIBRATIONS["observer"]
         self.motor_calibration = CalibrationCard(CalibrationSpec(
             scope="校准", with_inputs=True,
-            actions=(motor.actions[0], *observer.actions, motor.actions[1],
+            actions=(motor.actions[0], *observer.actions,
                      ("psif_start", "PSIF校准"), ("controller", "控制器校准")),
             help_text=motor.help_text + "\n\n观测器校准\n" + observer.help_text +
-                      "\n\n精确RL校准（USB）\n先完成基础 RL 和观测器校准。固定电机外壳，保持转子空载、可自由转动，轴端留空。"
-                      "校准电流为激励上限，不能超过电机额定电流与驱动限值。要求 20 kHz 和有效的编码器反馈。"
-                      "转子将自动定位到三个方向，稳定后测阻，再分别沿 d、q 轴双频测量电感。轴向不可信时保留等效电感 L0。"
-                      "不平衡度为三相极差除以均值。≤3% 正常，超过 3% 至 10% 建议补偿，超过 10% 拒绝应用并检查接线、绕组和驱动。"
-                      "电机参数页可独立开关补偿，写入后生效。基础 RL 会清空三相数据，保留开关选择。"
-                      "未接编码器时跳过精确 RL。核对 RAM 参数后手动保存。\n\n" + "\n\nPSIF 磁链校准（USB）\n" +
-                      "0.3.8 起支持已标定的 SIN/COS 和 SPI 编码器。请核对转子极对数，先完成编码器及 RL 校准。"
-                      "无需填写转速。0.3.17 起按转子速度和极对数换算四档电角速度，反复振荡时自动降低本次校准的速度 PI 增益。前三档拟合通过后提前结束。"
-                      "请固定外壳，保持转子空载、轴端净空，期间保持 USB 连接。"
+                      "\n\n自动依赖推进：上位机会记录本次连接已完成的校准（RL / 观测器 / PSIF），固件各校准命令保持独立。"
+                      "直接点击观测器校准时，若本次尚未校准 RL 会自动先完成 RL 再接续观测器；直接点击 PSIF 校准时，若 RL 或观测器尚未校准会按依赖依次自动推进，已完成项不会重复执行。\n\n"
+                      "PSIF 磁链校准（USB）\n"
+                      "0.3.8 起支持已标定的正交 Sin/Cos 信号和 SPI 编码器。请核对转子极对数，保持转子空载、轴端净空，期间保持 USB 连接。"
                       "固件 0.3.2 起，成功后同时更新 RAM 中的磁链和转矩常数 Kt（覆盖原值）。核对后手动保存。",
         ))
         self.psif_speed = CaptionLabel()

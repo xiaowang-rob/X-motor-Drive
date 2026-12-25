@@ -3,7 +3,7 @@
   "project_id": "x-motor-drive",
   "standard": "Xshared V1.0",
   "updated": "2026-12-25",
-  "stage": "V18.1",
+  "stage": "V18.4",
   "hardware": {
     "board": "XDr-S",
     "mcu": "STM32G474CBT6",
@@ -15,16 +15,16 @@
     "preset": "Production",
     "toolchain": "arm-none-eabi-gcc 14.3.1 (STM32CubeCLT 1.23.0)",
     "elf": "firmware/build/Production/XDr-S.elf",
-    "elf_sha256": "4FC7B19BC6CC34CAC6F38F39F00FA94091F46683EC740F3EDED769802D352AC8",
-    "bin_sha256": "AE1BA2FA03FE5ED86983FAECD19C7169D9256A88F56ADD9591984A1205F0440E",
-    "flash_used_bytes": 107676,
-    "ram_used_bytes": 53600
+    "elf_sha256": "DFB150D5171A710EC8D741543AE75C433A2082173A0CF941FD32D7D91C020372",
+    "bin_sha256": "F184C7408E554D8B8EDB6C10A809320FCF6489DE24C66C214C82341253101D6D",
+    "flash_used_bytes": 112224,
+    "ram_used_bytes": 54120
   },
   "software": {
     "dir": "software",
     "entry": "software/start.py",
     "headless_cli": "software/debug_cli.py",
-    "unit_tests_passed": 171
+    "unit_tests_passed": 172
   },
   "protocol": {
     "dir": "protocol",

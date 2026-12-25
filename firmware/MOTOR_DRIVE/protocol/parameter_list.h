@@ -30,7 +30,7 @@ typedef enum
     PARAM_ABS_POS_ENC = 0x16, /* 绝对位置编码器 */
     PARAM_THETA_OFFSET = 0x17, /* 角度偏移 */
     PARAM_POSITIVE_DIR = 0x18, /* 方向反转 */
-    PARAM_HFI_SMO_THRESHOLD = 0x19, /* HFI/SMO切换阈值 */
+    PARAM_HFI_SMO_THRESHOLD = 0x19, /* HFI/SMO切换下限 */
     PARAM_ABI_COUNT = 0x22, /* ABI编码器线数 */
     PARAM_ABI_FILTER = 0x23, /* 滤波系数 */
     PARAM_ABI_INDEX = 0x24, /* abi编码器有无 I输入 */
@@ -38,8 +38,7 @@ typedef enum
     PARAM_COS_AMP = 0x26, /* COS幅值 */
     PARAM_SIN_OFFSET = 0x27, /* SIN偏移 */
     PARAM_COS_OFFSET = 0x28, /* COS偏移 */
-    PARAM_SINCOS_FL = 0x29, /* SINCOS滤波系数 */
-    PARAM_ENC_CHIP = 0x2A, /* 编码器芯片 */
+    PARAM_SINCOS_FL = 0x29, /* 正交信号滤波系数 */
     PARAM_VLKP = 0x2B, /* 速度环Kp */
     PARAM_VLKI = 0x2C, /* 速度环Ki */
     PARAM_VELOCITY_LIMIT = 0x2D, /* 速度限制 */
@@ -71,8 +70,8 @@ typedef enum
     PARAM_CURRENT_FEEDFORWARD = 0x4C, /* 电流环前馈 */
     PARAM_FW_ENABLE = 0x50, /* 启用弱磁 */
     PARAM_MOTOR_MAX_CURRENT = 0x4D, /* 电机最大电流 */
-    PARAM_SINCOS_CROSS = 0x4E, /* SIN/COS正交校正系数 */
-    PARAM_SINCOS_RATIO = 0x4F, /* SIN/COS换相倍率 */
+    PARAM_SINCOS_CROSS = 0x4E, /* 正交校正系数 */
+    PARAM_SINCOS_RATIO = 0x4F, /* 正交信号换相倍率 */
     PARAM_MOTOR_RU = 0x51, /* U相等效电阻(Ru) */
     PARAM_MOTOR_RV = 0x52, /* V相等效电阻(Rv) */
     PARAM_MOTOR_RW = 0x53, /* W相等效电阻(Rw) */
@@ -92,6 +91,11 @@ typedef enum
     PARAM_RIPPLE_COS2 = 0x61, /* 补偿2余弦 */
     PARAM_RIPPLE_SIN2 = 0x62, /* 补偿2正弦 */
     PARAM_RIPPLE_ENABLE = 0x63, /* 低速波动补偿 */
+    PARAM_SL_HFI_VOLT = 0x64, /* HFI注入电压 */
+    PARAM_SL_POL_VOLT = 0x65, /* 极性脉冲电压 */
+    PARAM_SL_BLEND_RATIO = 0x66, /* 过渡带上限倍率 */
+    PARAM_SL_HFI_BW = 0x67, /* HFI跟踪增益倍率 */
+    PARAM_SL_SMO_GAIN = 0x68, /* SMO滑模增益倍率 */
     PARAM_ALL = 0xFF, /* 全部参数；写入时仅发送此 ID 表示应用全部已写入参数，重置时表示全部重置，不携带 value */
 } eParameter;
 
@@ -111,9 +115,11 @@ typedef enum
 {
     ENC_NONE = 0, /* 禁用 */
     ENC_INT = 1, /* 内置编码器 */
-    ENC_SPI = 3, /* SPI编码器 */
+    ENC_MT6816 = 3, /* MT6816 (SPI) */
     ENC_ABI = 4, /* ABI编码器 */
-    ENC_SINCOS = 5, /* SIN/COS编码器 */
+    ENC_SINCOS = 5, /* 正交 Sin/Cos 信号 */
+    ENC_MT6835 = 6, /* MT6835 (SPI) */
+    ENC_AS5047 = 7, /* AS5047 (SPI) */
 } eEncList;
 
 typedef enum
@@ -121,13 +127,6 @@ typedef enum
     ABI_INDEX_OFF = 0, /* 无 */
     ABI_INDEX_ON = 1, /* 有 */
 } eAbiIndex;
-
-typedef enum
-{
-    ENC_MT6816 = 0, /* MT6816 */
-    ENC_MT6835 = 1, /* MT6835 */
-    ENC_AS5047 = 2, /* AS5047 */
-} eSpiEncList;
 
 typedef enum
 {
@@ -198,7 +197,6 @@ typedef struct
     float sin_offset;
     float cos_offset;
     float sincos_fl;
-    uint8_t enc_chip;
     float vlkp;
     float vlki;
     float velocity_limit;
@@ -251,9 +249,14 @@ typedef struct
     int16_t ripple_cos2;
     int16_t ripple_sin2;
     bool ripple_enable;
+    float sl_hfi_volt;
+    float sl_pol_volt;
+    float sl_blend_ratio;
+    float sl_hfi_bw;
+    float sl_smo_gain;
 } tParameter;
 
-#define PARAM_NUM 0x64
+#define PARAM_NUM 0x69
 
 #define PARAM_FIELDS(X) \
     X(PARAM_MOTOR_TYPE, motor_type, FLD_U8, 0u) \
@@ -280,7 +283,7 @@ typedef struct
     X(PARAM_ABS_POS_ENC, abs_pos_enc, FLD_U8, 0u) \
     X(PARAM_THETA_OFFSET, theta_offset, FLD_F32, 0.0f) \
     X(PARAM_POSITIVE_DIR, positive_dir, FLD_BOOL, false) \
-    X(PARAM_HFI_SMO_THRESHOLD, hfi_smo_threshold, FLD_F32, 0.0f) \
+    X(PARAM_HFI_SMO_THRESHOLD, hfi_smo_threshold, FLD_F32, 20.0f) \
     X(PARAM_ABI_COUNT, abi_count, FLD_U16, 8192u) \
     X(PARAM_ABI_FILTER, abi_filter, FLD_F32, 0.5f) \
     X(PARAM_ABI_INDEX, abi_index, FLD_U8, 0u) \
@@ -289,7 +292,6 @@ typedef struct
     X(PARAM_SIN_OFFSET, sin_offset, FLD_F32, 1.2f) \
     X(PARAM_COS_OFFSET, cos_offset, FLD_F32, 1.2f) \
     X(PARAM_SINCOS_FL, sincos_fl, FLD_F32, 0.5f) \
-    X(PARAM_ENC_CHIP, enc_chip, FLD_U8, 0u) \
     X(PARAM_VLKP, vlkp, FLD_F32, 0.0f) \
     X(PARAM_VLKI, vlki, FLD_F32, 0.0f) \
     X(PARAM_VELOCITY_LIMIT, velocity_limit, FLD_F32, 500.0f) \
@@ -341,5 +343,10 @@ typedef struct
     X(PARAM_RIPPLE_ORDER2, ripple_order2, FLD_U8, 0u) \
     X(PARAM_RIPPLE_COS2, ripple_cos2, FLD_I16, 0) \
     X(PARAM_RIPPLE_SIN2, ripple_sin2, FLD_I16, 0) \
-    X(PARAM_RIPPLE_ENABLE, ripple_enable, FLD_BOOL, false)
+    X(PARAM_RIPPLE_ENABLE, ripple_enable, FLD_BOOL, false) \
+    X(PARAM_SL_HFI_VOLT, sl_hfi_volt, FLD_F32, 0.8f) \
+    X(PARAM_SL_POL_VOLT, sl_pol_volt, FLD_F32, 1.1f) \
+    X(PARAM_SL_BLEND_RATIO, sl_blend_ratio, FLD_F32, 1.75f) \
+    X(PARAM_SL_HFI_BW, sl_hfi_bw, FLD_F32, 1.0f) \
+    X(PARAM_SL_SMO_GAIN, sl_smo_gain, FLD_F32, 1.0f)
 #endif

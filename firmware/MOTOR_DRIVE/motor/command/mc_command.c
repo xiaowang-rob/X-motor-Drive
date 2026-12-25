@@ -22,7 +22,8 @@ bool cmd_config_valid(const tCmdCfg *cmd, const tParameter *p) {
     if (!(p->dclkp > 0 || p->dclki > 0 || p->qclkp > 0 || p->qclki > 0))
         return false;
     if (p->sensorless == SENSORLESS_HFISMO) {
-        if (cmd->mode != MOTOR_SPEED_MODE && cmd->mode != MOTOR_CURRENT_MODE)
+        if (p->rotor_enc == ENC_NONE &&
+            cmd->mode != MOTOR_SPEED_MODE && cmd->mode != MOTOR_CURRENT_MODE)
             return false;
         if (!(p->motor_rs > 0.0f && p->motor_ld > 0.0f && p->motor_lq > 0.0f && p->motor_psif > 0.0f))
             return false;

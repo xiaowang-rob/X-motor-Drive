@@ -38,7 +38,7 @@ class Pidx:
     PARAM_ABS_POS_ENC = 22  # 绝对位置编码器
     PARAM_THETA_OFFSET = 23  # 角度偏移
     PARAM_POSITIVE_DIR = 24  # 方向反转
-    PARAM_HFI_SMO_THRESHOLD = 25  # HFI/SMO切换阈值
+    PARAM_HFI_SMO_THRESHOLD = 25  # HFI/SMO切换下限
     PARAM_ABI_COUNT = 34  # ABI编码器线数
     PARAM_ABI_FILTER = 35  # 滤波系数
     PARAM_ABI_INDEX = 36  # abi编码器有无 I输入
@@ -46,8 +46,7 @@ class Pidx:
     PARAM_COS_AMP = 38  # COS幅值
     PARAM_SIN_OFFSET = 39  # SIN偏移
     PARAM_COS_OFFSET = 40  # COS偏移
-    PARAM_SINCOS_FL = 41  # SINCOS滤波系数
-    PARAM_ENC_CHIP = 42  # 编码器芯片
+    PARAM_SINCOS_FL = 41  # 正交信号滤波系数
     PARAM_VLKP = 43  # 速度环Kp
     PARAM_VLKI = 44  # 速度环Ki
     PARAM_VELOCITY_LIMIT = 45  # 速度限制
@@ -79,8 +78,8 @@ class Pidx:
     PARAM_CURRENT_FEEDFORWARD = 76  # 电流环前馈
     PARAM_FW_ENABLE = 80  # 启用弱磁
     PARAM_MOTOR_MAX_CURRENT = 77  # 电机最大电流
-    PARAM_SINCOS_CROSS = 78  # SIN/COS正交校正系数
-    PARAM_SINCOS_RATIO = 79  # SIN/COS换相倍率
+    PARAM_SINCOS_CROSS = 78  # 正交校正系数
+    PARAM_SINCOS_RATIO = 79  # 正交信号换相倍率
     PARAM_MOTOR_RU = 81  # U相等效电阻(Ru)
     PARAM_MOTOR_RV = 82  # V相等效电阻(Rv)
     PARAM_MOTOR_RW = 83  # W相等效电阻(Rw)
@@ -100,9 +99,14 @@ class Pidx:
     PARAM_RIPPLE_COS2 = 97  # 补偿2余弦
     PARAM_RIPPLE_SIN2 = 98  # 补偿2正弦
     PARAM_RIPPLE_ENABLE = 99  # 低速波动补偿
+    PARAM_SL_HFI_VOLT = 100  # HFI注入电压
+    PARAM_SL_POL_VOLT = 101  # 极性脉冲电压
+    PARAM_SL_BLEND_RATIO = 102  # 过渡带上限倍率
+    PARAM_SL_HFI_BW = 103  # HFI跟踪增益倍率
+    PARAM_SL_SMO_GAIN = 104  # SMO滑模增益倍率
     PARAM_ALL = 255  # 全部参数；写入时仅发送此 ID 表示应用全部已写入参数，重置时表示全部重置，不携带 value
-    NUM_OF_PARAM = 100  # PARAM总数
-PARAM_NUM = 100
+    NUM_OF_PARAM = 105  # PARAM总数
+PARAM_NUM = 105
 
 class Didx:
     DATA_CURRENT_U = 1  # U相电流
@@ -169,8 +173,15 @@ class Didx:
     DATA_DUTY_U = 62  # U相输出占空比
     DATA_DUTY_V = 63  # V相输出占空比
     DATA_DUTY_W = 64  # W相输出占空比
-    NUM_OF_DATA = 65  # DATA总数
-DATA_NUM = 65
+    DATA_SL_THETA_HFI = 65  # 无感 HFI 电角度
+    DATA_SL_THETA_SMO = 66  # 无感 SMO 电角度
+    DATA_SL_OMEGA = 67  # 无感估计速度
+    DATA_SL_ALPHA = 68  # 无感融合权重
+    DATA_SL_STAGE = 69  # 无感运行阶段
+    DATA_SL_FAULT = 70  # 无感自诊断码
+    DATA_SL_POL_DELTA = 71  # 无感极性响应差
+    NUM_OF_DATA = 72  # DATA总数
+DATA_NUM = 72
 
 class CmdId:
     CMD_CONNECT = 240  # 设置连接状态并返回应用版本和支持的硬件版本范围
@@ -260,9 +271,11 @@ SensorlessList = eSensorlessList
 class eEncList:
     ENC_NONE = 0  # 禁用
     ENC_INT = 1  # 内置编码器
-    ENC_SPI = 3  # SPI编码器
+    ENC_MT6816 = 3  # MT6816 (SPI)
     ENC_ABI = 4  # ABI编码器
-    ENC_SINCOS = 5  # SIN/COS编码器
+    ENC_SINCOS = 5  # 正交 Sin/Cos 信号
+    ENC_MT6835 = 6  # MT6835 (SPI)
+    ENC_AS5047 = 7  # AS5047 (SPI)
 
 EncList = eEncList
 
@@ -271,13 +284,6 @@ class eAbiIndex:
     ABI_INDEX_ON = 1  # 有
 
 AbiIndex = eAbiIndex
-
-class eSpiEncList:
-    ENC_MT6816 = 0  # MT6816
-    ENC_MT6835 = 1  # MT6835
-    ENC_AS5047 = 2  # AS5047
-
-SpiEncList = eSpiEncList
 
 class ePosPidmode:
     POS_PID_PVC = 0  # PVC三环级联(抗干扰)
@@ -390,11 +396,11 @@ PARAMETERS = {
     18: ProtocolField(18, 'PARAM_QCLKI', 'qclki', 'q轴电流环Ki', 'V/(A·s)', 'FLD_F32', 0.0, None),
     19: ProtocolField(19, 'PARAM_CFALPHA', 'cfalpha', '电流滤波系数', '0~1', 'FLD_F32', 0.5, None),
     20: ProtocolField(20, 'PARAM_SENSORLESS', 'sensorless', '无感观测', '', 'FLD_U8', 0, [('禁用', 0), ('HFI+SMO', 1)]),
-    21: ProtocolField(21, 'PARAM_ROTOR_ENC', 'rotor_enc', '转子编码器', '', 'FLD_U8', 3, [('禁用', 0), ('内置编码器', 1), ('SPI编码器', 3), ('ABI编码器', 4), ('SIN/COS编码器', 5)]),
-    22: ProtocolField(22, 'PARAM_ABS_POS_ENC', 'abs_pos_enc', '绝对位置编码器', '', 'FLD_U8', 0, [('禁用', 0), ('内置编码器', 1), ('SPI编码器', 3), ('ABI编码器', 4), ('SIN/COS编码器', 5)]),
+    21: ProtocolField(21, 'PARAM_ROTOR_ENC', 'rotor_enc', '转子编码器', '', 'FLD_U8', 3, [('禁用', 0), ('内置编码器', 1), ('MT6816 (SPI)', 3), ('ABI编码器', 4), ('正交 Sin/Cos 信号', 5), ('MT6835 (SPI)', 6), ('AS5047 (SPI)', 7)]),
+    22: ProtocolField(22, 'PARAM_ABS_POS_ENC', 'abs_pos_enc', '绝对位置编码器', '', 'FLD_U8', 0, [('禁用', 0), ('内置编码器', 1), ('MT6816 (SPI)', 3), ('ABI编码器', 4), ('正交 Sin/Cos 信号', 5), ('MT6835 (SPI)', 6), ('AS5047 (SPI)', 7)]),
     23: ProtocolField(23, 'PARAM_THETA_OFFSET', 'theta_offset', '角度偏移', 'rad', 'FLD_F32', 0.0, None),
     24: ProtocolField(24, 'PARAM_POSITIVE_DIR', 'positive_dir', '方向反转', '', 'FLD_BOOL', False, None),
-    25: ProtocolField(25, 'PARAM_HFI_SMO_THRESHOLD', 'hfi_smo_threshold', 'HFI/SMO切换阈值', 'rad/s', 'FLD_F32', 0.0, None),
+    25: ProtocolField(25, 'PARAM_HFI_SMO_THRESHOLD', 'hfi_smo_threshold', 'HFI/SMO切换下限', 'rad/s', 'FLD_F32', 20.0, None),
     34: ProtocolField(34, 'PARAM_ABI_COUNT', 'abi_count', 'ABI编码器线数', 'counts/rev', 'FLD_U16', 8192, None),
     35: ProtocolField(35, 'PARAM_ABI_FILTER', 'abi_filter', '滤波系数', '', 'FLD_F32', 0.5, None),
     36: ProtocolField(36, 'PARAM_ABI_INDEX', 'abi_index', 'abi编码器有无 I输入', '', 'FLD_U8', 0, [('无', 0), ('有', 1)]),
@@ -402,8 +408,7 @@ PARAMETERS = {
     38: ProtocolField(38, 'PARAM_COS_AMP', 'cos_amp', 'COS幅值', 'V', 'FLD_F32', 1.0, None),
     39: ProtocolField(39, 'PARAM_SIN_OFFSET', 'sin_offset', 'SIN偏移', 'V', 'FLD_F32', 1.2, None),
     40: ProtocolField(40, 'PARAM_COS_OFFSET', 'cos_offset', 'COS偏移', 'V', 'FLD_F32', 1.2, None),
-    41: ProtocolField(41, 'PARAM_SINCOS_FL', 'sincos_fl', 'SINCOS滤波系数', '0~1', 'FLD_F32', 0.5, None),
-    42: ProtocolField(42, 'PARAM_ENC_CHIP', 'enc_chip', '编码器芯片', '', 'FLD_U8', 0, [('MT6816', 0), ('MT6835', 1), ('AS5047', 2)]),
+    41: ProtocolField(41, 'PARAM_SINCOS_FL', 'sincos_fl', '正交信号滤波系数', '0~1', 'FLD_F32', 0.5, None),
     43: ProtocolField(43, 'PARAM_VLKP', 'vlkp', '速度环Kp', '', 'FLD_F32', 0.0, None),
     44: ProtocolField(44, 'PARAM_VLKI', 'vlki', '速度环Ki', '', 'FLD_F32', 0.0, None),
     45: ProtocolField(45, 'PARAM_VELOCITY_LIMIT', 'velocity_limit', '速度限制', 'rad/s', 'FLD_F32', 500, None),
@@ -435,8 +440,8 @@ PARAMETERS = {
     76: ProtocolField(76, 'PARAM_CURRENT_FEEDFORWARD', 'current_feedforward', '电流环前馈', '', 'FLD_U8', 0, [('关闭', 0), ('电感解耦', 1), ('电感解耦和反电势', 2)]),
     80: ProtocolField(80, 'PARAM_FW_ENABLE', 'fw_enable', '启用弱磁', '', 'FLD_BOOL', False, None),
     77: ProtocolField(77, 'PARAM_MOTOR_MAX_CURRENT', 'motor_max_current', '电机最大电流', 'A', 'FLD_F32', 3.3, None),
-    78: ProtocolField(78, 'PARAM_SINCOS_CROSS', 'sincos_cross', 'SIN/COS正交校正系数', '', 'FLD_F32', 2.0, None),
-    79: ProtocolField(79, 'PARAM_SINCOS_RATIO', 'sincos_ratio', 'SIN/COS换相倍率', '', 'FLD_U8', 1, None),
+    78: ProtocolField(78, 'PARAM_SINCOS_CROSS', 'sincos_cross', '正交校正系数', '', 'FLD_F32', 2.0, None),
+    79: ProtocolField(79, 'PARAM_SINCOS_RATIO', 'sincos_ratio', '正交信号换相倍率', '', 'FLD_U8', 1, None),
     81: ProtocolField(81, 'PARAM_MOTOR_RU', 'motor_ru', 'U相等效电阻(Ru)', 'Ω', 'FLD_F32', 0.0, None),
     82: ProtocolField(82, 'PARAM_MOTOR_RV', 'motor_rv', 'V相等效电阻(Rv)', 'Ω', 'FLD_F32', 0.0, None),
     83: ProtocolField(83, 'PARAM_MOTOR_RW', 'motor_rw', 'W相等效电阻(Rw)', 'Ω', 'FLD_F32', 0.0, None),
@@ -456,6 +461,11 @@ PARAMETERS = {
     97: ProtocolField(97, 'PARAM_RIPPLE_COS2', 'ripple_cos2', '补偿2余弦', 'mA', 'FLD_I16', 0, None),
     98: ProtocolField(98, 'PARAM_RIPPLE_SIN2', 'ripple_sin2', '补偿2正弦', 'mA', 'FLD_I16', 0, None),
     99: ProtocolField(99, 'PARAM_RIPPLE_ENABLE', 'ripple_enable', '低速波动补偿', '', 'FLD_BOOL', False, None),
+    100: ProtocolField(100, 'PARAM_SL_HFI_VOLT', 'sl_hfi_volt', 'HFI注入电压', 'V', 'FLD_F32', 0.8, None),
+    101: ProtocolField(101, 'PARAM_SL_POL_VOLT', 'sl_pol_volt', '极性脉冲电压', 'V', 'FLD_F32', 1.1, None),
+    102: ProtocolField(102, 'PARAM_SL_BLEND_RATIO', 'sl_blend_ratio', '过渡带上限倍率', '', 'FLD_F32', 1.75, None),
+    103: ProtocolField(103, 'PARAM_SL_HFI_BW', 'sl_hfi_bw', 'HFI跟踪增益倍率', '', 'FLD_F32', 1.0, None),
+    104: ProtocolField(104, 'PARAM_SL_SMO_GAIN', 'sl_smo_gain', 'SMO滑模增益倍率', '', 'FLD_F32', 1.0, None),
 }
 PARAM_BY_NAME = {field.id_name: field for field in PARAMETERS.values()}
 
@@ -524,6 +534,13 @@ OBSDATA = {
     62: ProtocolField(62, 'DATA_DUTY_U', 'duty_u', 'U相输出占空比', '%', 'FLD_F32', 0.0, None),
     63: ProtocolField(63, 'DATA_DUTY_V', 'duty_v', 'V相输出占空比', '%', 'FLD_F32', 0.0, None),
     64: ProtocolField(64, 'DATA_DUTY_W', 'duty_w', 'W相输出占空比', '%', 'FLD_F32', 0.0, None),
+    65: ProtocolField(65, 'DATA_SL_THETA_HFI', 'sl_theta_hfi', '无感 HFI 电角度', 'rad', 'FLD_F32', 0.0, None),
+    66: ProtocolField(66, 'DATA_SL_THETA_SMO', 'sl_theta_smo', '无感 SMO 电角度', 'rad', 'FLD_F32', 0.0, None),
+    67: ProtocolField(67, 'DATA_SL_OMEGA', 'sl_omega', '无感估计速度', 'rad/s', 'FLD_F32', 0.0, None),
+    68: ProtocolField(68, 'DATA_SL_ALPHA', 'sl_alpha', '无感融合权重', '0~1', 'FLD_F32', 0.0, None),
+    69: ProtocolField(69, 'DATA_SL_STAGE', 'sl_stage', '无感运行阶段', '', 'FLD_F32', 0.0, None),
+    70: ProtocolField(70, 'DATA_SL_FAULT', 'sl_fault', '无感自诊断码', '', 'FLD_F32', 0.0, None),
+    71: ProtocolField(71, 'DATA_SL_POL_DELTA', 'sl_pol_delta', '无感极性响应差', 'A', 'FLD_F32', 0.0, None),
 }
 OBS_BY_NAME = {field.id_name: field for field in OBSDATA.values()}
 

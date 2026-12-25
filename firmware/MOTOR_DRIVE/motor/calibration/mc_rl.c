@@ -143,6 +143,8 @@ static bool rl_spectral_start(tMotorCtrl *motor, float current, tMotorRlLimits l
     tune->diagnostic_gain_locked = false;
     tune->diagnostic_overcurrent_phase = XMC_IDLE;
     tune->staircase = false;
+    tune->hfi_probe = false;
+    tune->hfi_noenc = false;
 #if XDR_RS_BENCH
     tune->rs_only = false;
     tune->low_axis = 0;
@@ -150,9 +152,16 @@ static bool rl_spectral_start(tMotorCtrl *motor, float current, tMotorRlLimits l
     if (precise) {
         if (motor->timing.dt != .00005f) return false;
         rs_begin(tune, current);
-    } else if (current >= 3 && current <= 5 && motor->timing.dt == 0.00005f &&
-        0.75f * current * cfg->rs_est <= 0.65f)
+    } else if (apply_allowed && current >= 1.5f && current <= 5.0f && motor->timing.dt == 0.00005f &&
+        0.75f * current * cfg->rs_est <= 0.65f) {
+        tune->precision = (tPrecisionRl){
+            .active = true,
+            .r_current = current,
+            .voltage_limit = fminf(0.10f * motor->vbus, fmaxf(0.65f, 1.8f * current * cfg->rs_est)),
+        };
+        tune->hfi_noenc = true;
         rs_begin(tune, current);
+    }
     return rl_activate(motor, limits, true, apply_allowed);
 }
 
@@ -226,6 +235,15 @@ static bool finish_transition(tMotorCtrl *motor, xmc_phase_t previous) {
         const xmc_result_t *res = &spectral->res;
         bool valid = res->r_valid && res->l0_valid;
         tune->rl_vbus = motor->vbus;
+        if (valid && (!tune->precision.active || tune->hfi_noenc) && tune->apply_allowed && !tune->hfi_probe) {
+            tune->hfi_probe = true;
+            tune->diagnostic_gain = 1.0f;
+            tune->hfi_ticks = 0u;
+            tune->hfi_cnt = 0u;
+            tune->hfi_aa_s = tune->hfi_ba_s = tune->hfi_ab_s = tune->hfi_bb_s = 0.0f;
+            spectral->v_alpha = spectral->v_beta = 0.0f;
+            return true;
+        }
         motor_stop(motor);
         tune->state = valid ? MOTOR_RL_DONE : MOTOR_RL_FAILED;
         tune->result = valid ? CAL_OK :
@@ -286,7 +304,7 @@ void motor_rl_poll(tMotorCtrl *motor) {
     } else {
         xmc_poll(&tune->spectral);
         tPrecisionRl *p = &tune->precision;
-        if (p->active && xmc_finished(&tune->spectral))
+        if (p->active && !tune->hfi_noenc && xmc_finished(&tune->spectral))
             // Precision phasors are already expressed in the encoder dq frame.
             p->split = rotor_inductance(&tune->spectral, 0.f, p->maximum_motion,
                                          p->seeded, &p->inductance);
@@ -408,7 +426,7 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
     }
     if (tune->diagnostic) {
         tPrecisionRl *p = &tune->precision;
-        if (p->active) {
+        if (p->active && !tune->hfi_noenc) {
             if (!sample->angle_timed || !sample->angle_valid || !isfinite(sample->angle)) {
                 motor_rl_abort(motor, CAL_ENCODER_SIGNAL);
                 return false;
@@ -452,10 +470,87 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
                 }
             }
         }
+        if (p->active && tune->hfi_noenc && tune->staircase && !p->aligned) {
+            float target = p->axis * (MATH_2PI / 3.f);
+            if (!p->align_ticks) {
+                p->field = p->axis ? (p->axis - 1u) * (MATH_2PI / 3.f) : 0.f;
+                p->stable_ticks = 0u;
+            }
+            ++p->align_ticks;
+            float delta = MATH_ANGLE_PI(target - p->field);
+            if (p->align_ticks > 2000U)
+                p->field = MATH_ANGLE_2PI(p->field + MATH_CLAMP(delta, -.00025f, .00025f));
+            float sn, cs;
+            MATH_SIN_COS(p->field, &sn, &cs);
+            float i_proj = (2.0f * motor->sensor.is[0] - motor->sensor.is[1] - motor->sensor.is[2]) / 3.0f * cs +
+                           (motor->sensor.is[1] - motor->sensor.is[2]) * MATH_INSQRT3 * sn;
+            float i_hold = 0.55f * p->r_current;
+            if (i_proj < i_hold && p->command < p->voltage_limit)
+                p->command = fminf(p->voltage_limit, p->command + 0.00015f);
+            else if (i_proj > i_hold * 1.15f)
+                p->command = fmaxf(0.f, p->command - 0.00015f);
+            tune->spectral.v_alpha = cs * p->command;
+            tune->spectral.v_beta = sn * p->command;
+            if (fabsf(delta) < 0.002f && ++p->stable_ticks >= 5000U) {
+                p->aligned = true;
+            }
+            return true;
+        }
         const float *i = motor->sensor.is;
         xmc_t *spectral = &tune->spectral;
         xmc_phase_t previous = spectral->phase;
         tune->diagnostic_peak = fmaxf(tune->diagnostic_peak, phase_peak);
+        if (tune->hfi_probe) {
+            float ia = (2.0f * i[0] - i[1] - i[2]) / 3.0f;
+            float ib = (i[1] - i[2]) * MATH_INSQRT3;
+            uint16_t t = tune->hfi_ticks++;
+            if (t > 0u) {
+                float di_a = ia - tune->hfi_last_ia;
+                float di_b = ib - tune->hfi_last_ib;
+                if (t >= 16u) {
+                    uint32_t pd = (t - 2u) & 7u;
+                    if (pd == 0u) { tune->hfi_da = di_a; tune->hfi_ba = di_b; }
+                    else if (pd == 1u) {
+                        tune->hfi_aa_s += 0.5f * (tune->hfi_da - di_a);
+                        tune->hfi_ba_s += 0.5f * (tune->hfi_ba - di_b);
+                    } else if (pd == 4u) { tune->hfi_ab = di_a; tune->hfi_bb = di_b; }
+                    else if (pd == 5u) {
+                        tune->hfi_ab_s += 0.5f * (tune->hfi_ab - di_a);
+                        tune->hfi_bb_s += 0.5f * (tune->hfi_bb - di_b);
+                        ++tune->hfi_cnt;
+                    }
+                }
+            }
+            tune->hfi_last_ia = ia;
+            tune->hfi_last_ib = ib;
+            if (t >= 160u) {
+                if (tune->hfi_cnt >= 10u) {
+                    float inv = 1.0f / (float)tune->hfi_cnt;
+                    float aa = tune->hfi_aa_s * inv, bb = tune->hfi_bb_s * inv;
+                    float ab = tune->hfi_ab_s * inv, ba = tune->hfi_ba_s * inv;
+                    float tr = aa + bb;
+                    float dc = aa - bb, ds = ba + ab;
+                    float r = sqrtf(dc * dc + ds * ds);
+                    if (tr > 0.4f && r > 0.05f * tr && r < 0.85f * tr) {
+                        float k = (tr + r) / (tr - r);
+                        float l0 = spectral->res.L0;
+                        tune->precision.inductance.ld = 2.0f * l0 / (1.0f + k);
+                        tune->precision.inductance.lq = 2.0f * k * l0 / (1.0f + k);
+                        tune->precision.split = true;
+                    }
+                }
+                tune->hfi_probe = false;
+                motor_stop(motor);
+                tune->state = MOTOR_RL_DONE;
+                tune->result = CAL_OK;
+                return false;
+            }
+            float vh = fminf(0.80f, 0.08f * motor->vbus);
+            uint32_t ph = t & 7u;
+            spectral->v_alpha = (ph == 0u) ? vh : (ph == 1u ? -vh : 0.0f);
+            spectral->v_beta = (ph == 4u) ? vh : (ph == 5u ? -vh : 0.0f);
+            return true;
+        }
         if (tune->staircase) {
             rs_trace.peak = tune->diagnostic_peak;
             if (!sample->pwm_period) {
@@ -562,7 +657,7 @@ bool mc_rl_tick(tMotorCtrl *motor, const tMcSample *sample) {
             ua = ud;
         }
         xmc_sample_paired(spectral, ia, ib, ua, ub, ref_sin, ref_cos);
-        if (p->active && (previous == XMC_L750 || previous == XMC_L1000)) {
+        if (p->active && !tune->hfi_noenc && (previous == XMC_L750 || previous == XMC_L1000)) {
             // Separate bipolar d*cos and q*sin windows. Sum the two complex
             // responses in the same rotor basis by linear superposition.
             // Each window includes its own gain search and integer-cycle DFT.
@@ -764,7 +859,7 @@ bool motor_rl_apply(tMotorCtrl *motor, tParameter *param) {
             p->motor_rv = fit->resistance.phase[1];
             p->motor_rw = fit->resistance.phase[2];
         }
-        if (fit->active && fit->split) {
+        if (fit->split) {
             p->motor_ld = fit->inductance.ld;
             p->motor_lq = fit->inductance.lq;
         } else {
